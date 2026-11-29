@@ -1,0 +1,9 @@
+{
+  "baseurl": {
+    "description": "API 服务地址",
+    "type": "string",
+    "default": "http://127.0.0.1:518",
+    "hint": "漫画库查询接口的 baseurl，插件将请求 {baseurl}/api/folders，例如 http://192.168.1.100:518",
+    "obvious_hint": true
+  }
+}

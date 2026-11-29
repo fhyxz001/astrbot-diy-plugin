@@ -1,0 +1,7 @@
+name: astrbot_plugin_mangalib
+display_name: 漫库速查
+desc: 漫库速查：查询本地漫画库概览与按名称搜索
+short_desc: 查询本地漫画库概览与搜索
+version: v1.0.1
+author: hexb
+repo: https://gitee.com/hexbkyoma/astrbot_plugin_mangalib

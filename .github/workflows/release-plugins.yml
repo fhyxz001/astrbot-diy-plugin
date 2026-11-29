@@ -37,6 +37,11 @@ jobs:
           git push -f origin latest
 
           if gh release view latest >/dev/null 2>&1; then
+            while IFS= read -r asset; do
+              if [[ "$asset" == *.zip ]]; then
+                gh release delete-asset latest "$asset" -y || true
+              fi
+            done < <(gh release view latest --json assets --jq '.assets[].name')
             gh release edit latest \
               --title "Latest AstrBot Plugins" \
               --notes-file dist/RELEASE_NOTES.md

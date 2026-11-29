@@ -1,0 +1,47 @@
+{
+  "client_name": {
+    "description": "设备授权时展示给用户的客户端名称",
+    "type": "string",
+    "default": "AstrBot-Azusa-Agent"
+  },
+  "user_agent": {
+    "description": "（可选）请求使用的 User-Agent，留空使用默认的 Chrome UA",
+    "type": "string",
+    "default": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
+  },
+  "per_page": {
+    "description": "列表类查询每页返回数量（1-100）",
+    "type": "int",
+    "default": 10
+  },
+  "confirm_expire_sec": {
+    "description": "二次确认的等待时长（秒），超时后需重新发起操作",
+    "type": "int",
+    "default": 180
+  },
+  "qb_url": {
+    "description": "qBittorrent WebUI 地址，如 http://127.0.0.1:8080，留空则禁用推送下载",
+    "type": "string",
+    "default": ""
+  },
+  "qb_api_key": {
+    "description": "（可选）API 密钥：随请求以 X-API-Key 头发送；未通过时自动回退到账号密码登录",
+    "type": "string",
+    "default": ""
+  },
+  "qb_username": {
+    "description": "qBittorrent WebUI 用户名",
+    "type": "string",
+    "default": "admin"
+  },
+  "qb_password": {
+    "description": "qBittorrent WebUI 密码",
+    "type": "string",
+    "default": ""
+  },
+  "qb_savepath": {
+    "description": "推送下载的默认保存目录，留空使用 qB 自身默认目录",
+    "type": "string",
+    "default": ""
+  }
+}

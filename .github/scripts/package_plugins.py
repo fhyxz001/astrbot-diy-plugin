@@ -54,11 +54,28 @@ def parse_metadata_fields(metadata_path: Path) -> dict[str, str]:
     return fields
 
 
-def package_plugin(plugin_dir: Path, dist_dir: Path) -> tuple[Path, dict[str, str]]:
-    """Package a single plugin directory into dist/<plugin_dir.name>.zip."""
+def sanitize_zip_stem(name: str, fallback: str) -> str:
+    """Convert display_name into a safe cross-platform ZIP stem."""
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", name).strip().strip(".")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned or fallback
+
+
+def package_plugin(
+    plugin_dir: Path,
+    dist_dir: Path,
+    used_stems: set[str] | None = None,
+) -> tuple[Path, dict[str, str]]:
+    """Package a single plugin directory into dist/<display_name>.zip."""
     folder_name = plugin_dir.name
-    zip_path = dist_dir / f"{folder_name}.zip"
     meta = parse_metadata_fields(plugin_dir / "metadata.yaml")
+    display = meta.get("display_name") or meta.get("name") or folder_name
+    stem = sanitize_zip_stem(display, folder_name)
+    if used_stems is not None:
+        if stem in used_stems:
+            stem = f"{stem}_{folder_name}"
+        used_stems.add(stem)
+    zip_path = dist_dir / f"{stem}.zip"
 
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for root, dirs, files in os.walk(plugin_dir):
@@ -83,6 +100,8 @@ def main() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     dist_dir = repo_root / "dist"
     dist_dir.mkdir(parents=True, exist_ok=True)
+    for old_zip in dist_dir.glob("*.zip"):
+        old_zip.unlink()
 
     plugin_dirs = discover_plugin_dirs(repo_root)
     if not plugin_dirs:
@@ -95,8 +114,9 @@ def main() -> None:
         "| :--- | :--- | :--- | :--- |",
     ]
 
+    used_stems: set[str] = set()
     for pdir in plugin_dirs:
-        zip_path, meta = package_plugin(pdir, dist_dir)
+        zip_path, meta = package_plugin(pdir, dist_dir, used_stems=used_stems)
         display = meta.get("display_name") or meta.get("name") or pdir.name
         version = meta.get("version") or "-"
         notes_lines.append(
