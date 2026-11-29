@@ -11,7 +11,7 @@
 - **一次请求、两份数据**：每次查询都用相同参数**成对**请求
   `/api/rank-poster/image` 和 `/api/rank-poster/links`（先图后链接，复用同一份
   快照），保证「图片上的序号 == 下载链接的序号」。
-- **上传图床返回直链**：拼接裁剪后的海报不再直接发图，而是上传到支持 NSFW 的匿名图床（默认 `Catbox`，支持 `Litterbox` / `Pomf` 兼容接口及自动回退）并返回图片链接。
+- **上传图床返回直链**：拼接裁剪后的海报不再直接发图，而是上传到支持 NSFW 的匿名图床（默认 `Uguu.se`，支持 `PixHost` / `Pomf` / `Litterbox` / `Catbox` 及自动回退）并返回图片链接。
 - **连续选号与防重复**：发海报后回复 `1-10` 提交下载；提交后保留当前会话状态，支持继续补选其他序号、翻页或切换榜单（已提交过的序号自动跳过防覆盖），回复 `0` 结束。
 - **切换榜单**：日榜 / 周榜 / 月榜 / 总榜（`year` 对应站点总榜）。
 - **翻页**：`下一页` / `上一页` / `第2页`，每页 10 个，最多 10 页（100 个）。
@@ -55,7 +55,7 @@
 | `open_download_key` | `912bdbc4a3354d5d86843309e3bc52b7` | 服务端「任务 → 任务设置 → 开放下载 Key」 |
 | `download_subdir` | 空 | 相对服务端下载根目录的子目录，如 `astrbot`；留空直接放下载根目录 |
 | `verify_ssl` | `true` | 自签名 HTTPS 时关闭 |
-| `image_host` | `catbox` | 海报图床：`catbox`（永久，支持 NSFW）/ `litterbox`（临时，支持 NSFW）/ `pomf`（兼容接口） |
+| `image_host` | `uguu` | 海报图床：`uguu`（直链 3 小时，推荐）/ `pixhost`（永久 NSFW）/ `pomf` / `litterbox` / `catbox` |
 | `litterbox_ttl` | `24h` | Litterbox 临时存储时长：`1h` / `12h` / `24h` / `72h` |
 | `image_host_userhash` | 空 | 可选 Catbox `userhash`，留空则完全匿名上传 |
 | `image_host_custom_url` | 空 | 可选自定义图床上传地址（`pomf` 默认 `https://pomf.lain.la/upload.php`） |
@@ -155,7 +155,7 @@ astrbot_plugin_rank_poster/
 │   ├── parsing.py       # 榜单类型 / 页码 / 序号解析
 │   ├── poster_api.py    # 两个接口的成对请求与校验
 │   ├── open_download.py # 开放下载接口客户端与进度查询
-│   ├── image_host.py    # NSFW 图床上传客户端（Catbox / Litterbox / Pomf）
+│   ├── image_host.py    # NSFW 图床上传客户端（Uguu / PixHost / Pomf / Litterbox / Catbox）
 │   └── image_util.py    # 多组拼图裁剪
 ├── _conf_schema.json
 ├── metadata.yaml

@@ -79,10 +79,16 @@
   "image_host": {
     "description": "海报图床（支持 NSFW）",
     "type": "string",
-    "default": "catbox",
-    "options": ["catbox", "litterbox", "pomf"],
-    "labels": ["Catbox（永久，支持 NSFW）", "Litterbox（临时，支持 NSFW）", "Pomf 兼容 / 自定义图床"],
-    "hint": "拼接好的海报会上传到图床并返回直链；Catbox/Litterbox/Pomf 均支持 NSFW 且无需强制账号。"
+    "default": "uguu",
+    "options": ["uguu", "pixhost", "pomf", "litterbox", "catbox"],
+    "labels": [
+      "Uguu.se（直链无广告，3 小时，推荐）",
+      "PixHost（永久，显式支持 NSFW）",
+      "Pomf 兼容 / 自定义图床",
+      "Litterbox（临时，支持 NSFW）",
+      "Catbox（永久，部分网络可能受限）"
+    ],
+    "hint": "拼接好的海报会上传到图床并返回链接；以上图床均支持合法 NSFW 且无需强制账号。"
   },
   "litterbox_ttl": {
     "description": "Litterbox 临时图床保留时长",

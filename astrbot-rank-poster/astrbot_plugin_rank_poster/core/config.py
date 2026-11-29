@@ -29,7 +29,7 @@ DEFAULT_TRIGGER_KEYWORDS: tuple[str, ...] = (
 )
 
 VALID_TYPES = ("day", "week", "month", "year")
-VALID_IMAGE_HOSTS = ("catbox", "litterbox", "pomf")
+VALID_IMAGE_HOSTS = ("uguu", "pixhost", "pomf", "litterbox", "catbox")
 VALID_LITTERBOX_TTLS = ("1h", "12h", "24h", "72h")
 
 
@@ -140,7 +140,7 @@ class PluginSettings:
     open_download_key: str = DEFAULT_OPEN_DOWNLOAD_KEY
     download_subdir: str = ""
     verify_ssl: bool = True
-    image_host: str = "catbox"
+    image_host: str = "uguu"
     image_host_userhash: str = ""
     litterbox_ttl: str = "24h"
     image_host_custom_url: str = ""
@@ -154,9 +154,9 @@ class PluginSettings:
         if default_type not in VALID_TYPES:
             default_type = "day"
 
-        image_host = _as_str(data.get("image_host"), "catbox").lower()
+        image_host = _as_str(data.get("image_host"), "uguu").lower()
         if image_host not in VALID_IMAGE_HOSTS:
-            image_host = "catbox"
+            image_host = "uguu"
 
         litterbox_ttl = _as_str(data.get("litterbox_ttl"), "24h").lower()
         if litterbox_ttl not in VALID_LITTERBOX_TTLS:

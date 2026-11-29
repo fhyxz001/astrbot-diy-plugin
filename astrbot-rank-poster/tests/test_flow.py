@@ -75,6 +75,7 @@ class MockState:
         self.tasks: dict[str, dict] = {}
         self.open_key = "test-key"
         self.download_root = "/data/downloads"
+        self.fail_uguu = False
         self.fail_catbox = False
 
 
@@ -200,6 +201,49 @@ def build_app(state: MockState) -> web.Application:
         state.upload_calls.append({"provider": "litterbox", "fields": fields, "size": len(file_bytes), "url": url})
         return web.Response(text=url)
 
+    async def mock_uguu(request: web.Request):
+        if state.fail_uguu:
+            return web.Response(text="uguu busy", status=503)
+        reader = await request.multipart()
+        file_bytes = b""
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "files[]":
+                file_bytes = await part.read()
+        file_id = uuid.uuid4().hex[:8]
+        origin = str(request.url.origin())
+        url = f"{origin}/uguu/{file_id}.jpg"
+        state.uploaded_images[url] = file_bytes
+        state.upload_calls.append({"provider": "uguu", "fields": {}, "size": len(file_bytes), "url": url})
+        return web.json_response({"success": True, "files": [{"url": url}]})
+
+    async def mock_pixhost(request: web.Request):
+        reader = await request.multipart()
+        fields: dict[str, str] = {}
+        file_bytes = b""
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "img":
+                file_bytes = await part.read()
+            else:
+                fields[part.name] = await part.text()
+        file_id = uuid.uuid4().hex[:8]
+        th_url = f"https://t3.pixhost.to/thumbs/7551/{file_id}.jpg"
+        expected_direct = f"https://img3.pixhost.to/images/7551/{file_id}.jpg"
+        state.uploaded_images[expected_direct] = file_bytes
+        state.upload_calls.append({"provider": "pixhost", "fields": fields, "size": len(file_bytes), "url": expected_direct})
+        return web.json_response(
+            {
+                "name": "poster.jpg",
+                "show_url": f"https://pixhost.to/show/7551/{file_id}.jpg",
+                "th_url": th_url,
+            }
+        )
+
     async def mock_pomf(request: web.Request):
         reader = await request.multipart()
         file_bytes = b""
@@ -220,6 +264,8 @@ def build_app(state: MockState) -> web.Application:
     app.router.add_get("/api/rank-poster/links", links)
     app.router.add_post("/api/open/download", open_download)
     app.router.add_get("/api/open/download/{task_id}", open_download_status)
+    app.router.add_post("/mock/uguu", mock_uguu)
+    app.router.add_post("/mock/pixhost", mock_pixhost)
     app.router.add_post("/mock/catbox", mock_catbox)
     app.router.add_post("/mock/litterbox", mock_litterbox)
     app.router.add_post("/mock/pomf", mock_pomf)
@@ -324,7 +370,7 @@ def test_parsing() -> None:
         "错误详情解析失败",
     )
     check(format_file_size(15728640) == "15.0 MB", "文件大小格式化异常")
-    check(default.image_host == "catbox", "默认图床应为 catbox")
+    check(default.image_host == "uguu", "默认图床应为 uguu")
     check(default.image_host_fallback is True, "默认应开启备用图床回退")
 
 
@@ -354,6 +400,8 @@ async def test_flow() -> None:
     plugin = RankPosterPlugin(context, config)
     await plugin.initialize()
     plugin._image_host_endpoints = {
+        "uguu": f"{base}/mock/uguu",
+        "pixhost": f"{base}/mock/pixhost",
         "catbox": f"{base}/mock/catbox",
         "litterbox": f"{base}/mock/litterbox",
         "pomf": f"{base}/mock/pomf",
@@ -483,7 +531,7 @@ async def test_flow() -> None:
         check_text = "\n".join(value for kind, value in check_results if kind == "text")
         check("榜单服务正常" in check_text, "自检未报告榜单正常")
         check("开放下载接口正常" in check_text, "自检未报告开放下载正常")
-        check("海报图床：catbox" in check_text, "自检未报告图床配置")
+        check("海报图床：uguu" in check_text, "自检未报告图床配置")
 
         # 11. 多选 + 子目录
         sub_plugin = RankPosterPlugin(FakeContext(), dict(config, download_subdir="astrbot"))
@@ -522,15 +570,19 @@ async def test_flow() -> None:
         probe_client = OpenDownloadClient(plugin._ensure_session(), probe_settings)
         await probe_client.probe()
 
-        # 14. 图床备用回退 & Pomf 接口测试
-        state.fail_catbox = True
+        # 14. 图床备用回退（uguu -> pixhost）& Pomf 接口测试
+        state.fail_uguu = True
         fallback_client = ImageHostClient(
             plugin._ensure_session(),
             PluginSettings.from_config(config),
             endpoints=plugin._image_host_endpoints,
         )
         fallback_res = await fallback_client.upload(b"\xff\xd8\xfftest", filename="p.jpg")
-        check(fallback_res.provider == "litterbox" and "/tmp/" in fallback_res.url, f"回退图床异常：{fallback_res}")
+        check(
+            fallback_res.provider == "pixhost"
+            and fallback_res.url.startswith("https://img3.pixhost.to/images/7551/"),
+            f"回退图床异常：{fallback_res}",
+        )
 
         pomf_client = ImageHostClient(
             plugin._ensure_session(),
