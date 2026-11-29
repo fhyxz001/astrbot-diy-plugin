@@ -52,5 +52,36 @@
       "max": 60,
       "step": 1
     }
+  },
+  "chapter_delay_ms": {
+    "description": "批量下载章节间隔（毫秒）",
+    "type": "int",
+    "default": 300,
+    "slider": {
+      "min": 0,
+      "max": 3000,
+      "step": 100
+    },
+    "hint": "批量下载多章时每章之间的停顿，适当增加可降低触发 210 风控的概率。"
+  },
+  "image_quality": {
+    "description": "图片清晰度偏好",
+    "type": "string",
+    "default": "high",
+    "options": ["high", "original"],
+    "labels": ["高清优先（1500x，404 自动回退原图）", "接口原始地址"],
+    "hint": "high 会尝试将 c800x/c400x 替换为 c1500x 高清图，若 CDN 返回 404 自动回退原图。"
+  },
+  "custom_username": {
+    "description": "（可选）自定义拷贝漫画账号",
+    "type": "string",
+    "default": "",
+    "hint": "留空则由插件自动注册维护账号池；填写后将优先使用该账号。"
+  },
+  "custom_password": {
+    "description": "（可选）自定义拷贝漫画密码",
+    "type": "string",
+    "default": "",
+    "secret": true
   }
 }

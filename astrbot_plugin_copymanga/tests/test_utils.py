@@ -14,6 +14,7 @@ from core.utils import (
     looks_like_chapter_selector,
     page_numbers,
     parse_chapter_selector,
+    split_download_args,
 )
 
 
@@ -52,7 +53,15 @@ class UtilsTest(unittest.TestCase):
             extract_command_arg("cp 搜索 迷宫 饭", "搜索"), "迷宫 饭"
         )
         self.assertEqual(extract_command_arg("搜索 迷宫饭", "搜索"), "迷宫饭")
+        self.assertEqual(extract_command_arg("/拷贝 搜索 迷宫饭", "搜索"), "迷宫饭")
         self.assertEqual(extract_command_arg("/cp 下载", "下载"), "")
+
+    def test_split_download_args(self) -> None:
+        self.assertEqual(split_download_args("葬送的芙莉莲 3"), ("葬送的芙莉莲", "3"))
+        self.assertEqual(split_download_args("葬送的芙莉莲 1-5"), ("葬送的芙莉莲", "1-5"))
+        self.assertEqual(split_download_args("迷宫饭 第2-4章"), ("迷宫饭", "2-4"))
+        self.assertEqual(split_download_args("迷宫饭 all"), ("迷宫饭", "all"))
+        self.assertEqual(split_download_args("86"), ("86", "latest"))
 
     def test_looks_like_chapter_selector(self) -> None:
         self.assertTrue(looks_like_chapter_selector("latest"))

@@ -4,18 +4,27 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from core.downloader import ChapterDownloader, extract_pages
+from core.downloader import ChapterDownloader, extract_pages, scan_existing_pages
 from core.errors import ApiError, IncompleteDownloadError
 from core.models import ChapterMeta, ComicMeta
 
 
 class FakeClient:
-    def __init__(self, fail_pages: set[int] | None = None) -> None:
+    def __init__(
+        self,
+        fail_pages: set[int] | None = None,
+        fail_1500x_urls: set[str] | None = None,
+    ) -> None:
         self.fail_pages = fail_pages or set()
+        self.fail_1500x_urls = fail_1500x_urls or set()
         self.calls = 0
+        self.requested_urls: list[str] = []
 
     async def get_image(self, url: str) -> tuple[bytes, str]:
         self.calls += 1
+        self.requested_urls.append(url)
+        if url in self.fail_1500x_urls:
+            raise ApiError("下载图片失败（HTTP 404）。")
         page = int(url.rsplit("/", 1)[-1].split(".")[0])
         if page in self.fail_pages:
             raise ApiError("模拟图片下载失败")
@@ -129,6 +138,29 @@ class DownloaderTest(unittest.IsolatedAsyncioTestCase):
                 progress,
             )
             self.assertEqual(values[-1], (2, 2))
+
+    async def test_c1500x_404_fallbacks_to_original_and_precheck(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            client = FakeClient(
+                fail_1500x_urls={"https://img.test/2.c1500x.webp"}
+            )
+            downloader = ChapterDownloader(client, None, img_concurrency=2)
+            res = await downloader.download(
+                self.comic, self.chapter, make_chapter_data(), root
+            )
+            self.assertEqual(res.pages, 2)
+            self.assertIn("https://img.test/2.c800x.webp", client.requested_urls)
+            self.assertEqual(scan_existing_pages(res.path), {1, 2})
+
+            # 已知章节页数全部存在时，is_chapter_downloaded 直接命中
+            chapter_with_size = ChapterMeta(
+                uuid="uuid-1", title="第1话", order=1.0, size=2
+            )
+            found = await downloader.is_chapter_downloaded(
+                self.comic, chapter_with_size, root
+            )
+            self.assertEqual(found, res.path)
 
 
 if __name__ == "__main__":

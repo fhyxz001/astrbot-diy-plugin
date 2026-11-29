@@ -14,6 +14,7 @@ from .api import CopyMangaClient
 from .auth import AccountPool
 from .errors import (
     AllAccountsLimitedError,
+    ApiError,
     CopyMangaError,
     IncompleteDownloadError,
     RiskControlError,
@@ -36,8 +37,10 @@ class DownloadResult:
     existed: bool
 
 
-def extract_pages(chapter: dict) -> list[tuple[int, str]]:
-    """从章节详情中提取 (页码, 图片地址)，并切换到高清地址。"""
+def extract_pages_with_fallback(
+    chapter: dict, quality: str = "high"
+) -> list[tuple[int, str, str]]:
+    """提取 (页码, 首选图片地址, 原始回退地址)。"""
     contents = chapter.get("contents") or []
     words = chapter.get("words") or []
 
@@ -54,11 +57,48 @@ def extract_pages(chapter: dict) -> list[tuple[int, str]]:
         return []
 
     numbers = page_numbers(list(words) if isinstance(words, list) else [], len(urls))
-    high_quality = [
-        url.replace(".c800x.", ".c1500x.").replace(".c400x.", ".c1500x.")
-        for url in urls
+    prefer_high = (quality or "high").strip().lower() != "original"
+    items: list[tuple[int, str, str]] = []
+    for number, raw_url in zip(numbers, urls):
+        primary = (
+            raw_url.replace(".c800x.", ".c1500x.").replace(".c400x.", ".c1500x.")
+            if prefer_high
+            else raw_url
+        )
+        items.append((number, primary, raw_url))
+    return sorted(items, key=lambda item: item[0])
+
+
+def extract_pages(chapter: dict) -> list[tuple[int, str]]:
+    """从章节详情中提取 (页码, 图片地址)，并切换到高清地址。"""
+    return [
+        (number, primary)
+        for number, primary, _fallback in extract_pages_with_fallback(chapter, "high")
     ]
-    return sorted(zip(numbers, high_quality), key=lambda item: item[0])
+
+
+def scan_existing_pages(directory: Path) -> set[int]:
+    """一次 os.scandir 扫描目录，返回已存在且非空的有效页码集合。"""
+    pages: set[int] = set()
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith(".") or name.endswith(".part"):
+                    continue
+                stem, sep, _ext = name.partition(".")
+                if not sep or not stem.isdigit():
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    if entry.stat(follow_symlinks=False).st_size > 0:
+                        pages.add(int(stem))
+                except OSError:
+                    continue
+    except OSError:
+        return set()
+    return pages
 
 
 def find_existing_page(directory: Path, page: int) -> Path | None:
@@ -79,10 +119,30 @@ class ChapterDownloader:
         client: CopyMangaClient,
         pool: AccountPool,
         img_concurrency: int = 8,
+        image_quality: str = "high",
     ) -> None:
         self.client = client
         self.pool = pool
         self.img_concurrency = max(1, min(20, int(img_concurrency)))
+        self.image_quality = (image_quality or "high").strip().lower()
+
+    async def is_chapter_downloaded(
+        self, comic: ComicMeta, chapter: ChapterMeta, root: Path
+    ) -> Path | None:
+        """若目录已知页数已全部完整落盘，返回目录路径以便跳过 fetch_chapter 接口请求。"""
+        if chapter.size <= 0:
+            return None
+        chapter_dir = build_chapter_dir(root, comic.title, chapter.order, chapter.title)
+
+        def _check() -> bool:
+            if not chapter_dir.is_dir():
+                return False
+            existing = scan_existing_pages(chapter_dir)
+            return all(page in existing for page in range(1, chapter.size + 1))
+
+        if await asyncio.to_thread(_check):
+            return chapter_dir
+        return None
 
     async def fetch_chapter(self, path_word: str, chapter_uuid: str) -> dict:
         """带账号池轮换地获取章节详情。"""
@@ -123,7 +183,7 @@ class ChapterDownloader:
         except (TypeError, ValueError):
             order = chapter.order
 
-        pages = extract_pages(info)
+        pages = extract_pages_with_fallback(info, self.image_quality)
         if not pages:
             raise CopyMangaError(
                 "该章节没有可下载的图片，可能被锁定或需要更高权限。"
@@ -137,13 +197,11 @@ class ChapterDownloader:
             index=chapter.index,
         )
         chapter_dir = build_chapter_dir(root, comic.title, order, title)
-        chapter_dir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(chapter_dir.mkdir, parents=True, exist_ok=True)
 
+        existing_pages = await asyncio.to_thread(scan_existing_pages, chapter_dir)
         # 所有页面已经存在时直接返回，避免重复请求图片 CDN
-        if all(
-            find_existing_page(chapter_dir, page) is not None
-            for page, _url in pages
-        ):
+        if all(page in existing_pages for page, _primary, _fallback in pages):
             return DownloadResult(
                 chapter=actual,
                 path=chapter_dir,
@@ -153,7 +211,7 @@ class ChapterDownloader:
             )
 
         skipped = await self._download_pages(
-            pages, chapter_dir, progress
+            pages, chapter_dir, existing_pages, progress
         )
         return DownloadResult(
             chapter=actual,
@@ -163,10 +221,23 @@ class ChapterDownloader:
             existed=False,
         )
 
+    @staticmethod
+    def _write_atomic(target: Path, temp_path: Path, data: bytes) -> None:
+        try:
+            temp_path.write_bytes(data)
+            os.replace(temp_path, target)
+        finally:
+            if temp_path.exists():
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
+
     async def _download_pages(
         self,
-        pages: list[tuple[int, str]],
+        pages: list[tuple[int, str, str]],
         directory: Path,
+        existing_pages: set[int],
         progress: ProgressCallback | None,
     ) -> int:
         total = len(pages)
@@ -183,12 +254,11 @@ class ChapterDownloader:
             except Exception:
                 logger.exception("发送下载进度失败")
 
-        async def worker(page: int, url: str) -> None:
+        async def worker(page: int, primary_url: str, fallback_url: str) -> None:
             nonlocal done, skipped
 
             async with semaphore:
-                existing = find_existing_page(directory, page)
-                if existing is not None:
+                if page in existing_pages:
                     async with lock:
                         skipped += 1
                         done += 1
@@ -196,20 +266,19 @@ class ChapterDownloader:
                     await report(current)
                     return
 
-                data, extension = await self.client.get_image(url)
+                try:
+                    data, extension = await self.client.get_image(primary_url)
+                except ApiError as exc:
+                    if fallback_url != primary_url and "404" in str(exc):
+                        data, extension = await self.client.get_image(fallback_url)
+                    else:
+                        raise
+
                 target = directory / f"{page:03d}.{extension}"
                 temp_path = directory / (
                     f".{page:03d}.{uuid.uuid4().hex}.part"
                 )
-                try:
-                    temp_path.write_bytes(data)
-                    os.replace(temp_path, target)
-                finally:
-                    if temp_path.exists():
-                        try:
-                            temp_path.unlink()
-                        except OSError:
-                            pass
+                await asyncio.to_thread(self._write_atomic, target, temp_path, data)
 
             async with lock:
                 done += 1
@@ -217,13 +286,13 @@ class ChapterDownloader:
             await report(current)
 
         results = await asyncio.gather(
-            *(worker(page, url) for page, url in pages),
+            *(worker(page, primary, fallback) for page, primary, fallback in pages),
             return_exceptions=True,
         )
 
         failed_pages = [
             page
-            for (page, _url), result in zip(pages, results)
+            for (page, _primary, _fallback), result in zip(pages, results)
             if isinstance(result, Exception)
         ]
         if failed_pages:

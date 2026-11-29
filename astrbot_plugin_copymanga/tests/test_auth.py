@@ -103,6 +103,21 @@ class AccountPoolTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.login_calls, 1)
             self.assertEqual(client.profile_calls, 1)
 
+    async def test_custom_account_priority_and_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            client = FakeClient()
+            pool = AccountPool(
+                client,
+                Path(temp),
+                max_accounts=2,
+                custom_account=("vipuser", "vippass"),
+            )
+            account = await pool.acquire()
+            self.assertEqual(account.username, "vipuser")
+            summary = pool.status_summary()
+            self.assertEqual(summary["total"], 1)
+            self.assertEqual(summary["available"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -99,6 +99,7 @@ class AccountPool:
         client: CopyMangaClient,
         data_dir: Path,
         max_accounts: int = 5,
+        custom_account: tuple[str, str] | None = None,
     ) -> None:
         self.client = client
         self.data_dir = Path(data_dir)
@@ -106,7 +107,44 @@ class AccountPool:
         self.path = self.data_dir / "accounts.json"
         self.max_accounts = max(1, int(max_accounts))
         self.accounts: list[Account] = self._load()
+        self._custom_username = ""
         self._lock = asyncio.Lock()
+        if custom_account and custom_account[0] and custom_account[1]:
+            self.set_custom_account(custom_account[0], custom_account[1])
+
+    def set_custom_account(self, username: str, password: str) -> None:
+        """设置或更新用户自定义账号，并置顶优先使用。"""
+        uname = (username or "").strip()
+        pwd = (password or "").strip()
+        if not uname or not pwd:
+            self._custom_username = ""
+            return
+        self._custom_username = uname
+        for idx, acc in enumerate(self.accounts):
+            if acc.username == uname:
+                if acc.password != pwd:
+                    acc.password = pwd
+                    acc.token = ""
+                    acc.last_check_token_at = 0.0
+                if idx > 0:
+                    self.accounts.insert(0, self.accounts.pop(idx))
+                self._save()
+                return
+        self.accounts.insert(0, Account(username=uname, password=pwd))
+        self._save()
+
+    def status_summary(self) -> dict[str, int]:
+        total = len(self.accounts)
+        limited = [a for a in self.accounts if a.is_limited()]
+        available = total - len(limited)
+        retry_after = self._retry_after() if limited and available == 0 else 0
+        return {
+            "total": total,
+            "available": available,
+            "limited": len(limited),
+            "retry_after": retry_after,
+            "max_accounts": self.max_accounts,
+        }
 
     async def acquire(self) -> Account:
         """获取一个可用账号，必要时自动注册新账号。"""

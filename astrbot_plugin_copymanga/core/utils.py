@@ -73,10 +73,10 @@ def extract_from_url(value: str) -> tuple[str, str | None]:
 def extract_command_arg(message: str, subcommand: str) -> str:
     """从 AstrBot 的 message_str 中取出子指令后面的参数。"""
     raw = (message or "").strip()
-    # 去掉 /cp、/copymanga 之类的指令前缀
+    # 去掉 /cp、/拷贝、/拷贝漫画 等指令前缀
     raw = re.sub(r"^/[^\s]+\s*", "", raw)
-    # 有些适配器可能不带 /，直接给 "cp 搜索 ..."
-    raw = re.sub(r"^(?:cp|拷贝漫画)\s+", "", raw, flags=re.IGNORECASE)
+    # 有些适配器可能不带 /，直接给 "cp 搜索 ..." 或 "拷贝漫画 搜索 ..."
+    raw = re.sub(r"^(?:cp|拷贝漫画|拷贝)\s+", "", raw, flags=re.IGNORECASE)
     if raw.startswith(subcommand):
         return raw[len(subcommand) :].strip()
     return ""
@@ -87,7 +87,30 @@ def looks_like_chapter_selector(value: str) -> bool:
     text = (value or "").strip().lower()
     if text in {"latest", "最新", "all"}:
         return True
+    if re.fullmatch(r"第\d+(?:-\d+)?章", text):
+        return True
     return bool(re.fullmatch(r"\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*", text))
+
+
+def split_download_args(raw: str) -> tuple[str, str]:
+    """拆分 /cp 下载 的 <目标> 与可选 [章节选择器]，兼容中文漫画名带章节号。"""
+    text = (raw or "").strip()
+    if not text:
+        return "", "latest"
+
+    parts = text.split()
+    if len(parts) < 2:
+        return text, "latest"
+
+    last = parts[-1]
+    if looks_like_chapter_selector(last):
+        selector = last
+        m = re.fullmatch(r"第(\d+(?:-\d+)?)章", last)
+        if m:
+            selector = m.group(1)
+        return " ".join(parts[:-1]).strip(), selector
+
+    return text, "latest"
 
 
 def parse_chapter_selector(selector: str, total: int) -> list[int]:
