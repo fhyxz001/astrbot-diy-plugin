@@ -1,0 +1,659 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, AsyncGenerator
+
+from astrbot.api import AstrBotConfig, logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.star import Context, Star
+from astrbot.core.utils.session_waiter import SessionController, session_waiter
+
+try:
+    from .cloud115_client import (
+        Cloud115Client,
+        Cloud115Error,
+        OfflineSubmitResult115,
+        TransferResult115,
+    )
+    from .pansou_client import PanSouClient, PanSouError, PanSouResource
+except ImportError:  # pragma: no cover - fallback for direct script execution
+    from cloud115_client import (
+        Cloud115Client,
+        Cloud115Error,
+        OfflineSubmitResult115,
+        TransferResult115,
+    )
+    from pansou_client import PanSouClient, PanSouError, PanSouResource
+
+# Matches natural phrases like:
+# "用盘搜找一下 流浪地球", "帮我用盘搜搜一下三体", "盘搜找一下 庆余年"
+NATURAL_SEARCH_PATTERN = (
+    r"^(?:请|帮我|帮忙)?(?:用\s*盘搜|盘搜(?=一下|下|找|搜|查))"
+    r"(?:一下|下)?\s*(?:找一下|找下|找找|搜一下|搜下|搜搜|搜索|查一下|查下|找|搜|查)"
+    r"\s*[:：]?\s*(.+)$"
+)
+NATURAL_SEARCH_RE = re.compile(NATURAL_SEARCH_PATTERN)
+OFFLINE_LINK_PATTERN = (
+    r"(?i)(?:magnet:\?[^\s<>\"']+"
+    r"|ed2k://\|file\|[^|\r\n]+\|\d+\|[0-9a-f]{32}\|(?:[^|\r\n]*\|)*/?"
+    r"|ed2k://\|[^\s<>\"']+)"
+)
+OFFLINE_LINK_RE = re.compile(OFFLINE_LINK_PATTERN)
+_OFFLINE_CMD_PREFIX_RE = re.compile(
+    r"^/?(?:offline|离线下载|离线|云上传)\b", re.IGNORECASE
+)
+_COMMAND_PREFIX_RE = re.compile(r"^/?(?:pansou|盘搜)\b\s*[:：]?\s*", re.IGNORECASE)
+_CANCEL_WORDS = frozenset({"取消", "退出", "算了", "不用了", "cancel", "exit", "quit", "q"})
+
+
+@dataclass(frozen=True, slots=True)
+class TargetDirEntry:
+    """Configured 115 destination folder entry."""
+
+    label: str
+    target: str
+
+
+def parse_dir_entry(raw: str) -> TargetDirEntry | None:
+    """Parse a directory entry ('path', 'cid', or 'alias|path') into TargetDirEntry."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+
+    if "|" in text:
+        alias, target = text.split("|", 1)
+        alias = alias.strip()
+        target = target.strip()
+        if not target:
+            return None
+        return TargetDirEntry(label=alias or target, target=target)
+
+    label = "/ (根目录)" if text in ("/", "0") else text
+    return TargetDirEntry(label=label, target=text)
+
+
+def get_configured_dirs(config: Any) -> list[TargetDirEntry]:
+    """Read configured 115 target directories, supporting single or multiple entries."""
+    raw_dirs = config.get("target_dirs")
+    candidates: list[str] = []
+
+    if isinstance(raw_dirs, (list, tuple)):
+        candidates.extend(str(item) for item in raw_dirs)
+    elif isinstance(raw_dirs, str) and raw_dirs.strip():
+        candidates.extend(re.split(r"[\r\n,，]+", raw_dirs))
+
+    if not candidates:
+        legacy_dir = config.get("target_dir")
+        if isinstance(legacy_dir, str) and legacy_dir.strip():
+            candidates.append(legacy_dir)
+
+    entries: list[TargetDirEntry] = []
+    seen_targets: set[str] = set()
+    for raw in candidates:
+        parsed = parse_dir_entry(raw)
+        if parsed and parsed.target not in seen_targets:
+            seen_targets.add(parsed.target)
+            entries.append(parsed)
+
+    if not entries:
+        entries.append(TargetDirEntry(label="/盘搜转存", target="/盘搜转存"))
+    return entries
+
+
+def parse_dir_choice(text: str, dirs: list[TargetDirEntry]) -> TargetDirEntry:
+    """Parse user reply for selecting a target directory."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        raise ValueError(f"请输入目录序号（1~{len(dirs)}），或回复「取消」退出。")
+
+    if cleaned.isdigit():
+        idx = int(cleaned)
+        if 1 <= idx <= len(dirs):
+            return dirs[idx - 1]
+        raise ValueError(
+            f"目录序号 {idx} 超出范围，请输入 1~{len(dirs)} 之间的数字，或回复「取消」退出。"
+        )
+
+    if cleaned.startswith("/"):
+        return TargetDirEntry(label=cleaned, target=cleaned)
+
+    raise ValueError(
+        f"未识别到有效目录，请回复序号 1~{len(dirs)} 或以 `/` 开头的自定义路径，回复「取消」退出。"
+    )
+
+
+def extract_natural_keyword(message: str) -> str:
+    """Extract search keyword from a natural-language trigger sentence."""
+    match = NATURAL_SEARCH_RE.match((message or "").strip())
+    if not match:
+        return ""
+    return match.group(1).strip()
+
+
+def extract_command_keyword(message: str) -> str:
+    """Extract search keyword from a /pansou or /盘搜 command message."""
+    text = _COMMAND_PREFIX_RE.sub("", (message or "").strip(), count=1).strip()
+    text = re.sub(r"^(?:找一下|找下|搜一下|搜下|搜索|查一下|查下)\s*", "", text).strip()
+    return text
+
+
+def extract_offline_links(text: str) -> list[str]:
+    """Extract deduplicated magnet and ed2k links from a message."""
+    links: list[str] = []
+    seen: set[str] = set()
+    for match in OFFLINE_LINK_RE.finditer(text or ""):
+        link = match.group(0).strip().rstrip(".,;，。；)）]】")
+        if link and link not in seen:
+            seen.add(link)
+            links.append(link)
+    return links
+
+
+def is_cancel_command(text: str) -> bool:
+    """Return True if the user replied with a cancellation word."""
+    return (text or "").strip().lower() in _CANCEL_WORDS
+
+
+def parse_selection(text: str, total: int) -> list[int]:
+    """Parse user-selected 1-based indices (supports single or multi-select)."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        raise ValueError(f"请输入序号（1~{total}），或回复「取消」退出。")
+
+    tokens = [tok for tok in re.split(r"[\s,，、;；]+", cleaned) if tok]
+    if not tokens or any(not tok.isdigit() for tok in tokens):
+        raise ValueError(f"未识别到有效序号，请输入 1~{total} 的数字（支持空格或逗号分隔多个），或回复「取消」退出。")
+
+    indices: list[int] = []
+    seen: set[int] = set()
+    for tok in tokens:
+        idx = int(tok)
+        if idx < 1 or idx > total:
+            raise ValueError(f"序号 {idx} 超出范围，请输入 1~{total} 之间的数字。")
+        if idx not in seen:
+            seen.add(idx)
+            indices.append(idx)
+    return indices
+
+
+def format_search_results(
+    keyword: str,
+    items: list[PanSouResource],
+    timeout_sec: int,
+    show_source: bool = True,
+) -> str:
+    """Format PanSou 115 results into a numbered message for user selection."""
+    lines = [f"🔍 为你找到 {len(items)} 条 115 资源（关键词：{keyword}）：", ""]
+    for item in items:
+        pwd_part = f"  提取码: {item.password}" if item.password else ""
+        lines.append(f"{item.index}. {item.title}")
+        lines.append(f"   🔗 {item.url}{pwd_part}")
+        if show_source and (item.source or item.datetime):
+            meta_parts: list[str] = []
+            if item.source:
+                meta_parts.append(f"来源: {item.source}")
+            if item.datetime:
+                meta_parts.append(f"时间: {item.datetime[:19].replace('T', ' ')}")
+            lines.append(f"   📌 {' | '.join(meta_parts)}")
+
+    lines.append("")
+    lines.append(
+        f"👉 请在 {timeout_sec} 秒内回复序号进行转存（如 `1`，支持多选如 `1 2`），回复「取消」退出。"
+    )
+    return "\n".join(lines)
+
+
+def format_dir_prompt(
+    selected_count: int,
+    dirs: list[TargetDirEntry],
+    timeout_sec: int,
+    header: str | None = None,
+) -> str:
+    """Format configured 115 directories for interactive user selection."""
+    title = header or f"📁 请选择要转存到的 115 目录（已选 {selected_count} 项资源）："
+    lines = [title, ""]
+    for idx, entry in enumerate(dirs, start=1):
+        if entry.label != entry.target:
+            lines.append(f"{idx}. {entry.label} ({entry.target})")
+        else:
+            lines.append(f"{idx}. {entry.label}")
+
+    lines.append("")
+    lines.append(
+        f"👉 请在 {timeout_sec} 秒内回复目录序号（如 `1`），或直接输入以 `/` 开头的自定义路径，回复「取消」退出。"
+    )
+    return "\n".join(lines)
+
+
+def format_offline_results(
+    result: OfflineSubmitResult115,
+    target_label: str,
+) -> str:
+    """Format 115 offline download submission results."""
+    display_dir = target_label.strip() or "/ (根目录)"
+    lines = [
+        f"☁️ 115 云上传任务提交结果（目标目录：{display_dir}，CID `{result.target_cid}`）：",
+        "",
+    ]
+    for idx, task in enumerate(result.tasks, start=1):
+        if task.success:
+            lines.append(f"✅ [{idx}] {task.name}")
+        else:
+            lines.append(f"❌ [{idx}] {task.name}\n   失败原因：{task.error}")
+    return "\n".join(lines)
+
+
+def format_transfer_results(
+    outcomes: list[tuple[PanSouResource, TransferResult115 | None, str | None]],
+    target_label: str,
+) -> str:
+    """Format 115 transfer outcomes into a clear summary message."""
+    display_dir = target_label.strip() or "/ (根目录)"
+    lines = [f"📦 115 网盘转存结果（目标目录：{display_dir}）：", ""]
+    for item, result, err in outcomes:
+        if result is not None:
+            lines.append(
+                f"✅ [{item.index}] {result.share_title or item.title}\n"
+                f"   已转存 {result.item_count} 个项目到目录 CID `{result.target_cid}`"
+            )
+        else:
+            lines.append(f"❌ [{item.index}] {item.title}\n   失败原因：{err}")
+    return "\n".join(lines)
+
+
+class Pansou115Plugin(Star):
+    """AstrBot plugin for searching 115 resources via PanSou and saving to 115 Cloud."""
+
+    def __init__(self, context: Context, config: AstrBotConfig) -> None:
+        super().__init__(context)
+        self.config = config
+        self._pansou_client: PanSouClient | None = None
+        self._pansou_cfg_key: tuple[str, str, str, str, int] | None = None
+
+    async def terminate(self) -> None:
+        """Release cached HTTP client resources when AstrBot unloads the plugin."""
+        if self._pansou_client is not None:
+            await self._pansou_client.close()
+            self._pansou_client = None
+
+    def _get_int_config(self, key: str, default: int, minimum: int = 1) -> int:
+        raw = self.config.get(key, default)
+        try:
+            return max(minimum, int(raw))
+        except (TypeError, ValueError):
+            return default
+
+    async def _get_pansou_client(self) -> PanSouClient:
+        url = str(self.config.get("pansou_url", "") or "").strip()
+        username = str(self.config.get("pansou_username", "") or "").strip()
+        password = str(self.config.get("pansou_password", "") or "")
+        token = str(self.config.get("pansou_token", "") or "").strip()
+        req_timeout = self._get_int_config("request_timeout", 20, minimum=3)
+
+        cfg_key = (url, username, password, token, req_timeout)
+        if self._pansou_client is not None and self._pansou_cfg_key == cfg_key:
+            return self._pansou_client
+
+        if self._pansou_client is not None:
+            await self._pansou_client.close()
+
+        client = PanSouClient(
+            base_url=url,
+            username=username,
+            password=password,
+            token=token,
+            timeout=req_timeout,
+        )
+        self._pansou_client = client
+        self._pansou_cfg_key = cfg_key
+        return client
+
+    def _create_115_client(self) -> Cloud115Client:
+        cookie = str(self.config.get("cookie_115", "") or "")
+        req_timeout = self._get_int_config("request_timeout", 20, minimum=3)
+        return Cloud115Client(cookie=cookie, timeout=req_timeout)
+
+    @filter.regex(NATURAL_SEARCH_PATTERN)
+    async def on_natural_search(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[object, None]:
+        """Handle natural-language search triggers like '用盘搜找一下xxx'."""
+        keyword = extract_natural_keyword(event.message_str)
+        if not keyword:
+            yield event.plain_result("请告诉我要搜索的关键词，例如：用盘搜找一下 流浪地球")
+            event.stop_event()
+            return
+
+        async for result in self._handle_search(event, keyword):
+            yield result
+
+    @filter.command("pansou", alias={"盘搜"})
+    async def on_command_search(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[object, None]:
+        """Handle slash command /盘搜 <关键词> or /pansou <关键词>."""
+        keyword = extract_command_keyword(event.message_str)
+        if not keyword:
+            yield event.plain_result(
+                "请提供搜索关键词，例如：/盘搜 流浪地球 或直接发送「用盘搜找一下 流浪地球」"
+            )
+            event.stop_event()
+            return
+
+        async for result in self._handle_search(event, keyword):
+            yield result
+
+    @filter.regex(OFFLINE_LINK_PATTERN)
+    async def on_offline_links_message(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[object, None]:
+        """Auto-detect copied magnet or ed2k links and upload them to 115 cloud."""
+        if not bool(self.config.get("enable_offline_auto_detect", True)):
+            return
+
+        raw_text = (event.message_str or "").strip()
+        if _OFFLINE_CMD_PREFIX_RE.match(raw_text):
+            return
+
+        links = extract_offline_links(raw_text)
+        if not links:
+            return
+
+        async for result in self._handle_offline_upload(event, links):
+            yield result
+
+    @filter.command("offline", alias={"离线", "离线下载", "云上传"})
+    async def on_offline_command(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[object, None]:
+        """Handle explicit /离线 or /云上传 command with magnet or ed2k links."""
+        links = extract_offline_links(event.message_str or "")
+        if not links:
+            yield event.plain_result(
+                "请在指令后附上磁力链接（magnet:?...）或 ed2k 链接（ed2k://|...），也可以直接复制链接发送给我。"
+            )
+            event.stop_event()
+            return
+
+        async for result in self._handle_offline_upload(event, links):
+            yield result
+
+    @filter.command("pansou_status", alias={"盘搜状态", "115状态"})
+    async def on_status(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[object, None]:
+        """Verify PanSou connectivity, 115 cookie validity, and target folder."""
+        lines = ["🔎 盘搜 115 插件状态检查：", ""]
+
+        try:
+            pansou = await self._get_pansou_client()
+            ok, msg = await pansou.check_health()
+            status_icon = "✅" if ok else "❌"
+            lines.append(f"{status_icon} 盘搜服务 ({pansou.base_url})：{msg}")
+        except PanSouError as exc:
+            lines.append(f"❌ 盘搜服务：{exc}")
+
+        dirs = get_configured_dirs(self.config)
+        client_115: Cloud115Client | None = None
+        try:
+            client_115 = self._create_115_client()
+            user = await client_115.check_login()
+            vip_tag = " [VIP]" if user.is_vip else ""
+            lines.append(f"✅ 115 账号：{user.user_name} (UID: {user.user_id}){vip_tag}")
+
+            mode_desc = (
+                "仅 1 个目录（选定资源后直接转存）"
+                if len(dirs) == 1
+                else f"共 {len(dirs)} 个目录（转存前将询问目标目录）"
+            )
+            lines.append(f"📁 转存策略：{mode_desc}")
+
+            for idx, entry in enumerate(dirs, start=1):
+                target = entry.target
+                prefix = f"  {idx}. {entry.label}" if entry.label == target else f"  {idx}. {entry.label} ({target})"
+                if target in ("", "/", "0"):
+                    lines.append(f"{prefix} -> ✅ 根目录 (CID: 0)")
+                elif target.isdigit():
+                    lines.append(f"{prefix} -> ✅ CID {target}")
+                else:
+                    dir_cid = await client_115.get_dir_id_by_path(target)
+                    if dir_cid:
+                        lines.append(f"{prefix} -> ✅ CID {dir_cid}")
+                    else:
+                        lines.append(f"{prefix} -> ℹ️ 目录暂不存在，转存时自动创建")
+        except Cloud115Error as exc:
+            lines.append(f"❌ 115 账号/目录：{exc}")
+        finally:
+            if client_115 is not None:
+                await client_115.close()
+
+        yield event.plain_result("\n".join(lines))
+        event.stop_event()
+
+    async def _submit_offline_links(
+        self,
+        links: list[str],
+        target_dir: str,
+    ) -> OfflineSubmitResult115:
+        """Submit magnet/ed2k links to 115 offline download."""
+        client_115 = self._create_115_client()
+        try:
+            return await client_115.add_offline_urls(links, target_dir=target_dir)
+        finally:
+            await client_115.close()
+
+    async def _handle_offline_upload(
+        self, event: AstrMessageEvent, links: list[str]
+    ) -> AsyncGenerator[object, None]:
+        """Handle magnet/ed2k cloud upload, prompting for folder when > 1 configured."""
+        try:
+            client_check = self._create_115_client()
+            await client_check.close()
+        except Cloud115Error as exc:
+            yield event.plain_result(f"❌ 115 云上传失败：{exc}")
+            event.stop_event()
+            return
+
+        dirs = get_configured_dirs(self.config)
+        select_timeout = self._get_int_config("select_timeout", 60, minimum=10)
+
+        if len(dirs) <= 1:
+            chosen_dir = dirs[0]
+            try:
+                result = await self._submit_offline_links(links, chosen_dir.target)
+                yield event.plain_result(format_offline_results(result, chosen_dir.label))
+            except Cloud115Error as exc:
+                yield event.plain_result(f"❌ 115 云上传失败：{exc}")
+            except Exception as exc:  # pragma: no cover - defensive guard
+                logger.error(f"Unexpected error during 115 offline upload: {exc}")
+                yield event.plain_result(f"❌ 云上传过程发生异常：{exc}")
+            finally:
+                event.stop_event()
+            return
+
+        yield event.plain_result(
+            format_dir_prompt(
+                selected_count=len(links),
+                dirs=dirs,
+                timeout_sec=select_timeout,
+                header=f"☁️ 检测到 {len(links)} 条离线链接，请选择要云上传到的 115 目录：",
+            )
+        )
+
+        @session_waiter(timeout=select_timeout, record_history_chains=False)
+        async def offline_dir_waiter(
+            controller: SessionController, reply_event: AstrMessageEvent
+        ) -> None:
+            reply_text = (reply_event.message_str or "").strip()
+            if is_cancel_command(reply_text):
+                await reply_event.send(reply_event.plain_result("已取消本次云上传。"))
+                controller.stop()
+                return
+
+            try:
+                chosen_dir = parse_dir_choice(reply_text, dirs)
+            except ValueError as exc:
+                await reply_event.send(reply_event.plain_result(str(exc)))
+                return
+
+            try:
+                result = await self._submit_offline_links(links, chosen_dir.target)
+                await reply_event.send(
+                    reply_event.plain_result(
+                        format_offline_results(result, chosen_dir.label)
+                    )
+                )
+            except Cloud115Error as exc:
+                await reply_event.send(
+                    reply_event.plain_result(f"❌ 115 云上传失败：{exc}")
+                )
+            except Exception as exc:  # pragma: no cover - defensive guard
+                logger.error(f"Unexpected error during 115 offline upload: {exc}")
+                await reply_event.send(
+                    reply_event.plain_result(f"❌ 云上传过程发生异常：{exc}")
+                )
+            finally:
+                controller.stop()
+
+        try:
+            await offline_dir_waiter(event)
+        except TimeoutError:
+            yield event.plain_result("⏱️ 等待选择目录超时，已自动取消本次云上传。")
+        finally:
+            event.stop_event()
+
+    async def _transfer_selected(
+        self,
+        items: list[PanSouResource],
+        target_dir: str,
+    ) -> list[tuple[PanSouResource, TransferResult115 | None, str | None]]:
+        """Transfer each selected 115 resource to the configured directory."""
+        client_115 = self._create_115_client()
+        outcomes: list[tuple[PanSouResource, TransferResult115 | None, str | None]] = []
+        try:
+            target_cid = await client_115.resolve_or_create_dir(target_dir)
+            for item in items:
+                try:
+                    res = await client_115.receive_share(
+                        share_code=item.share_code,
+                        receive_code=item.password,
+                        target_dir=target_dir,
+                        target_cid=target_cid,
+                    )
+                    outcomes.append((item, res, None))
+                except Cloud115Error as exc:
+                    outcomes.append((item, None, str(exc)))
+        finally:
+            await client_115.close()
+        return outcomes
+
+    async def _handle_search(
+        self, event: AstrMessageEvent, keyword: str
+    ) -> AsyncGenerator[object, None]:
+        """Run PanSou search, display 115 results, and wait for user selection."""
+        max_results = self._get_int_config("max_results", 10, minimum=1)
+        select_timeout = self._get_int_config("select_timeout", 60, minimum=10)
+        show_source = bool(self.config.get("show_source", True))
+        dirs = get_configured_dirs(self.config)
+
+        try:
+            pansou = await self._get_pansou_client()
+            items = await pansou.search_115(keyword, max_results=max_results)
+        except PanSouError as exc:
+            yield event.plain_result(f"❌ 盘搜搜索失败：{exc}")
+            event.stop_event()
+            return
+        except Exception as exc:  # pragma: no cover - defensive guard
+            logger.error(f"Unexpected error during PanSou search: {exc}")
+            yield event.plain_result(f"❌ 搜索发生异常：{exc}")
+            event.stop_event()
+            return
+
+        if not items:
+            yield event.plain_result(f"未在盘搜中找到「{keyword}」相关的 115 网盘资源。")
+            event.stop_event()
+            return
+
+        yield event.plain_result(
+            format_search_results(
+                keyword=keyword,
+                items=items,
+                timeout_sec=select_timeout,
+                show_source=show_source,
+            )
+        )
+
+        selected_items: list[PanSouResource] | None = None
+
+        async def _execute_transfer(
+            reply_event: AstrMessageEvent,
+            controller: SessionController,
+            chosen_items: list[PanSouResource],
+            chosen_dir: TargetDirEntry,
+        ) -> None:
+            try:
+                outcomes = await self._transfer_selected(chosen_items, chosen_dir.target)
+                await reply_event.send(
+                    reply_event.plain_result(
+                        format_transfer_results(outcomes, chosen_dir.label)
+                    )
+                )
+            except Cloud115Error as exc:
+                await reply_event.send(
+                    reply_event.plain_result(f"❌ 115 转存失败：{exc}")
+                )
+            except Exception as exc:  # pragma: no cover - defensive guard
+                logger.error(f"Unexpected error during 115 transfer: {exc}")
+                await reply_event.send(
+                    reply_event.plain_result(f"❌ 转存过程发生异常：{exc}")
+                )
+            finally:
+                controller.stop()
+
+        @session_waiter(timeout=select_timeout, record_history_chains=False)
+        async def select_waiter(
+            controller: SessionController, reply_event: AstrMessageEvent
+        ) -> None:
+            nonlocal selected_items
+            reply_text = (reply_event.message_str or "").strip()
+            if is_cancel_command(reply_text):
+                await reply_event.send(reply_event.plain_result("已取消本次转存。"))
+                controller.stop()
+                return
+
+            if selected_items is None:
+                try:
+                    indices = parse_selection(reply_text, len(items))
+                except ValueError as exc:
+                    await reply_event.send(reply_event.plain_result(str(exc)))
+                    return
+
+                chosen_items = [items[i - 1] for i in indices]
+                if len(dirs) <= 1:
+                    await _execute_transfer(reply_event, controller, chosen_items, dirs[0])
+                    return
+
+                selected_items = chosen_items
+                await reply_event.send(
+                    reply_event.plain_result(
+                        format_dir_prompt(len(selected_items), dirs, select_timeout)
+                    )
+                )
+                controller.keep(timeout=select_timeout, reset_timeout=True)
+                return
+
+            try:
+                chosen_dir = parse_dir_choice(reply_text, dirs)
+            except ValueError as exc:
+                await reply_event.send(reply_event.plain_result(str(exc)))
+                return
+
+            await _execute_transfer(reply_event, controller, selected_items, chosen_dir)
+
+        try:
+            await select_waiter(event)
+        except TimeoutError:
+            yield event.plain_result("⏱️ 等待选择超时，已自动取消本次盘搜转存。")
+        finally:
+            event.stop_event()

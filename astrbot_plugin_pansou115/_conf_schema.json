@@ -1,0 +1,73 @@
+{
+  "pansou_url": {
+    "description": "盘搜 (PanSou) 服务地址",
+    "type": "string",
+    "hint": "填写你部署的 PanSou API 地址，例如 http://127.0.0.1:8888",
+    "default": "http://127.0.0.1:8888"
+  },
+  "pansou_username": {
+    "description": "盘搜账号用户名（可选）",
+    "type": "string",
+    "hint": "如果 PanSou 开启了 AUTH_ENABLED 认证，请填写登录用户名；未开启可留空",
+    "default": ""
+  },
+  "pansou_password": {
+    "description": "盘搜账号密码（可选）",
+    "type": "string",
+    "hint": "如果 PanSou 开启了 AUTH_ENABLED 认证，请填写登录密码；未开启可留空",
+    "secret": true,
+    "default": ""
+  },
+  "pansou_token": {
+    "description": "盘搜 Bearer Token（可选）",
+    "type": "string",
+    "hint": "如已有 JWT Token 可直接填写；填写后将优先使用该 Token",
+    "secret": true,
+    "default": ""
+  },
+  "cookie_115": {
+    "description": "115 网盘 Cookie",
+    "type": "text",
+    "hint": "必填（用于转存）。从 115 网页版请求头中复制 Cookie，需包含 UID、CID、SEID 等字段",
+    "secret": true,
+    "default": ""
+  },
+  "target_dirs": {
+    "description": "115 网盘转存目录列表",
+    "type": "list",
+    "hint": "可配置一个或多个转存目录（支持路径如 /影视/电影、别名格式如 电影|/影视/电影，或目录 CID 数字，0 代表根目录）。仅配置 1 个目录时直接转存；配置大于 1 个目录时，转存前会询问转存到哪个目录",
+    "default": [
+      "/盘搜转存"
+    ]
+  },
+  "max_results": {
+    "description": "单次最大展示结果数",
+    "type": "int",
+    "hint": "每次搜索最多展示多少条 115 资源供选择（建议 5~15）",
+    "default": 10
+  },
+  "select_timeout": {
+    "description": "等待选择超时时间（秒）",
+    "type": "int",
+    "hint": "返回搜索结果后，等待用户回复序号进行转存的超时时间",
+    "default": 60
+  },
+  "request_timeout": {
+    "description": "网络请求超时时间（秒）",
+    "type": "int",
+    "hint": "调用盘搜 API 和 115 接口的 HTTP 超时时间",
+    "default": 20
+  },
+  "show_source": {
+    "description": "结果中显示来源与时间",
+    "type": "bool",
+    "hint": "开启后在搜索结果列表中展示资源来源频道/插件和更新时间",
+    "default": true
+  },
+  "enable_offline_auto_detect": {
+    "description": "自动识别磁力/ed2k链接并云上传",
+    "type": "bool",
+    "hint": "开启后直接复制发送 magnet:? 或 ed2k:// 链接即可自动触发 115 云下载；关闭后仅响应 /离线 或 /云上传 指令",
+    "default": true
+  }
+}
