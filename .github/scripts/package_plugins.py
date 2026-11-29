@@ -64,18 +64,13 @@ def sanitize_zip_stem(name: str, fallback: str) -> str:
 def package_plugin(
     plugin_dir: Path,
     dist_dir: Path,
-    used_stems: set[str] | None = None,
-) -> tuple[Path, dict[str, str]]:
-    """Package a single plugin directory into dist/<display_name>.zip."""
+) -> tuple[Path, str, dict[str, str]]:
+    """Package a single plugin directory into dist/<plugin_dir.name>.zip."""
     folder_name = plugin_dir.name
     meta = parse_metadata_fields(plugin_dir / "metadata.yaml")
     display = meta.get("display_name") or meta.get("name") or folder_name
-    stem = sanitize_zip_stem(display, folder_name)
-    if used_stems is not None:
-        if stem in used_stems:
-            stem = f"{stem}_{folder_name}"
-        used_stems.add(stem)
-    zip_path = dist_dir / f"{stem}.zip"
+    label_stem = sanitize_zip_stem(display, folder_name)
+    zip_path = dist_dir / f"{folder_name}.zip"
 
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for root, dirs, files in os.walk(plugin_dir):
@@ -93,7 +88,7 @@ def package_plugin(
                 arcname = Path(folder_name) / rel
                 zf.write(file_path, arcname.as_posix())
 
-    return zip_path, meta
+    return zip_path, f"{label_stem}.zip", meta
 
 
 def main() -> None:
@@ -110,19 +105,20 @@ def main() -> None:
     notes_lines = [
         "自动打包仓库内所有 AstrBot 插件（每个 `.zip` 均可直接在 AstrBot WebUI 中上传安装）。",
         "",
-        "| 插件目录 | 显示名称 | 版本 | 压缩包 |",
-        "| :--- | :--- | :--- | :--- |",
+        "| 插件目录 | 显示名称 | 版本 | Release 展示名 | 文件名 |",
+        "| :--- | :--- | :--- | :--- | :--- |",
     ]
+    asset_specs: list[str] = []
 
-    used_stems: set[str] = set()
     for pdir in plugin_dirs:
-        zip_path, meta = package_plugin(pdir, dist_dir, used_stems=used_stems)
+        zip_path, label_name, meta = package_plugin(pdir, dist_dir)
         display = meta.get("display_name") or meta.get("name") or pdir.name
         version = meta.get("version") or "-"
         notes_lines.append(
-            f"| `{pdir.name}` | {display} | `{version}` | `{zip_path.name}` |"
+            f"| `{pdir.name}` | {display} | `{version}` | `{label_name}` | `{zip_path.name}` |"
         )
-        print(f"Packaged: {zip_path.name} ({display} {version})")
+        asset_specs.append(f"dist/{zip_path.name}#{label_name}")
+        print(f"Packaged: {zip_path.name} -> label={label_name} ({display} {version})")
 
     commit_sha = os.environ.get("GITHUB_SHA", "")[:7]
     if commit_sha:
@@ -130,6 +126,9 @@ def main() -> None:
 
     (dist_dir / "RELEASE_NOTES.md").write_text(
         "\n".join(notes_lines) + "\n", encoding="utf-8"
+    )
+    (dist_dir / "assets.txt").write_text(
+        "\n".join(asset_specs) + "\n", encoding="utf-8"
     )
 
 

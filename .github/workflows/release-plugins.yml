@@ -36,6 +36,8 @@ jobs:
           git tag -f latest
           git push -f origin latest
 
+          mapfile -t ASSETS < dist/assets.txt
+
           if gh release view latest >/dev/null 2>&1; then
             while IFS= read -r asset; do
               if [[ "$asset" == *.zip ]]; then
@@ -45,9 +47,9 @@ jobs:
             gh release edit latest \
               --title "Latest AstrBot Plugins" \
               --notes-file dist/RELEASE_NOTES.md
-            gh release upload latest dist/*.zip --clobber
+            gh release upload latest "${ASSETS[@]}" --clobber
           else
-            gh release create latest dist/*.zip \
+            gh release create latest "${ASSETS[@]}" \
               --title "Latest AstrBot Plugins" \
               --notes-file dist/RELEASE_NOTES.md \
               --latest
