@@ -3,7 +3,50 @@
     "description": "API 服务地址",
     "type": "string",
     "default": "http://127.0.0.1:518",
-    "hint": "漫画库查询接口的 baseurl，插件将请求 {baseurl}/api/folders，例如 http://192.168.1.100:518",
+    "hint": "漫画库查询接口的 baseurl，支持省略 http://（例如 192.168.1.100:518），插件将请求 {baseurl}/api/folders。",
     "obvious_hint": true
+  },
+  "request_timeout": {
+    "description": "接口请求超时（秒）",
+    "type": "int",
+    "default": 15,
+    "slider": {
+      "min": 5,
+      "max": 120,
+      "step": 5
+    }
+  },
+  "cache_ttl": {
+    "description": "目录缓存有效期（秒）",
+    "type": "int",
+    "default": 60,
+    "slider": {
+      "min": 0,
+      "max": 600,
+      "step": 10
+    },
+    "hint": "短时缓存 /api/folders 结果，翻页与连续搜词更快；0 表示每次实时请求。"
+  },
+  "per_page": {
+    "description": "每页显示条目数",
+    "type": "int",
+    "default": 20,
+    "slider": {
+      "min": 5,
+      "max": 50,
+      "step": 5
+    }
+  },
+  "enable_regex_trigger": {
+    "description": "启用自然语言关键词触发",
+    "type": "bool",
+    "default": true,
+    "hint": "仅私聊生效：消息中出现“本地漫画 / 漫画库 / 漫画列表”时自动查询；若只使用指令或 AI 工具可关闭。"
+  },
+  "enable_llm_tool": {
+    "description": "允许大模型在私聊中自动查询漫库",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后在私聊中直接问“本地有没有某某漫画”即可由 AI 调用工具查询。"
   }
 }

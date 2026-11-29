@@ -1,7 +1,7 @@
 name: astrbot_plugin_mangalib
 display_name: 漫库速查
-desc: 漫库速查：查询本地漫画库概览与按名称搜索
-short_desc: 查询本地漫画库概览与搜索
-version: v1.0.1
+desc: 漫库速查：私聊查询本地漫画库概览、多词检索、分页浏览与 LLM 工具联动（禁止群聊使用）
+short_desc: 私聊查询本地漫画库概览与搜索
+version: v1.1.0
 author: hexb
 repo: https://gitee.com/hexbkyoma/astrbot_plugin_mangalib
