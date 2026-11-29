@@ -26,7 +26,7 @@ from .utils import (
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "AstrBot-ChatGPT2API-Image/0.2.1"
+USER_AGENT = "AstrBot-ChatGPT2API-Image/0.3.0"
 
 
 @dataclass(frozen=True)
@@ -36,6 +36,7 @@ class GeneratedImage:
     data: bytes
     mime_type: str = "image/png"
     source: str = ""
+    revised_prompt: str = ""
 
 
 class ChatGpt2ApiClient:
@@ -94,6 +95,43 @@ class ChatGpt2ApiClient:
     async def close(self) -> None:
         await self._http.aclose()
         await self._download_http.aclose()
+
+    async def check_connection(self) -> tuple[bool, str]:
+        """探测服务连通性与鉴权状态（访问 /v1/models）。"""
+        if not self.configured:
+            return False, "未配置服务地址或模型"
+
+        parts = urlsplit(self.base_url)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        path = parts.path.rstrip("/")
+        for suffix in ("/images/generations", "/images/edits"):
+            if path.endswith(suffix):
+                path = path[: -len(suffix)]
+                break
+        if path.endswith("/images"):
+            path = path[: -len("/images")]
+        models_url = (
+            f"{origin}{path}/models"
+            if path.endswith("/v1")
+            else f"{origin}{path}/v1/models"
+        )
+
+        try:
+            response = await self._http.get(
+                models_url, timeout=httpx.Timeout(8.0, connect=5.0)
+            )
+        except httpx.TimeoutException:
+            return False, "连接超时"
+        except httpx.HTTPError as exc:
+            return False, f"无法连接：{exc}"
+
+        if response.status_code in {401, 403}:
+            return False, f"鉴权失败（HTTP {response.status_code}）"
+        if response.status_code < 400:
+            return True, f"连通正常（HTTP {response.status_code}）"
+        if response.status_code == 404:
+            return True, "服务可达（该网关未开放 /v1/models 列表）"
+        return False, f"HTTP {response.status_code}"
 
     async def generate(
         self,
@@ -263,8 +301,8 @@ class ChatGpt2ApiClient:
         return images
 
     async def _images_from_body(self, body: Any) -> list[GeneratedImage]:
-        candidates: list[str] = []
-        for value in _iter_image_values(body):
+        candidates: list[tuple[str, str]] = []
+        for value, revised_prompt in _iter_image_candidates(body):
             text = value.strip()
             if not text:
                 continue
@@ -275,15 +313,17 @@ class ChatGpt2ApiClient:
                 or _looks_like_relative_image_url(text)
             ):
                 continue
-            candidates.append(text)
+            candidates.append((text, revised_prompt))
             if len(candidates) >= 8:
                 break
 
         images: list[GeneratedImage] = []
         errors: list[str] = []
-        for candidate in candidates:
+        for candidate, revised_prompt in candidates:
             try:
-                image = await self._load_candidate(candidate)
+                image = await self._load_candidate(
+                    candidate, revised_prompt=revised_prompt
+                )
             except ApiError as exc:
                 errors.append(str(exc))
                 continue
@@ -293,21 +333,29 @@ class ChatGpt2ApiClient:
             raise ApiError(errors[0])
         return images
 
-    async def _load_candidate(self, value: str) -> GeneratedImage:
+    async def _load_candidate(
+        self, value: str, *, revised_prompt: str = ""
+    ) -> GeneratedImage:
         if value.startswith("data:"):
-            return self._image_from_data_uri(value)
+            return self._image_from_data_uri(value, revised_prompt=revised_prompt)
         if value.startswith(("http://", "https://")):
-            return await self._download_image(value)
+            return await self._download_image(value, revised_prompt=revised_prompt)
 
         if value.startswith("/") or _looks_like_relative_image_url(value):
-            return await self._download_image(self._absolute_url(value))
+            return await self._download_image(
+                self._absolute_url(value), revised_prompt=revised_prompt
+            )
 
         data = _decode_base64(value)
         if not data:
             raise ApiError("接口返回的 base64 图片数据无法解码。")
-        return self._image_from_bytes(data, "", "base64")
+        return self._image_from_bytes(
+            data, "", "base64", revised_prompt=revised_prompt
+        )
 
-    def _image_from_data_uri(self, value: str) -> GeneratedImage:
+    def _image_from_data_uri(
+        self, value: str, *, revised_prompt: str = ""
+    ) -> GeneratedImage:
         header, separator, payload = value.partition(",")
         if not separator or ";base64" not in header.lower():
             raise ApiError("接口返回了不支持的 data URI 图片格式。")
@@ -315,13 +363,17 @@ class ChatGpt2ApiClient:
         if not data:
             raise ApiError("接口返回的 data URI 图片数据无法解码。")
         mime = header[5:].split(";", 1)[0].strip()
-        return self._image_from_bytes(data, mime, "data-uri")
+        return self._image_from_bytes(
+            data, mime, "data-uri", revised_prompt=revised_prompt
+        )
 
     def _image_from_bytes(
         self,
         data: bytes,
         mime_type: str,
         source: str,
+        *,
+        revised_prompt: str = "",
     ) -> GeneratedImage:
         if not data:
             raise ApiError("接口返回了空图片。")
@@ -339,6 +391,7 @@ class ChatGpt2ApiClient:
             data=data,
             mime_type=sniffed or declared or "image/png",
             source=source,
+            revised_prompt=revised_prompt,
         )
 
     def _absolute_url(self, value: str) -> str:
@@ -346,7 +399,9 @@ class ChatGpt2ApiClient:
         origin = f"{parts.scheme}://{parts.netloc}/"
         return urljoin(origin, value.lstrip("/"))
 
-    async def _download_image(self, url: str) -> GeneratedImage:
+    async def _download_image(
+        self, url: str, *, revised_prompt: str = ""
+    ) -> GeneratedImage:
         headers = {"User-Agent": USER_AGENT}
         if self.api_key and _same_origin(url, self.base_url):
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -366,6 +421,7 @@ class ChatGpt2ApiClient:
             response.content,
             response.headers.get("content-type", ""),
             url,
+            revised_prompt=revised_prompt,
         )
 
     @staticmethod
@@ -391,42 +447,61 @@ class ChatGpt2ApiClient:
         return _message_from_error(body) or truncate(str(body))
 
 
-def _iter_image_values(value: Any, depth: int = 0) -> Iterator[str]:
-    """从常见响应结构中惰性提取图片字段。"""
+def _iter_image_candidates(
+    value: Any, depth: int = 0, inherited_prompt: str = ""
+) -> Iterator[tuple[str, str]]:
+    """从常见响应结构中惰性提取 (图片字段, revised_prompt)。"""
     if depth > 5:
         return
     if isinstance(value, str):
-        yield value
+        yield value, inherited_prompt
         return
     if isinstance(value, list):
         for item in value:
-            yield from _iter_image_values(item, depth + 1)
+            yield from _iter_image_candidates(
+                item, depth + 1, inherited_prompt=inherited_prompt
+            )
         return
     if not isinstance(value, dict):
         return
+
+    revised = value.get("revised_prompt")
+    local_prompt = (
+        revised.strip() if isinstance(revised, str) and revised.strip() else inherited_prompt
+    )
 
     # 单个图片对象：只取一个字段，避免 b64 和 url 重复出图。
     for key in ("b64_json", "b64", "base64", "image_base64"):
         item = value.get(key)
         if isinstance(item, str) and item.strip():
-            yield item
+            yield item, local_prompt
             return
     for key in ("url", "image_url"):
         item = value.get(key)
         if isinstance(item, str) and item.strip():
-            yield item
+            yield item, local_prompt
             return
     image = value.get("image")
     if isinstance(image, str) and image.strip():
-        yield image
+        yield image, local_prompt
         return
     if isinstance(image, (dict, list)):
-        yield from _iter_image_values(image, depth + 1)
+        yield from _iter_image_candidates(
+            image, depth + 1, inherited_prompt=local_prompt
+        )
         return
 
     for key in ("data", "images", "output", "result"):
         if key in value:
-            yield from _iter_image_values(value[key], depth + 1)
+            yield from _iter_image_candidates(
+                value[key], depth + 1, inherited_prompt=local_prompt
+            )
+
+
+def _iter_image_values(value: Any, depth: int = 0) -> Iterator[str]:
+    """兼容旧调用：仅提取图片字段字符串。"""
+    for item, _ in _iter_image_candidates(value, depth):
+        yield item
 
 
 def _looks_like_base64(value: str) -> bool:

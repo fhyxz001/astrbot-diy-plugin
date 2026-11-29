@@ -3,11 +3,53 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
 DEFAULT_COMMANDS = ("st", "生图", "绘图")
 EDIT_COMMANDS = ("改图", "修图", "图片编辑", "edit")
+CONTINUE_EDIT_COMMANDS = ("微调", "继续改")
+HELP_SUBCOMMANDS = frozenset({"帮助", "help", "?", "？"})
+STATUS_SUBCOMMANDS = frozenset({"状态", "自检", "检查", "status", "check"})
+EDIT_CANCEL_WORDS = frozenset(
+    {"取消", "算了", "不用了", "不改了", "退出", "结束", "cancel"}
+)
+USE_LAST_IMAGE_WORDS = frozenset(
+    {"用上一张", "上一张", "继续", "用刚才那张", "刚才那张", "last"}
+)
 MAX_IMAGE_BYTES = 30 * 1024 * 1024
+
+_ASPECT_SIZE_MAP = {
+    "1:1": "1024x1024",
+    "16:9": "1536x1024",
+    "3:2": "1536x1024",
+    "9:16": "1024x1536",
+    "2:3": "1024x1536",
+}
+_SHORTHAND_SIZE_MAP = {
+    "横屏": "1536x1024",
+    "横图": "1536x1024",
+    "竖屏": "1024x1536",
+    "竖图": "1024x1536",
+    "方图": "1024x1024",
+}
+_SHORTHAND_QUALITY_MAP = {
+    "高清": "high",
+    "高画质": "high",
+    "标清": "low",
+    "快速": "low",
+}
+_VALID_QUALITIES = frozenset({"low", "medium", "high", "auto"})
+
+
+@dataclass(frozen=True)
+class InlineOptions:
+    """从用户提示词中解析出的单次覆盖参数。"""
+
+    prompt: str
+    count: int | None = None
+    size: str | None = None
+    quality: str | None = None
 
 _TRIM_CHARS = " \t\r\n\u3000"
 _SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
@@ -175,3 +217,109 @@ def truncate(text: object, limit: int = 300) -> str:
     if len(compact) <= limit:
         return compact
     return f"{compact[:limit]}…"
+
+
+def is_cancel_edit(text: object) -> bool:
+    """判断用户是否想取消等待补发图片。"""
+    cleaned = str(text or "").strip(_TRIM_CHARS + "。.!！?？~～")
+    return cleaned.lower() in EDIT_CANCEL_WORDS
+
+
+def is_use_last_image(text: object) -> bool:
+    """判断用户是否选择直接基于上一张生成的图片改图。"""
+    cleaned = str(text or "").strip(_TRIM_CHARS + "。.!！?？~～")
+    return cleaned.lower() in USE_LAST_IMAGE_WORDS
+
+
+def parse_inline_options(
+    raw_prompt: str, *, max_count: int = 4
+) -> InlineOptions:
+    """解析提示词中的 --n / --size / --ar / --q 等临时覆盖参数并从提示词移除。"""
+    text = str(raw_prompt or "").strip(_TRIM_CHARS)
+    if not text:
+        return InlineOptions(prompt="")
+
+    count: int | None = None
+    size: str | None = None
+    quality: str | None = None
+
+    def _take_count(match: re.Match[str]) -> str:
+        nonlocal count
+        try:
+            num = int(match.group(1))
+        except ValueError:
+            return match.group(0)
+        count = max(1, min(max_count, num))
+        return " "
+
+    def _take_size(match: re.Match[str]) -> str:
+        nonlocal size
+        val = match.group(1).strip().lower()
+        if val == "auto" or re.fullmatch(r"\d{3,4}[xX*×]\d{3,4}", val):
+            size = val.replace("*", "x").replace("×", "x")
+            return " "
+        return match.group(0)
+
+    def _take_ar(match: re.Match[str]) -> str:
+        nonlocal size
+        ratio = match.group(1).replace("：", ":")
+        mapped = _ASPECT_SIZE_MAP.get(ratio)
+        if mapped:
+            size = mapped
+            return " "
+        return match.group(0)
+
+    def _take_quality(match: re.Match[str]) -> str:
+        nonlocal quality
+        val = match.group(1).strip().lower()
+        if val in _VALID_QUALITIES:
+            quality = val
+            return " "
+        return match.group(0)
+
+    def _take_shorthand(match: re.Match[str]) -> str:
+        nonlocal size, quality
+        token = match.group(1)
+        if token in _SHORTHAND_SIZE_MAP:
+            size = _SHORTHAND_SIZE_MAP[token]
+            return " "
+        if token in _SHORTHAND_QUALITY_MAP:
+            quality = _SHORTHAND_QUALITY_MAP[token]
+            return " "
+        return match.group(0)
+
+    # 使用前瞻/后瞻边界，避免误伤正常文本中的字符
+    text = re.sub(
+        r"(?:^|(?<=\s))(?:--n|-n)(?:=|\s+)(\d{1,2})(?=$|\s)",
+        _take_count,
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"(?:^|(?<=\s))(?:--size|-s)(?:=|\s+)([0-9xX*×]+|auto)(?=$|\s)",
+        _take_size,
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"(?:^|(?<=\s))--ar(?:=|\s+)(\d{1,2}[:：]\d{1,2})(?=$|\s)",
+        _take_ar,
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"(?:^|(?<=\s))(?:--quality|--q|-q)(?:=|\s+)([a-zA-Z]+)(?=$|\s)",
+        _take_quality,
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"(?:^|(?<=\s))--(横屏|横图|竖屏|竖图|方图|高清|高画质|标清|快速)(?=$|\s)",
+        _take_shorthand,
+        text,
+    )
+
+    # 清理移除参数后多余的空格，但保留换行结构
+    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in text.splitlines()]
+    cleaned = "\n".join(line for line in lines if line).strip()
+    return InlineOptions(prompt=cleaned, count=count, size=size, quality=quality)

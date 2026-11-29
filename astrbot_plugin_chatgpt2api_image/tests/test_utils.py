@@ -7,8 +7,11 @@ from core.utils import (
     build_endpoint,
     extract_prompt,
     guess_image_extension,
+    is_cancel_edit,
+    is_use_last_image,
     normalize_api_key,
     normalize_base_url,
+    parse_inline_options,
     sniff_image_mime,
     starts_with_command,
 )
@@ -134,6 +137,34 @@ class UtilsTest(unittest.TestCase):
         self.assertEqual(normalize_api_key("Bearer abc"), "abc")
         self.assertEqual(normalize_api_key("bearer abc"), "abc")
         self.assertEqual(normalize_api_key(None), "")
+
+    def test_parse_inline_options(self) -> None:
+        parsed = parse_inline_options("一只橘猫 --ar 16:9 --n 3 --q high")
+        self.assertEqual(parsed.prompt, "一只橘猫")
+        self.assertEqual(parsed.size, "1536x1024")
+        self.assertEqual(parsed.count, 3)
+        self.assertEqual(parsed.quality, "high")
+
+        shorthand = parse_inline_options("--竖屏 --高清 赛博朋克城市")
+        self.assertEqual(shorthand.prompt, "赛博朋克城市")
+        self.assertEqual(shorthand.size, "1024x1536")
+        self.assertEqual(shorthand.quality, "high")
+
+        natural = parse_inline_options("画一张16:9的横屏壁纸")
+        self.assertEqual(natural.prompt, "画一张16:9的横屏壁纸")
+        self.assertIsNone(natural.size)
+
+        clamped = parse_inline_options("海边日落 --n 99", max_count=4)
+        self.assertEqual(clamped.count, 4)
+        self.assertEqual(clamped.prompt, "海边日落")
+
+    def test_edit_control_words(self) -> None:
+        self.assertTrue(is_cancel_edit("取消"))
+        self.assertTrue(is_cancel_edit("算了！"))
+        self.assertFalse(is_cancel_edit("取消背景里的路人"))
+        self.assertTrue(is_use_last_image("用上一张"))
+        self.assertTrue(is_use_last_image("继续"))
+        self.assertFalse(is_use_last_image("继续画一只狗"))
 
 
 if __name__ == "__main__":

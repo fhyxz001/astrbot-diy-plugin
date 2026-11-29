@@ -90,5 +90,40 @@
       "step": 1
     },
     "hint": "图片发出后仍会保存在插件数据目录，超过时长会在下次生图时自动清理。"
+  },
+  "last_image_ttl": {
+    "description": "上下文图片记忆时长（秒）",
+    "type": "int",
+    "default": 600,
+    "slider": {
+      "min": 60,
+      "max": 3600,
+      "step": 60
+    },
+    "hint": "用于“用上一张 / /微调”连续修图，以及“先发图再发 /改图”的记忆有效期。"
+  },
+  "show_progress_hint": {
+    "description": "发送进度与排队提示",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后开始生图/排队时会先回复等待提示；关闭则静默生成，完成后直接发图，减少刷屏。"
+  },
+  "merge_multi_images": {
+    "description": "多张图片合并为一条消息发送",
+    "type": "bool",
+    "default": true,
+    "hint": "生成多张图片时将文字与所有图片打包在同一条消息中发出（个别平台不支持时可关闭）。"
+  },
+  "show_revised_prompt": {
+    "description": "展示服务端润色后的提示词",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，如果服务端返回了 revised_prompt，会在结果中附带展示。"
+  },
+  "enable_llm_tool": {
+    "description": "允许大模型在对话中自动生图",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后可在自然对话中直接说“帮我画一张……”由 AI 自动调用本插件生成图片。"
   }
 }

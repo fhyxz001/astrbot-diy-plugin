@@ -47,6 +47,7 @@ class ChatGpt2ApiClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(images), 1)
         self.assertEqual(images[0].data, PNG_BYTES)
         self.assertEqual(images[0].mime_type, "image/png")
+        self.assertEqual(images[0].revised_prompt, "cat")
 
         request = self.requests[0]
         self.assertEqual(request.method, "POST")
