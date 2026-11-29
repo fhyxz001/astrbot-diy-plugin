@@ -1,8 +1,8 @@
 name: azusa_pt_agent
 display_name: 梓喵 PT 助手
-desc: Azusa (梓喵) PT 站助手：搜索种子、查看详情/下载链接、个人数据、魔力值、勋章、人物卡、收藏、站内信等。仅私聊可用，敏感操作需二次确认。
-short_desc: Azusa 梓喵 PT 站助手
-help: 发送「azusa 帮助」查看完整命令列表，也支持自然语言对话操作。
-version: v1.0.0
+desc: Azusa (梓喵) PT 站漫画搜索与下载助手：支持关键词搜索、详情查看、获取下载链接及推送到 qBittorrent。仅私聊可用。
+short_desc: Azusa 梓喵 PT 漫画搜索与下载
+help: 发送「azusa 帮助」查看命令列表，也支持自然语言搜索与下载。
+version: v1.1.0
 author: azusa
 repo: https://gitee.com/hexbkyoma/azusa_plugin

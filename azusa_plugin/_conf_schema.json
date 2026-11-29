@@ -7,7 +7,13 @@
   "user_agent": {
     "description": "（可选）请求使用的 User-Agent，留空使用默认的 Chrome UA",
     "type": "string",
-    "default": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
+    "default": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+  },
+  "allowed_umos": {
+    "description": "（可选）允许操作本插件的私聊 UMO 白名单",
+    "type": "list",
+    "default": [],
+    "hint": "留空则默认绑定首次授权时的私聊会话；填写后仅白名单内的私聊 UMO 可使用。"
   },
   "per_page": {
     "description": "列表类查询每页返回数量（1-100）",
@@ -18,6 +24,12 @@
     "description": "二次确认的等待时长（秒），超时后需重新发起操作",
     "type": "int",
     "default": 180
+  },
+  "confirm_before_push": {
+    "description": "推送到 qBittorrent 前是否需要二次确认",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后每次推送下载都需回复「确认」才会提交到 qB；默认关闭以便快捷推送。"
   },
   "qb_url": {
     "description": "qBittorrent WebUI 地址，如 http://127.0.0.1:8080，留空则禁用推送下载",

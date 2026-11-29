@@ -21,7 +21,7 @@ SIGN_PATH = "/agent.php"
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 ERROR_HINTS = {
@@ -64,14 +64,24 @@ def _check_envelope(payload) -> dict:
     return payload.get("data") or {}
 
 
-async def _post_unsigned(action: str, body_params: dict, timeout: float = 30.0,
-                         user_agent: str = "") -> dict:
+async def _post_unsigned(
+    action: str,
+    body_params: dict,
+    timeout: float = 30.0,
+    user_agent: str = "",
+    session: aiohttp.ClientSession | None = None,
+) -> dict:
     """免签名的 action（device.authorize / device.token）"""
     body = json.dumps(body_params, ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if user_agent:
         headers["User-Agent"] = user_agent
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
+
+    owns_session = session is None
+    if owns_session:
+        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout))
+
+    try:
         async with session.post(
             BASE_URL + "?action=" + _rfc3986(action), data=body, headers=headers
         ) as resp:
@@ -79,22 +89,45 @@ async def _post_unsigned(action: str, body_params: dict, timeout: float = 30.0,
                 payload = await resp.json(content_type=None)
             except Exception:
                 raise AzusaAPIError(5000, f"HTTP {resp.status}，响应解析失败")
+    except aiohttp.ClientError as e:
+        raise AzusaAPIError(5000, f"网络请求失败：{e}")
+    finally:
+        if owns_session:
+            await session.close()
     return _check_envelope(payload)
 
 
-async def device_authorize(client_name: str, scopes: str = "*", timeout: float = 30.0,
-                           user_agent: str = "") -> dict:
+async def device_authorize(
+    client_name: str,
+    scopes: str = "*",
+    timeout: float = 30.0,
+    user_agent: str = "",
+    session: aiohttp.ClientSession | None = None,
+) -> dict:
     """申请设备码，返回 device_code / user_code / verification_uri 等"""
     return await _post_unsigned(
-        "device.authorize", {"client_name": client_name, "scopes": scopes},
-        timeout, user_agent,
+        "device.authorize",
+        {"client_name": client_name, "scopes": scopes},
+        timeout,
+        user_agent,
+        session=session,
     )
 
 
-async def device_token(device_code: str, timeout: float = 30.0, user_agent: str = "") -> dict:
+async def device_token(
+    device_code: str,
+    timeout: float = 30.0,
+    user_agent: str = "",
+    session: aiohttp.ClientSession | None = None,
+) -> dict:
     """轮询换取凭证，data.status: pending/slow_down/approved/denied/consumed/expired"""
-    return await _post_unsigned("device.token", {"device_code": device_code},
-                                timeout, user_agent)
+    return await _post_unsigned(
+        "device.token",
+        {"device_code": device_code},
+        timeout,
+        user_agent,
+        session=session,
+    )
 
 
 class AzusaClient:
