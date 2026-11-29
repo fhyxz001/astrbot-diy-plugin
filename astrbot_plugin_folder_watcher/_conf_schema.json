@@ -97,6 +97,17 @@
     },
     "hint": "检测到变化后再等待这么久，把同一批变化合并成一条消息。0 表示不等待。"
   },
+  "stable_checks": {
+    "description": "新增文件稳定确认次数",
+    "type": "int",
+    "default": 1,
+    "slider": {
+      "min": 0,
+      "max": 5,
+      "step": 1
+    },
+    "hint": "防止大文件刚创建/仍在写入时提前推送。0 表示发现即推送；1 表示需连续两次扫描大小与修改时间未变后再推送（推荐）。"
+  },
   "max_files_per_message": {
     "description": "单条消息最多列出的文件数",
     "type": "int",
@@ -113,6 +124,14 @@
     "type": "bool",
     "default": true,
     "hint": "开启后会调用当前聊天模型，结合人格把生硬的模板提醒改写成自然的话术。注意：用途、路径、文件名会发送给模型提供商。关闭则直接发送原始模板。"
+  },
+  "ai_mode": {
+    "description": "AI 润色模式",
+    "type": "string",
+    "default": "intro",
+    "options": ["intro", "full"],
+    "labels": ["开场白 + 精确清单（推荐，零漏报省 Token）", "AI 全文改写（原版模式）"],
+    "hint": "intro 模式下 AI 只生成 1-2 句人格化开场播报，路径和文件清单由程序原样拼接；full 模式下由 AI 输出整段文本并做事实校验。"
   },
   "ai_provider_id": {
     "description": "润色使用的模型提供商",
