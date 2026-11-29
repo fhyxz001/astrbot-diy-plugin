@@ -29,6 +29,8 @@ DEFAULT_TRIGGER_KEYWORDS: tuple[str, ...] = (
 )
 
 VALID_TYPES = ("day", "week", "month", "year")
+VALID_IMAGE_HOSTS = ("catbox", "litterbox", "pomf")
+VALID_LITTERBOX_TTLS = ("1h", "12h", "24h", "72h")
 
 
 def _as_bool(value: Any, default: bool = False) -> bool:
@@ -138,6 +140,11 @@ class PluginSettings:
     open_download_key: str = DEFAULT_OPEN_DOWNLOAD_KEY
     download_subdir: str = ""
     verify_ssl: bool = True
+    image_host: str = "catbox"
+    image_host_userhash: str = ""
+    litterbox_ttl: str = "24h"
+    image_host_custom_url: str = ""
+    image_host_fallback: bool = True
     user_agent: str = "AstrBot-RankPoster/2.1.0 (+https://gitee.com/hexbkyoma/astrbot-rank-poster)"
 
     @classmethod
@@ -146,6 +153,14 @@ class PluginSettings:
         default_type = _as_str(data.get("default_type"), "day").lower()
         if default_type not in VALID_TYPES:
             default_type = "day"
+
+        image_host = _as_str(data.get("image_host"), "catbox").lower()
+        if image_host not in VALID_IMAGE_HOSTS:
+            image_host = "catbox"
+
+        litterbox_ttl = _as_str(data.get("litterbox_ttl"), "24h").lower()
+        if litterbox_ttl not in VALID_LITTERBOX_TTLS:
+            litterbox_ttl = "24h"
 
         # 配置项缺失时用默认值；用户显式清空（""）则视为未配置。
         server_raw = data.get("server_url")
@@ -168,4 +183,9 @@ class PluginSettings:
             open_download_key=_as_str(open_key_raw),
             download_subdir=_as_str(data.get("download_subdir")).strip("/\\ "),
             verify_ssl=_as_bool(data.get("verify_ssl"), True),
+            image_host=image_host,
+            image_host_userhash=_as_str(data.get("image_host_userhash")),
+            litterbox_ttl=litterbox_ttl,
+            image_host_custom_url=_as_str(data.get("image_host_custom_url")),
+            image_host_fallback=_as_bool(data.get("image_host_fallback"), True),
         )

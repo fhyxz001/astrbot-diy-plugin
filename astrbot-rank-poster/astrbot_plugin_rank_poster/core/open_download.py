@@ -16,7 +16,8 @@ import asyncio
 import json
 import re
 from pathlib import Path
-from urllib.parse import urlsplit
+from typing import Any
+from urllib.parse import quote, urlsplit
 
 import aiohttp
 
@@ -24,6 +25,23 @@ from .config import PluginSettings
 
 SAFE_EXTENSIONS = {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".ts", ".flv"}
 SUBMIT_PATH = "/api/open/download"
+
+
+def format_file_size(size: Any) -> str:
+    """将字节数格式化为可读的文件大小。"""
+    try:
+        num = int(size)
+    except (TypeError, ValueError):
+        return ""
+    if num < 0:
+        return ""
+    units = ("B", "KB", "MB", "GB", "TB")
+    value = float(num)
+    for unit in units:
+        if value < 1024.0 or unit == units[-1]:
+            return f"{int(value)} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{num} B"
 
 
 class OpenDownloadError(Exception):
@@ -117,6 +135,49 @@ class OpenDownloadClient:
         task = data.get("task")
         if not isinstance(task, dict) or not task.get("task_id"):
             raise OpenDownloadError("下载服务返回缺少 task_id。")
+        return task
+
+    async def get_status(self, task_id: str) -> dict:
+        """查询单个下载任务状态，返回 task 字典（含 status/size/error/path 等）。"""
+        if not self.base_url:
+            raise OpenDownloadError("未配置下载服务地址，请在插件配置里填写 server_url。")
+        clean_id = (task_id or "").strip()
+        if not clean_id:
+            raise OpenDownloadError("任务 ID 不能为空。")
+
+        status_url = f"{self.submit_url}/{quote(clean_id, safe='')}"
+        try:
+            async with self.session.get(
+                status_url,
+                ssl=self.ssl,
+                timeout=aiohttp.ClientTimeout(total=self.timeout),
+            ) as response:
+                status = response.status
+                text = (await response.text()).strip()
+        except asyncio.TimeoutError as exc:
+            raise OpenDownloadError(f"查询下载进度超时：{self.base_url}") from exc
+        except aiohttp.ClientError as exc:
+            raise OpenDownloadError(f"无法连接下载服务 {self.base_url}：{exc}") from exc
+        except ValueError as exc:
+            raise OpenDownloadError(f"下载服务地址不合法：{self.base_url}（{exc}）") from exc
+
+        data = None
+        if text:
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                data = None
+
+        if status == 404:
+            raise OpenDownloadError(self._detail(status, text, data) or "任务不存在或已过期")
+        if status != 200:
+            raise OpenDownloadError(f"下载服务返回 HTTP {status}：{self._detail(status, text, data)}")
+        if not isinstance(data, dict) or not data.get("ok"):
+            raise OpenDownloadError(f"下载服务返回异常：{self._detail(status, text, data)}")
+
+        task = data.get("task")
+        if not isinstance(task, dict) or not task.get("task_id"):
+            raise OpenDownloadError("下载服务返回缺少 task 信息。")
         return task
 
     async def probe(self) -> None:

@@ -38,9 +38,14 @@ from astrbot_plugin_rank_poster.core.config import (  # noqa: E402
     DEFAULT_OPEN_DOWNLOAD_KEY,
     PluginSettings,
 )
+from astrbot_plugin_rank_poster.core.image_host import (  # noqa: E402
+    ImageHostClient,
+    ImageHostError,
+)
 from astrbot_plugin_rank_poster.core.open_download import (  # noqa: E402
     OpenDownloadClient,
     build_target_path,
+    format_file_size,
 )
 from astrbot_plugin_rank_poster.core.parsing import (  # noqa: E402
     detect_page,
@@ -65,8 +70,12 @@ class MockState:
         self.image_calls: list[tuple[str, int]] = []
         self.link_calls: list[tuple[str, int]] = []
         self.submit_calls: list[dict] = []
+        self.upload_calls: list[dict] = []
+        self.uploaded_images: dict[str, bytes] = {}
+        self.tasks: dict[str, dict] = {}
         self.open_key = "test-key"
         self.download_root = "/data/downloads"
+        self.fail_catbox = False
 
 
 def build_app(state: MockState) -> web.Application:
@@ -130,25 +139,90 @@ def build_app(state: MockState) -> web.Application:
             return web.json_response({"ok": False, "error": "下载路径不能为空"}, status=400)
 
         resolved = f"{state.download_root}/{path}"
-        return web.json_response(
-            {
-                "ok": True,
-                "task": {
-                    "task_id": uuid.uuid4().hex,
-                    "url": url,
-                    "path": resolved,
-                    "status": "pending",
-                    "error": None,
-                    "size": None,
-                    "created_at": "2026-11-04 16:38:48",
-                    "finished_at": None,
-                },
-            }
-        )
+        task_id = uuid.uuid4().hex
+        task = {
+            "task_id": task_id,
+            "url": url,
+            "path": resolved,
+            "status": "pending",
+            "error": None,
+            "size": None,
+            "created_at": "2026-11-04 16:38:48",
+            "finished_at": None,
+        }
+        state.tasks[task_id] = task
+        return web.json_response({"ok": True, "task": task})
+
+    async def open_download_status(request: web.Request):
+        task_id = request.match_info["task_id"]
+        task = state.tasks.get(task_id)
+        if task is None:
+            return web.json_response({"ok": False, "error": "任务不存在或已过期"}, status=404)
+        return web.json_response({"ok": True, "task": task})
+
+    async def mock_catbox(request: web.Request):
+        if state.fail_catbox:
+            return web.Response(text="catbox busy", status=503)
+        reader = await request.multipart()
+        fields: dict[str, str] = {}
+        file_bytes = b""
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "fileToUpload":
+                file_bytes = await part.read()
+            else:
+                fields[part.name] = await part.text()
+        file_id = uuid.uuid4().hex[:8]
+        origin = str(request.url.origin())
+        url = f"{origin}/files/{file_id}.jpg"
+        state.uploaded_images[url] = file_bytes
+        state.upload_calls.append({"provider": "catbox", "fields": fields, "size": len(file_bytes), "url": url})
+        return web.Response(text=url)
+
+    async def mock_litterbox(request: web.Request):
+        reader = await request.multipart()
+        fields: dict[str, str] = {}
+        file_bytes = b""
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "fileToUpload":
+                file_bytes = await part.read()
+            else:
+                fields[part.name] = await part.text()
+        file_id = uuid.uuid4().hex[:8]
+        origin = str(request.url.origin())
+        url = f"{origin}/tmp/{file_id}.jpg"
+        state.uploaded_images[url] = file_bytes
+        state.upload_calls.append({"provider": "litterbox", "fields": fields, "size": len(file_bytes), "url": url})
+        return web.Response(text=url)
+
+    async def mock_pomf(request: web.Request):
+        reader = await request.multipart()
+        file_bytes = b""
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "files[]":
+                file_bytes = await part.read()
+        file_id = uuid.uuid4().hex[:8]
+        origin = str(request.url.origin())
+        url = f"{origin}/pomf/{file_id}.jpg"
+        state.uploaded_images[url] = file_bytes
+        state.upload_calls.append({"provider": "pomf", "fields": {}, "size": len(file_bytes), "url": url})
+        return web.json_response({"success": True, "files": [{"url": url}]})
 
     app.router.add_get("/api/rank-poster/image", image)
     app.router.add_get("/api/rank-poster/links", links)
     app.router.add_post("/api/open/download", open_download)
+    app.router.add_get("/api/open/download/{task_id}", open_download_status)
+    app.router.add_post("/mock/catbox", mock_catbox)
+    app.router.add_post("/mock/litterbox", mock_litterbox)
+    app.router.add_post("/mock/pomf", mock_pomf)
     return app
 
 
@@ -249,6 +323,9 @@ def test_parsing() -> None:
         == "x",
         "错误详情解析失败",
     )
+    check(format_file_size(15728640) == "15.0 MB", "文件大小格式化异常")
+    check(default.image_host == "catbox", "默认图床应为 catbox")
+    check(default.image_host_fallback is True, "默认应开启备用图床回退")
 
 
 async def test_flow() -> None:
@@ -276,10 +353,15 @@ async def test_flow() -> None:
     context = FakeContext()
     plugin = RankPosterPlugin(context, config)
     await plugin.initialize()
+    plugin._image_host_endpoints = {
+        "catbox": f"{base}/mock/catbox",
+        "litterbox": f"{base}/mock/litterbox",
+        "pomf": f"{base}/mock/pomf",
+    }
     umo = "aiocqhttp:GroupMessage:100"
 
     try:
-        # 1. 关键词触发：必须同时请求两个接口
+        # 1. 关键词触发：必须同时请求两个接口，并上传图床返回链接而非直接发图
         event = FakeEvent(umo=umo)
         results = await say(plugin, event, "排行榜")
         check(event.stopped, "触发后应终止事件传播")
@@ -287,11 +369,13 @@ async def test_flow() -> None:
         check(state.link_calls == [("day", 1)], f"链接接口调用异常：{state.link_calls}")
 
         image_paths = [value for kind, value in results if kind == "image"]
-        check(len(image_paths) == 1, "应发送一张海报")
-        check(Path(image_paths[0]).exists(), "海报文件应存在")
-        with Image.open(image_paths[0]) as poster:
+        check(len(image_paths) == 0, f"不应直接发送图片：{image_paths}")
+        check(len(state.upload_calls) == 1, f"应上传图床 1 次：{state.upload_calls}")
+        uploaded_url = state.upload_calls[-1]["url"]
+        with Image.open(io.BytesIO(state.uploaded_images[uploaded_url])) as poster:
             check(poster.size == (576, GROUP_HEIGHT), f"第1页海报尺寸异常：{poster.size}")
         prompt = "\n".join(texts_of(results))
+        check(uploaded_url in prompt, f"回复未包含图床链接：{prompt}")
         check("序号 1-10" in prompt, f"提示缺少序号范围：{prompt}")
         check("回复 0" in prompt, "提示缺少 0 取消说明")
 
@@ -305,7 +389,7 @@ async def test_flow() -> None:
         check(state.link_calls[-1] == ("week", 1), f"切周榜链接失败：{state.link_calls}")
         check(plugin._states[umo].type_key == "week", "状态未切到周榜")
 
-        # 3. 翻页：请求 groups=2 并裁剪出第 2 组
+        # 3. 翻页：请求 groups=2 并裁剪出第 2 组后上传图床
         before_images = len(state.image_calls)
         results = await say(plugin, event, "下一页")
         check(len(state.image_calls) == before_images + 1, "翻页应重新查询")
@@ -318,8 +402,9 @@ async def test_flow() -> None:
         prompt = "\n".join(texts_of(results))
         check("序号 11-20" in prompt, f"第2页提示异常：{prompt}")
 
-        image_path = [value for kind, value in results if kind == "image"][0]
-        with Image.open(image_path) as poster:
+        page2_url = state.upload_calls[-1]["url"]
+        check(page2_url in prompt, f"第2页提示未包含图床链接：{prompt}")
+        with Image.open(io.BytesIO(state.uploaded_images[page2_url])) as poster:
             check(poster.size == (576, GROUP_HEIGHT), f"裁剪后高度异常：{poster.size}")
             pixel = poster.convert("RGB").getpixel((20, 20))
         check(abs(pixel[1] - COLORS[1][1]) < 30 and pixel[0] < 90, f"裁剪到的不是第2组：{pixel}")
@@ -327,12 +412,13 @@ async def test_flow() -> None:
         # 4. 无关消息不应被处理
         check(await say(plugin, event, "今天天气不错") == [], "无关消息不应被插件处理")
 
-        # 5. 按序号提交开放下载：使用当前快照，不重新请求榜单接口
+        # 5. 按序号提交开放下载：使用当前快照，并保留状态支持继续选号
         before_images, before_links = len(state.image_calls), len(state.link_calls)
         results = await say(plugin, FakeEvent(umo=umo), "12")
         check(len(state.image_calls) == before_images, "提交不应再请求图片接口")
         check(len(state.link_calls) == before_links, "提交不应再请求链接接口")
-        check(umo not in plugin._states, "提交后应清除状态")
+        check(umo in plugin._states, "提交后应保留会话状态以支持继续选号或翻页")
+        check(12 in plugin._states[umo].submitted, "已提交序号应记录在状态中")
 
         reply = "\n".join(texts_of(results))
         check("已提交到下载服务" in reply and "序号 12" in reply, f"提交回复异常：{reply}")
@@ -342,6 +428,34 @@ async def test_flow() -> None:
         check(calls[0]["path"] == "week_p012_12.mp4", f"提交路径异常：{calls[0]}")
         check(calls[0]["key"] == "test-key", f"key 未正确传递：{calls[0]}")
         check("/data/downloads/week_p012_12.mp4" in reply, f"回复未包含服务端保存路径：{reply}")
+
+        # 5.1 连续选号：重复提交 12 被跳过，新选 13 正常提交
+        results = await say(plugin, FakeEvent(umo=umo), "12,13")
+        reply = "\n".join(texts_of(results))
+        check("序号 12 本轮已提交过" in reply, f"重复提交未提示跳过：{reply}")
+        check("已提交到下载服务 1 个任务" in reply and "序号 13" in reply, f"连续选号提交失败：{reply}")
+        calls = submit_calls(state)
+        check(len(calls) == 2 and calls[-1]["url"].endswith("/video/13?type=week&groups=2"), "连续选号未提交第 13 个")
+
+        # 5.2 查询下载进度：模拟任务 12 完成、任务 13 失败
+        task_ids = list(state.tasks.keys())
+        state.tasks[task_ids[0]]["status"] = "success"
+        state.tasks[task_ids[0]]["size"] = 15728640
+        state.tasks[task_ids[1]]["status"] = "failed"
+        state.tasks[task_ids[1]]["error"] = "HTTP 403"
+
+        status_reply = "\n".join(texts_of(await say(plugin, FakeEvent(umo=umo), "进度")))
+        check("下载完成（15.0 MB）" in status_reply, f"进度未显示完成大小：{status_reply}")
+        check("下载失败（HTTP 403）" in status_reply, f"进度未显示失败原因：{status_reply}")
+
+        cmd_event = FakeEvent(text=f"/rankstatus {task_ids[0]}", umo=umo)
+        cmd_results = [item async for item in plugin.rankstatus(cmd_event)]
+        cmd_text = "\n".join(texts_of(cmd_results))
+        check("下载完成（15.0 MB）" in cmd_text, f"/rankstatus 单任务查询异常：{cmd_text}")
+
+        # 5.3 下载完成后手动输入 0 结束会话
+        end_reply = "\n".join(texts_of(await say(plugin, FakeEvent(umo=umo), "0")))
+        check("结束" in end_reply and umo not in plugin._states, f"0 应结束会话：{end_reply}")
 
         # 6. 非法序号：提示范围且保留状态
         event3 = FakeEvent(umo=umo)
@@ -353,7 +467,7 @@ async def test_flow() -> None:
 
         # 7. 取消
         results = await say(plugin, event3, "0")
-        check(any("不下载" in text for text in texts_of(results)), "0 应取消")
+        check(any("结束" in text for text in texts_of(results)), "0 应取消")
         check(umo not in plugin._states, "取消后应清除状态")
 
         # 8. 没有状态时的裸数字不应触发
@@ -369,10 +483,12 @@ async def test_flow() -> None:
         check_text = "\n".join(value for kind, value in check_results if kind == "text")
         check("榜单服务正常" in check_text, "自检未报告榜单正常")
         check("开放下载接口正常" in check_text, "自检未报告开放下载正常")
+        check("海报图床：catbox" in check_text, "自检未报告图床配置")
 
         # 11. 多选 + 子目录
         sub_plugin = RankPosterPlugin(FakeContext(), dict(config, download_subdir="astrbot"))
         await sub_plugin.initialize()
+        sub_plugin._image_host_endpoints = plugin._image_host_endpoints
         sub_umo = "aiocqhttp:GroupMessage:400"
         sub_event = FakeEvent(umo=sub_umo)
         await say(sub_plugin, sub_event, "排行榜")
@@ -386,15 +502,17 @@ async def test_flow() -> None:
         )
         await sub_plugin.terminate()
 
-        # 12. key 错误时应提示
+        # 12. key 错误时应提示，且失败序号可再次尝试
         bad_plugin = RankPosterPlugin(FakeContext(), dict(config, open_download_key="bad-key"))
         await bad_plugin.initialize()
+        bad_plugin._image_host_endpoints = plugin._image_host_endpoints
         bad_umo = "aiocqhttp:GroupMessage:500"
         bad_event = FakeEvent(umo=bad_umo)
         await say(bad_plugin, bad_event, "排行榜")
         results = await say(bad_plugin, bad_event, "1")
         reply = "\n".join(texts_of(results))
         check("Key 无效" in reply, f"错误 key 未提示：{reply}")
+        check(1 not in bad_plugin._states[bad_umo].submitted, "提交失败的序号不应标记为已提交")
         await bad_plugin.terminate()
 
         # 13. probe：空 URL 只校验 key，不创建任务
@@ -403,6 +521,23 @@ async def test_flow() -> None:
         )
         probe_client = OpenDownloadClient(plugin._ensure_session(), probe_settings)
         await probe_client.probe()
+
+        # 14. 图床备用回退 & Pomf 接口测试
+        state.fail_catbox = True
+        fallback_client = ImageHostClient(
+            plugin._ensure_session(),
+            PluginSettings.from_config(config),
+            endpoints=plugin._image_host_endpoints,
+        )
+        fallback_res = await fallback_client.upload(b"\xff\xd8\xfftest", filename="p.jpg")
+        check(fallback_res.provider == "litterbox" and "/tmp/" in fallback_res.url, f"回退图床异常：{fallback_res}")
+
+        pomf_client = ImageHostClient(
+            plugin._ensure_session(),
+            PluginSettings.from_config({"image_host": "pomf", "image_host_custom_url": f"{base}/mock/pomf"}),
+        )
+        pomf_res = await pomf_client.upload(b"\xff\xd8\xfftest", filename="p.jpg")
+        check(pomf_res.provider == "pomf" and "/pomf/" in pomf_res.url, f"Pomf 图床异常：{pomf_res}")
     finally:
         await plugin.terminate()
         await runner.cleanup()

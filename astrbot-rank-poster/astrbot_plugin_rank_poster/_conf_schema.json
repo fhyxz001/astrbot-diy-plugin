@@ -75,5 +75,40 @@
     "type": "bool",
     "default": true,
     "hint": "使用自签名证书的 HTTPS 服务时请关闭。"
+  },
+  "image_host": {
+    "description": "海报图床（支持 NSFW）",
+    "type": "string",
+    "default": "catbox",
+    "options": ["catbox", "litterbox", "pomf"],
+    "labels": ["Catbox（永久，支持 NSFW）", "Litterbox（临时，支持 NSFW）", "Pomf 兼容 / 自定义图床"],
+    "hint": "拼接好的海报会上传到图床并返回直链；Catbox/Litterbox/Pomf 均支持 NSFW 且无需强制账号。"
+  },
+  "litterbox_ttl": {
+    "description": "Litterbox 临时图床保留时长",
+    "type": "string",
+    "default": "24h",
+    "options": ["1h", "12h", "24h", "72h"],
+    "labels": ["1 小时", "12 小时", "24 小时", "72 小时"],
+    "hint": "仅在使用或回退到 Litterbox 时生效。"
+  },
+  "image_host_userhash": {
+    "description": "Catbox Userhash（可选）",
+    "type": "string",
+    "default": "",
+    "secret": true,
+    "hint": "留空则完全匿名上传；填写后上传的文件会归属到你的 Catbox 账号下。"
+  },
+  "image_host_custom_url": {
+    "description": "自定义图床上传地址（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "选择 Pomf 兼容图床时默认使用 https://pomf.lain.la/upload.php，也可填写自建 Pomf/兼容接口 URL。"
+  },
+  "image_host_fallback": {
+    "description": "主图床失败时自动切换备用图床",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，若主图床临时超时或异常，会自动依次尝试其他支持 NSFW 的图床。"
   }
 }
