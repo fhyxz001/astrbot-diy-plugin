@@ -6,7 +6,7 @@
     "templates": {
       "folder": {
         "name": "文件夹监视项",
-        "hint": "监视一个文件夹中的文件新增和删除。",
+        "hint": "监视一个文件夹中的文件新增（是否包含删除由“监听文件删除”决定）。",
         "display_item": "description",
         "items": {
           "folder_path": {
@@ -118,6 +118,12 @@
       "step": 1
     },
     "hint": "新增和删除合计最多列出这么多条，超出部分显示“等 N 个未列出”。"
+  },
+  "watch_deletions": {
+    "description": "监听文件删除",
+    "type": "bool",
+    "default": false,
+    "hint": "关闭时只推送新增文件，删除操作不产生提醒；开启后删除文件也会被推送。"
   },
   "ai_enabled": {
     "description": "使用 AI 润色提醒",

@@ -2,6 +2,7 @@
 
 功能概览：
 - 轮询监视多个容器内目录，只在“文件新增 / 删除”时主动私聊推送；
+  删除监视默认关闭，可在配置中用 watch_deletions 开启；
 - 首次扫描只建立基线，不把已有文件全部推一遍；
 - 忽略隐藏文件与常见的下载临时文件，规则可在 WebUI 配置；
 - 支持短暂延迟合并（debounce），避免一次批量下载刷屏；
@@ -479,6 +480,7 @@ class FolderWatcherPlugin(Star):
 
         self._ignore_hidden = True
         self._ignore_patterns: tuple[str, ...] = DEFAULT_IGNORE_PATTERNS
+        self._watch_deletions = False
         self._default_poll_interval = 30
         self._debounce_seconds = 5
         self._stable_checks = 1
@@ -531,11 +533,13 @@ class FolderWatcherPlugin(Star):
             )
 
         logger.info(
-            "文件夹监视插件已启动：%d 个监视项，debounce %d 秒，稳定确认 %d 次，单条最多展示 %d 个文件。",
+            "文件夹监视插件已启动：%d 个监视项，debounce %d 秒，稳定确认 %d 次，"
+            "单条最多展示 %d 个文件，删除监视：%s。",
             total,
             self._debounce_seconds,
             self._stable_checks,
             self._max_display_files,
+            "开启" if self._watch_deletions else "关闭",
         )
         logger.info(
             "AI 润色：%s（模式：%s）；模型：%s；人格：%s。",
@@ -604,6 +608,10 @@ class FolderWatcherPlugin(Star):
             default=True,
         )
         self._ignore_patterns = self._parse_patterns(self.config.get("ignore_patterns"))
+        self._watch_deletions = self._as_bool(
+            self.config.get("watch_deletions"),
+            default=False,
+        )
 
         self._ai_enabled = self._as_bool(
             self.config.get("ai_enabled"),
@@ -780,6 +788,9 @@ class FolderWatcherPlugin(Star):
                 )
             else:
                 added, removed = diff
+                if not self._watch_deletions:
+                    # 关闭删除监视时丢弃删除事件，仅推送新增。
+                    removed = set()
                 if added or removed:
                     logger.info(
                         "监视项 %s 检测到变化：新增 %d 个，删除 %d 个。",
