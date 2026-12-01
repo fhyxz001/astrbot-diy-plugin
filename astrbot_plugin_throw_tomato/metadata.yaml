@@ -1,0 +1,8 @@
+name: astrbot_plugin_throw_tomato
+display_name: 扔番茄
+desc: 发送「扔番茄」后回复「上图！」，在用户随后发送的图片中心随机位置 P 上番茄图并返回。
+short_desc: 扔番茄糊图插件
+version: 1.0.0
+author: hexbkyoma
+repo: https://github.com/hexbkyoma/astrbot-diy-plugin
+astrbot_version: ">=4.0.0"

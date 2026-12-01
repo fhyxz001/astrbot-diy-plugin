@@ -1,0 +1,54 @@
+{
+  "allow_group": {
+    "description": "允许在群聊中使用",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后群聊与私聊均可触发「扔番茄」；关闭后仅私聊可用。"
+  },
+  "pending_timeout_seconds": {
+    "description": "等待发图超时时间（秒）",
+    "type": "int",
+    "default": 180,
+    "slider": {
+      "min": 30,
+      "max": 600,
+      "step": 30
+    },
+    "hint": "回复「上图！」后等待用户发图的有效期，超时后自动取消等待。"
+  },
+  "tomato_scale_min": {
+    "description": "番茄最小缩放比例",
+    "type": "float",
+    "default": 0.32,
+    "hint": "相对于底图短边的最小宽度比例（建议 0.15 ~ 0.6）。"
+  },
+  "tomato_scale_max": {
+    "description": "番茄最大缩放比例",
+    "type": "float",
+    "default": 0.48,
+    "hint": "相对于底图短边的最大宽度比例（建议 0.25 ~ 0.8）。"
+  },
+  "center_offset_ratio": {
+    "description": "中心随机偏移幅度",
+    "type": "float",
+    "default": 0.18,
+    "hint": "番茄中心点围绕底图正中心随机偏移的比例范围（0 表示严格正中心，0.18 表示上下左右各随机偏移最多 18%）。"
+  },
+  "random_rotate": {
+    "description": "随机旋转番茄角度",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后每次扔番茄会随机旋转 -20° 到 +20°，让画面更自然。"
+  },
+  "image_retention_hours": {
+    "description": "临时成图保留时长（小时）",
+    "type": "int",
+    "default": 24,
+    "slider": {
+      "min": 1,
+      "max": 720,
+      "step": 1
+    },
+    "hint": "处理后的图片会暂存到插件数据目录，超过保留时长会自动清理。"
+  }
+}
