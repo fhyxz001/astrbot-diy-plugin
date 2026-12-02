@@ -14,17 +14,19 @@ try:
         Cloud115Client,
         Cloud115Error,
         OfflineSubmitResult115,
+        OfflineTaskResult115,
         TransferResult115,
     )
-    from .pansou_client import PanSouClient, PanSouError, PanSouResource
+    from .pansou_client import PanSouClient, PanSouError, PanSouResource, format_cloud_type
 except ImportError:  # pragma: no cover - fallback for direct script execution
     from cloud115_client import (
         Cloud115Client,
         Cloud115Error,
         OfflineSubmitResult115,
+        OfflineTaskResult115,
         TransferResult115,
     )
-    from pansou_client import PanSouClient, PanSouError, PanSouResource
+    from pansou_client import PanSouClient, PanSouError, PanSouResource, format_cloud_type
 
 # Matches natural phrases like:
 # "用盘搜找一下 流浪地球", "帮我用盘搜搜一下三体", "盘搜找一下 庆余年"
@@ -99,6 +101,26 @@ def get_configured_dirs(config: Any) -> list[TargetDirEntry]:
     if not entries:
         entries.append(TargetDirEntry(label="/盘搜转存", target="/盘搜转存"))
     return entries
+
+
+def get_configured_cloud_types(config: Any) -> list[str]:
+    """Read optional cloud_types filter from config; empty list means all types."""
+    raw = config.get("cloud_types")
+    candidates: list[str] = []
+
+    if isinstance(raw, (list, tuple)):
+        candidates.extend(str(item) for item in raw)
+    elif isinstance(raw, str) and raw.strip():
+        candidates.extend(re.split(r"[\r\n,，\s]+", raw))
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        ct = item.strip().lower()
+        if ct and ct not in seen:
+            seen.add(ct)
+            result.append(ct)
+    return result
 
 
 def parse_dir_choice(text: str, dirs: list[TargetDirEntry]) -> TargetDirEntry:
@@ -183,11 +205,14 @@ def format_search_results(
     timeout_sec: int,
     show_source: bool = True,
 ) -> str:
-    """Format PanSou 115 results into a numbered message for user selection."""
-    lines = [f"🔍 为你找到 {len(items)} 条 115 资源（关键词：{keyword}）：", ""]
+    """Format PanSou search results into a numbered message for display and selection."""
+    lines = [f"🔍 为你找到 {len(items)} 条资源（关键词：{keyword}）：", ""]
     for item in items:
+        type_label = format_cloud_type(
+            item.cloud_type or ("115" if item.is_115_share else "")
+        )
         pwd_part = f"  提取码: {item.password}" if item.password else ""
-        lines.append(f"{item.index}. {item.title}")
+        lines.append(f"{item.index}. [{type_label}] {item.title}")
         lines.append(f"   🔗 {item.url}{pwd_part}")
         if show_source and (item.source or item.datetime):
             meta_parts: list[str] = []
@@ -198,9 +223,19 @@ def format_search_results(
             lines.append(f"   📌 {' | '.join(meta_parts)}")
 
     lines.append("")
-    lines.append(
-        f"👉 请在 {timeout_sec} 秒内回复序号进行转存（如 `1`，支持多选如 `1 2`），回复「取消」退出。"
-    )
+    has_transferable = any(item.is_115_transferable for item in items)
+    all_transferable = all(item.is_115_transferable for item in items)
+    if has_transferable:
+        if all_transferable:
+            lines.append(
+                f"👉 请在 {timeout_sec} 秒内回复序号转存/云上传到 115（如 `1`，支持多选如 `1 2`），回复「取消」退出。"
+            )
+        else:
+            lines.append(
+                f"👉 如需将其中 115 / 磁力 / ed2k 资源转存到 115，请在 {timeout_sec} 秒内回复对应序号（如 `1`，支持多选如 `1 2`），回复「取消」退出。"
+            )
+    else:
+        lines.append("ℹ️ 本次结果暂不包含可直接转存到 115 的分享或离线链接，请直接复制上方链接使用。")
     return "\n".join(lines)
 
 
@@ -244,21 +279,53 @@ def format_offline_results(
     return "\n".join(lines)
 
 
+@dataclass(slots=True)
+class TransferOutcome:
+    """Result for a single user-selected resource during 115 transfer/upload."""
+
+    item: PanSouResource
+    share_result: TransferResult115 | None = None
+    offline_result: OfflineTaskResult115 | None = None
+    target_cid: str = ""
+    error: str = ""
+    skipped_reason: str = ""
+
+
 def format_transfer_results(
-    outcomes: list[tuple[PanSouResource, TransferResult115 | None, str | None]],
+    outcomes: list[TransferOutcome],
     target_label: str,
 ) -> str:
-    """Format 115 transfer outcomes into a clear summary message."""
+    """Format 115 transfer and offline upload outcomes into a clear summary message."""
     display_dir = target_label.strip() or "/ (根目录)"
-    lines = [f"📦 115 网盘转存结果（目标目录：{display_dir}）：", ""]
-    for item, result, err in outcomes:
-        if result is not None:
+    lines = [f"📦 115 网盘处理结果（目标目录：{display_dir}）：", ""]
+    for outcome in outcomes:
+        item = outcome.item
+        if outcome.skipped_reason:
+            type_label = format_cloud_type(item.cloud_type)
             lines.append(
-                f"✅ [{item.index}] {result.share_title or item.title}\n"
-                f"   已转存 {result.item_count} 个项目到目录 CID `{result.target_cid}`"
+                f"⏭️ [{item.index}] [{type_label}] {item.title}\n"
+                f"   {outcome.skipped_reason}"
             )
+        elif outcome.share_result is not None:
+            res = outcome.share_result
+            lines.append(
+                f"✅ [{item.index}] {res.share_title or item.title}\n"
+                f"   已转存 {res.item_count} 个项目到目录 CID `{res.target_cid}`"
+            )
+        elif outcome.offline_result is not None:
+            task = outcome.offline_result
+            if task.success:
+                lines.append(
+                    f"✅ [{item.index}] {task.name or item.title}\n"
+                    f"   已提交 115 云上传到目录 CID `{outcome.target_cid}`"
+                )
+            else:
+                lines.append(
+                    f"❌ [{item.index}] {task.name or item.title}\n"
+                    f"   云上传失败：{task.error}"
+                )
         else:
-            lines.append(f"❌ [{item.index}] {item.title}\n   失败原因：{err}")
+            lines.append(f"❌ [{item.index}] {item.title}\n   失败原因：{outcome.error}")
     return "\n".join(lines)
 
 
@@ -394,6 +461,10 @@ class Pansou115Plugin(Star):
         except PanSouError as exc:
             lines.append(f"❌ 盘搜服务：{exc}")
 
+        cloud_types = get_configured_cloud_types(self.config)
+        scope_desc = "全部网盘类型" if not cloud_types else ", ".join(cloud_types)
+        lines.append(f"🔎 搜索范围：{scope_desc}")
+
         dirs = get_configured_dirs(self.config)
         client_115: Cloud115Client | None = None
         try:
@@ -527,39 +598,82 @@ class Pansou115Plugin(Star):
         self,
         items: list[PanSouResource],
         target_dir: str,
-    ) -> list[tuple[PanSouResource, TransferResult115 | None, str | None]]:
-        """Transfer each selected 115 resource to the configured directory."""
+    ) -> list[TransferOutcome]:
+        """Transfer 115 shares and submit magnet/ed2k offline links to the target folder."""
         client_115 = self._create_115_client()
-        outcomes: list[tuple[PanSouResource, TransferResult115 | None, str | None]] = []
+        outcome_map: dict[int, TransferOutcome] = {}
         try:
             target_cid = await client_115.resolve_or_create_dir(target_dir)
+            offline_items: list[PanSouResource] = []
+
             for item in items:
+                if item.is_115_share:
+                    try:
+                        res = await client_115.receive_share(
+                            share_code=item.share_code,
+                            receive_code=item.password,
+                            target_dir=target_dir,
+                            target_cid=target_cid,
+                        )
+                        outcome_map[item.index] = TransferOutcome(
+                            item=item,
+                            share_result=res,
+                            target_cid=res.target_cid,
+                        )
+                    except Cloud115Error as exc:
+                        outcome_map[item.index] = TransferOutcome(item=item, error=str(exc))
+                elif item.is_offline_link:
+                    offline_items.append(item)
+                else:
+                    outcome_map[item.index] = TransferOutcome(
+                        item=item,
+                        skipped_reason="非 115 分享或离线链接，已跳过转存",
+                    )
+
+            if offline_items:
                 try:
-                    res = await client_115.receive_share(
-                        share_code=item.share_code,
-                        receive_code=item.password,
+                    offline_res = await client_115.add_offline_urls(
+                        [it.url for it in offline_items],
                         target_dir=target_dir,
                         target_cid=target_cid,
                     )
-                    outcomes.append((item, res, None))
+                    for idx, item in enumerate(offline_items):
+                        if idx < len(offline_res.tasks):
+                            outcome_map[item.index] = TransferOutcome(
+                                item=item,
+                                offline_result=offline_res.tasks[idx],
+                                target_cid=offline_res.target_cid,
+                            )
+                        else:
+                            outcome_map[item.index] = TransferOutcome(
+                                item=item,
+                                error="115 未返回对应云上传任务结果",
+                            )
                 except Cloud115Error as exc:
-                    outcomes.append((item, None, str(exc)))
+                    for item in offline_items:
+                        outcome_map[item.index] = TransferOutcome(item=item, error=str(exc))
         finally:
             await client_115.close()
-        return outcomes
+
+        return [outcome_map[item.index] for item in items]
 
     async def _handle_search(
         self, event: AstrMessageEvent, keyword: str
     ) -> AsyncGenerator[object, None]:
-        """Run PanSou search, display 115 results, and wait for user selection."""
+        """Run PanSou search, display all results, and wait for user selection if transferable."""
         max_results = self._get_int_config("max_results", 10, minimum=1)
         select_timeout = self._get_int_config("select_timeout", 60, minimum=10)
         show_source = bool(self.config.get("show_source", True))
+        cloud_types = get_configured_cloud_types(self.config)
         dirs = get_configured_dirs(self.config)
 
         try:
             pansou = await self._get_pansou_client()
-            items = await pansou.search_115(keyword, max_results=max_results)
+            items = await pansou.search(
+                keyword,
+                max_results=max_results,
+                cloud_types=cloud_types or None,
+            )
         except PanSouError as exc:
             yield event.plain_result(f"❌ 盘搜搜索失败：{exc}")
             event.stop_event()
@@ -571,7 +685,7 @@ class Pansou115Plugin(Star):
             return
 
         if not items:
-            yield event.plain_result(f"未在盘搜中找到「{keyword}」相关的 115 网盘资源。")
+            yield event.plain_result(f"未在盘搜中找到「{keyword}」相关的资源。")
             event.stop_event()
             return
 
@@ -583,6 +697,10 @@ class Pansou115Plugin(Star):
                 show_source=show_source,
             )
         )
+
+        if not any(item.is_115_transferable for item in items):
+            event.stop_event()
+            return
 
         selected_items: list[PanSouResource] | None = None
 
@@ -630,6 +748,15 @@ class Pansou115Plugin(Star):
                     return
 
                 chosen_items = [items[i - 1] for i in indices]
+                if not any(item.is_115_transferable for item in chosen_items):
+                    await reply_event.send(
+                        reply_event.plain_result(
+                            "所选资源不是 115 分享或 magnet/ed2k 离线链接，无法转存到 115 网盘。"
+                            "请重新输入支持转存的序号，或回复「取消」退出。"
+                        )
+                    )
+                    return
+
                 if len(dirs) <= 1:
                     await _execute_transfer(reply_event, controller, chosen_items, dirs[0])
                     return

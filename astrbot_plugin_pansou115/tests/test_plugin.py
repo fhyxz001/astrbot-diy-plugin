@@ -137,6 +137,7 @@ from main import (  # noqa: E402
     extract_command_keyword,
     extract_natural_keyword,
     extract_offline_links,
+    get_configured_cloud_types,
     get_configured_dirs,
     is_cancel_command,
     parse_dir_choice,
@@ -147,6 +148,8 @@ from pansou_client import (  # noqa: E402
     PanSouClient,
     PanSouError,
     PanSouResource,
+    format_cloud_type,
+    infer_cloud_type,
     normalize_base_url,
     parse_115_link,
 )
@@ -262,6 +265,20 @@ class TestHelpers(unittest.TestCase):
             ],
         )
 
+    def test_cloud_type_helpers(self):
+        self.assertEqual(format_cloud_type("115"), "115网盘")
+        self.assertEqual(format_cloud_type("quark"), "夸克网盘")
+        self.assertEqual(format_cloud_type("custom_pan"), "custom_pan")
+        self.assertEqual(infer_cloud_type("https://pan.quark.cn/s/abc"), "quark")
+        self.assertEqual(infer_cloud_type("https://pan.baidu.com/s/123?pwd=abcd"), "baidu")
+        self.assertEqual(infer_cloud_type("magnet:?xt=urn:btih:deadbeef"), "magnet")
+        self.assertEqual(
+            get_configured_cloud_types({"cloud_types": ["115", " Quark ", "115", ""]}),
+            ["115", "quark"],
+        )
+        self.assertEqual(get_configured_cloud_types({"cloud_types": "baidu, magnet"}), ["baidu", "magnet"])
+        self.assertEqual(get_configured_cloud_types({}), [])
+
 
 class TestPanSouClient(unittest.IsolatedAsyncioTestCase):
     async def test_search_with_auth_and_dedupe(self):
@@ -322,6 +339,97 @@ class TestPanSouClient(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(items[1].password, "9999")
         self.assertEqual(calls[0][1], "http://127.0.0.1:8888/api/auth/login")
         self.assertEqual(calls[1][1], "http://127.0.0.1:8888/api/search")
+
+    async def test_search_all_cloud_types_merged_and_round_robin(self):
+        calls = []
+
+        async def fake_request(method, url, json_body=None, headers=None):
+            calls.append((method, url, json_body))
+            return 200, json.dumps(
+                {
+                    "code": 0,
+                    "data": {
+                        "merged_by_type": {
+                            "baidu": [
+                                {
+                                    "url": "https://pan.baidu.com/s/1aaa?pwd=b111",
+                                    "note": "百度资源1",
+                                    "source": "tg:bd",
+                                },
+                                {
+                                    "url": "https://pan.baidu.com/s/1bbb",
+                                    "note": "百度资源2 提取码: b222",
+                                },
+                            ],
+                            "quark": [
+                                {
+                                    "url": "https://pan.quark.cn/s/q111",
+                                    "password": "qpwd",
+                                    "note": "夸克资源1",
+                                },
+                                {
+                                    "url": "https://pan.quark.cn/s/q222",
+                                    "note": "夸克资源2",
+                                },
+                            ],
+                            "115": [
+                                {
+                                    "url": "https://115.com/s/sw333?password=115p",
+                                    "note": "115资源1",
+                                }
+                            ],
+                            "magnet": [
+                                {
+                                    "url": "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Movie.2025.mkv",
+                                    "note": "",
+                                }
+                            ],
+                        }
+                    },
+                }
+            )
+
+        client = PanSouClient(base_url="http://127.0.0.1:8888", request_fn=fake_request)
+        items = await client.search("Movie", max_results=5)
+        self.assertNotIn("cloud_types", calls[0][2])
+        self.assertEqual(len(items), 5)
+        self.assertEqual([it.index for it in items], [1, 2, 3, 4, 5])
+        # Priority types (115, magnet) appear first, round-robin picks fairly, and final list groups by type
+        self.assertEqual([it.cloud_type for it in items], ["115", "magnet", "baidu", "baidu", "quark"])
+        self.assertEqual(items[0].share_code, "sw333")
+        self.assertEqual(items[1].title, "Movie.2025.mkv")
+        self.assertEqual(items[2].password, "b111")
+        self.assertEqual(items[3].password, "b222")
+        self.assertEqual(items[4].password, "qpwd")
+
+    async def test_search_all_from_results_shape(self):
+        async def fake_request(method, url, json_body=None, headers=None):
+            return 200, json.dumps(
+                {
+                    "code": 200,
+                    "data": {
+                        "results": [
+                            {
+                                "title": "三体全集",
+                                "channel": "tg:scifi",
+                                "datetime": "2026-06-01T10:00:00Z",
+                                "links": [
+                                    {"type": "aliyun", "url": "https://www.alipan.com/s/ali123", "password": "abcd"},
+                                    {"type": "quark", "url": "https://pan.quark.cn/s/qk999", "password": ""},
+                                ],
+                            }
+                        ]
+                    },
+                }
+            )
+
+        client = PanSouClient(base_url="http://127.0.0.1:8888", request_fn=fake_request)
+        items = await client.search("三体", max_results=10)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0].cloud_type, "aliyun")
+        self.assertEqual(items[0].password, "abcd")
+        self.assertEqual(items[1].cloud_type, "quark")
+        self.assertEqual(items[1].source, "tg:scifi")
 
 
 class TestCloud115Client(unittest.IsolatedAsyncioTestCase):
@@ -453,15 +561,20 @@ class TestPluginEndToEnd(unittest.IsolatedAsyncioTestCase):
                 share_code="sw999",
                 password="1234",
                 source="tg:test",
+                cloud_type="115",
             )
         ]
 
         class _FakePanSou:
             base_url = "http://127.0.0.1:8888"
 
-            async def search_115(self, keyword, max_results=10):
-                assert keyword == "沙丘2"
-                return fake_resources
+            def __init__(self, resources):
+                self.resources = resources
+                self.last_cloud_types = "unset"
+
+            async def search(self, keyword, max_results=10, cloud_types=None):
+                self.last_cloud_types = cloud_types
+                return self.resources
 
             async def close(self):
                 pass
@@ -499,7 +612,7 @@ class TestPluginEndToEnd(unittest.IsolatedAsyncioTestCase):
                 "select_timeout": 60,
             },
         )
-        plugin._pansou_client = _FakePanSou()
+        plugin._pansou_client = _FakePanSou(fake_resources)
         plugin._pansou_cfg_key = ("http://127.0.0.1:8888", "", "", "", 20)
         plugin._create_115_client = lambda: fake_115
 
@@ -552,6 +665,150 @@ class TestPluginEndToEnd(unittest.IsolatedAsyncioTestCase):
         timeout_yielded = [r.text async for r in plugin.on_natural_search(timeout_event)]
         self.assertEqual(len(timeout_yielded), 2)
         self.assertIn("超时", timeout_yielded[1])
+
+    async def test_all_cloud_results_non_115_and_mixed_selection(self):
+        from astrbot.api.event import AstrMessageEvent
+        import astrbot.core.utils.session_waiter as waiter_mod
+
+        class _FakePanSou:
+            base_url = "http://127.0.0.1:8888"
+
+            def __init__(self, resources):
+                self.resources = resources
+
+            async def search(self, keyword, max_results=10, cloud_types=None):
+                return self.resources
+
+            async def close(self):
+                pass
+
+        class _FakeMixed115:
+            def __init__(self):
+                self.shared = []
+                self.offlined = []
+
+            async def resolve_or_create_dir(self, target_dir):
+                return f"cid:{target_dir}"
+
+            async def receive_share(self, share_code, receive_code, target_dir, target_cid=None):
+                from cloud115_client import TransferResult115
+
+                self.shared.append((share_code, target_dir))
+                return TransferResult115(
+                    share_code=share_code,
+                    share_title="115片源",
+                    item_count=2,
+                    target_cid=target_cid or "cid:1",
+                    target_dir=target_dir,
+                )
+
+            async def add_offline_urls(self, urls, target_dir="/盘搜转存", target_cid=None):
+                self.offlined.append((list(urls), target_dir))
+                return OfflineSubmitResult115(
+                    target_cid=target_cid or "cid:1",
+                    target_dir=target_dir,
+                    tasks=[
+                        OfflineTaskResult115(
+                            url=u,
+                            name="MagnetMovie.mkv",
+                            info_hash="hash1",
+                            success=True,
+                        )
+                        for u in urls
+                    ],
+                )
+
+            async def close(self):
+                pass
+
+        # 1. Only non-transferable results (Quark + Baidu) -> displays results without waiting
+        non_115_only = [
+            PanSouResource(
+                index=1,
+                title="三体 夸克版",
+                url="https://pan.quark.cn/s/qk1",
+                password="q123",
+                cloud_type="quark",
+            ),
+            PanSouResource(
+                index=2,
+                title="三体 百度版",
+                url="https://pan.baidu.com/s/bd1",
+                password="b456",
+                cloud_type="baidu",
+            ),
+        ]
+        plugin = Pansou115Plugin(
+            context=object(),
+            config={
+                "pansou_url": "http://127.0.0.1:8888",
+                "cookie_115": "UID=1; CID=2; SEID=3",
+                "target_dirs": ["/影视"],
+                "max_results": 10,
+                "select_timeout": 60,
+            },
+        )
+        plugin._pansou_client = _FakePanSou(non_115_only)
+        plugin._pansou_cfg_key = ("http://127.0.0.1:8888", "", "", "", 20)
+
+        waiter_mod._raise_timeout = True  # Should NOT be reached when nothing is transferable
+        waiter_mod._sent_replies = []
+        ev_non_115 = AstrMessageEvent("/盘搜 三体")
+        yielded_non_115 = [r.text async for r in plugin.on_command_search(ev_non_115)]
+        self.assertTrue(ev_non_115.stopped)
+        self.assertEqual(len(yielded_non_115), 1)
+        self.assertIn("[夸克网盘] 三体 夸克版", yielded_non_115[0])
+        self.assertIn("[百度网盘] 三体 百度版", yielded_non_115[0])
+        self.assertIn("暂不包含可直接转存到 115", yielded_non_115[0])
+
+        # 2. Mixed results (115 + magnet + quark)
+        mixed = [
+            PanSouResource(
+                index=1,
+                title="115片源",
+                url="https://115.com/s/sw888?password=abcd",
+                share_code="sw888",
+                password="abcd",
+                cloud_type="115",
+            ),
+            PanSouResource(
+                index=2,
+                title="MagnetMovie.mkv",
+                url="magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567",
+                cloud_type="magnet",
+            ),
+            PanSouResource(
+                index=3,
+                title="夸克片源",
+                url="https://pan.quark.cn/s/qk2",
+                password="qk88",
+                cloud_type="quark",
+            ),
+        ]
+        fake_115 = _FakeMixed115()
+        plugin._pansou_client = _FakePanSou(mixed)
+        plugin._create_115_client = lambda: fake_115
+
+        waiter_mod._raise_timeout = False
+        waiter_mod._queued_replies = ["3", "1 2 3"]
+        waiter_mod._sent_replies = []
+        ev_mixed = AstrMessageEvent("/盘搜 混合测试")
+        yielded_mixed = [r.text async for r in plugin.on_command_search(ev_mixed)]
+        self.assertEqual(len(yielded_mixed), 1)
+        self.assertIn("[115网盘] 115片源", yielded_mixed[0])
+        self.assertIn("[磁力链接] MagnetMovie.mkv", yielded_mixed[0])
+        self.assertIn("[夸克网盘] 夸克片源", yielded_mixed[0])
+
+        self.assertEqual(len(waiter_mod._sent_replies), 2)
+        self.assertIn("无法转存到 115 网盘", waiter_mod._sent_replies[0])
+        self.assertIn("已转存 2 个项目", waiter_mod._sent_replies[1])
+        self.assertIn("已提交 115 云上传", waiter_mod._sent_replies[1])
+        self.assertIn("已跳过转存", waiter_mod._sent_replies[1])
+        self.assertEqual(fake_115.shared, [("sw888", "/影视")])
+        self.assertEqual(
+            fake_115.offlined,
+            [(["magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567"], "/影视")],
+        )
 
     async def test_offline_magnet_and_ed2k_upload_flows(self):
         from astrbot.api.event import AstrMessageEvent

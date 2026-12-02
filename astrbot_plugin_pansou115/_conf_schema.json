@@ -40,16 +40,22 @@
       "/盘搜转存"
     ]
   },
+  "cloud_types": {
+    "description": "搜索网盘类型过滤（可选）",
+    "type": "list",
+    "hint": "留空默认返回盘搜支持的所有网盘及资源类型（如 115、夸克、百度、阿里、天翼、UC、磁力、ed2k 等）；如需只返回指定类型，可填写如 115、quark、baidu、aliyun、magnet 等",
+    "default": []
+  },
   "max_results": {
     "description": "单次最大展示结果数",
     "type": "int",
-    "hint": "每次搜索最多展示多少条 115 资源供选择（建议 5~15）",
+    "hint": "每次搜索最多展示多少条资源（建议 5~20）",
     "default": 10
   },
   "select_timeout": {
     "description": "等待选择超时时间（秒）",
     "type": "int",
-    "hint": "返回搜索结果后，等待用户回复序号进行转存的超时时间",
+    "hint": "返回包含可转存资源的搜索结果后，等待用户回复序号进行转存的超时时间",
     "default": 60
   },
   "request_timeout": {
