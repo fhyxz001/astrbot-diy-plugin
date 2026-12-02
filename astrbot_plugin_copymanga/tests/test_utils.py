@@ -6,6 +6,7 @@ from pathlib import Path
 
 from core.utils import (
     build_chapter_dir,
+    build_chapter_zip,
     detect_image_ext,
     extract_command_arg,
     extract_from_url,
@@ -105,6 +106,20 @@ class UtilsTest(unittest.TestCase):
                 / "0001.5 第1话",
             )
             escaped = build_chapter_dir(root, "..", 1, "..")
+            self.assertTrue(
+                escaped == root.resolve()
+                or root.resolve() in escaped.parents
+            )
+
+    def test_build_chapter_zip_preserves_decimal_order_and_stays_inside(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            zip_path = build_chapter_zip(root, "漫画/名字", 1.5, "第1.5话")
+            self.assertEqual(
+                zip_path,
+                root.resolve() / "漫画 名字" / "0001.5 第1.5话.zip",
+            )
+            escaped = build_chapter_zip(root, "..", 1, "..")
             self.assertTrue(
                 escaped == root.resolve()
                 or root.resolve() in escaped.parents

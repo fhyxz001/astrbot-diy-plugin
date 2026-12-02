@@ -272,7 +272,7 @@ class CopyMangaPluginTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("[tankobon]", cat[0])
                 self.assertIn("tankobon第1话", cat[0])
 
-                # 4. 下载中文名带范围 "/cp 下载 葬送的芙莉莲 1-2"
+                # 4. 下载中文名带范围 "/cp 下载 葬送的芙莉莲 1-2"（默认打包为 ZIP 并清理子目录）
                 dl = await _collect(plugin.download(FakeEvent("/cp 下载 葬送的芙莉莲 1-2")))
                 self.assertIn("已创建下载任务", dl[0])
                 key = plugin._session_key(FakeEvent())
@@ -281,7 +281,15 @@ class CopyMangaPluginTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(fake_client.get_chapter_calls, 2)
                 self.assertTrue(any("新下载 2 章" in m for _, msgs in ctx.sent for m in msgs))
 
-                # 5. 再次下载同一范围：is_chapter_downloaded 直接命中跳过，不再调用 get_chapter！
+                comic_dir = Path(temp) / "葬送的芙莉莲"
+                zip1 = comic_dir / "0001 default第1话.zip"
+                zip2 = comic_dir / "0002 default第2话.zip"
+                self.assertTrue(zip1.is_file())
+                self.assertTrue(zip2.is_file())
+                self.assertFalse((comic_dir / "0001 default第1话").exists())
+                self.assertFalse((comic_dir / "0002 default第2话").exists())
+
+                # 5. 再次下载同一范围：is_chapter_downloaded 直接命中 ZIP 跳过，不再调用 get_chapter！
                 calls_before = fake_client.get_chapter_calls
                 await _collect(plugin.download(FakeEvent("/cp 下载 葬送的芙莉莲 1-2")))
                 if key in plugin._tasks:
@@ -291,8 +299,10 @@ class CopyMangaPluginTest(unittest.IsolatedAsyncioTestCase):
 
                 # 6. /cp 状态 & 热更新
                 cfg["image_quality"] = "original"
+                cfg["pack_zip"] = False
                 st = await _collect(plugin.status_cmd(FakeEvent("/cp 状态")))
                 self.assertIn("清晰度：original", st[0])
+                self.assertIn("格式：文件夹", st[0])
             finally:
                 await plugin.terminate()
 

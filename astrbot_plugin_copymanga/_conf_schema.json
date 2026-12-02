@@ -72,6 +72,18 @@
     "labels": ["高清优先（1500x，404 自动回退原图）", "接口原始地址"],
     "hint": "high 会尝试将 c800x/c400x 替换为 c1500x 高清图，若 CDN 返回 404 自动回退原图。"
   },
+  "pack_zip": {
+    "description": "每话下载完成后打包为 ZIP",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，每话图片下载完成会打包为 <序号 章节名>.zip，便于漫画阅读器直接识别。"
+  },
+  "keep_chapter_dir": {
+    "description": "打包 ZIP 后保留原图片子文件夹",
+    "type": "bool",
+    "default": false,
+    "hint": "关闭时会在生成 ZIP 后自动删除原章节子文件夹，避免阅读器重复扫描；仅在 pack_zip 开启时生效。"
+  },
   "custom_username": {
     "description": "（可选）自定义拷贝漫画账号",
     "type": "string",

@@ -192,6 +192,8 @@ class CopyMangaPlugin(Star):
         max_accounts = self._config_int("max_accounts", 5, minimum=1)
         img_concurrency = self._config_int("img_concurrency", 8, minimum=1)
         image_quality = self._cfg_str("image_quality", "high").lower()
+        pack_zip = self._cfg_bool("pack_zip", True)
+        keep_chapter_dir = self._cfg_bool("keep_chapter_dir", False)
         custom_user = self._cfg_str("custom_username", "")
         custom_pass = self._cfg_str("custom_password", "")
 
@@ -217,6 +219,8 @@ class CopyMangaPlugin(Star):
             self.pool,
             img_concurrency=img_concurrency,
             image_quality=image_quality,
+            pack_zip=pack_zip,
+            keep_chapter_dir=keep_chapter_dir,
         )
 
         self._search_cache: dict[str, CachedSearch] = {}
@@ -239,6 +243,21 @@ class CopyMangaPlugin(Star):
         except (TypeError, ValueError):
             value = default
         return max(minimum, value)
+
+    def _cfg_bool(self, key: str, default: bool = False) -> bool:
+        val = self.config.get(key)
+        if val is None:
+            return default
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in {"1", "true", "yes", "on"}:
+                return True
+            if low in {"0", "false", "no", "off", ""}:
+                return False
+            return default
+        return bool(val)
 
     async def _sync_settings(self) -> None:
         """热读取配置：域名/超时变化且无活跃下载时重建客户端，其余参数即时生效。"""
@@ -263,6 +282,10 @@ class CopyMangaPlugin(Star):
             1, min(20, self._config_int("img_concurrency", 8, minimum=1))
         )
         self.downloader.image_quality = self._cfg_str("image_quality", "high").lower()
+        self.downloader.pack_zip = self._cfg_bool("pack_zip", True)
+        self.downloader.keep_chapter_dir = self._cfg_bool(
+            "keep_chapter_dir", False
+        )
 
         api_domain = self._cfg_str("api_domain", DEFAULT_API_DOMAIN)
         timeout = self._config_int("request_timeout", 15, minimum=5)
@@ -340,7 +363,10 @@ class CopyMangaPlugin(Star):
         if summary["limited"] and summary["retry_after"] > 0:
             pool_line += f"，全部冷却中（约 {summary['retry_after']} 秒后恢复）"
         lines.append(pool_line)
-        lines.append(f"🌐 API 域名：{self.client.api_domain}｜清晰度：{self.downloader.image_quality}")
+        pack_label = "ZIP" if self.downloader.pack_zip else "文件夹"
+        lines.append(
+            f"🌐 API 域名：{self.client.api_domain}｜清晰度：{self.downloader.image_quality}｜格式：{pack_label}"
+        )
         lines.append(f"📁 下载目录：{self.download_root}")
         yield event.plain_result("\n".join(lines))
 
@@ -760,16 +786,21 @@ class CopyMangaPlugin(Star):
 
                 # 先校验本地是否已完整存在，跳过不必要的 fetch_chapter API 请求
                 if not chapter_uuid:
-                    existed_dir = await self.downloader.is_chapter_downloaded(
+                    existed_path = await self.downloader.is_chapter_downloaded(
                         comic, chapter, self.download_root
                     )
-                    if existed_dir is not None:
+                    if existed_path is not None:
                         progress.existed += 1
                         progress.done += 1
                         if not batch:
+                            label = (
+                                "文件"
+                                if existed_path.suffix.lower() == ".zip"
+                                else "目录"
+                            )
                             await self._send(
                                 umo,
-                                f"《{comic.title}》 {chapter.title}：已完整存在，跳过下载。\n目录：{existed_dir}",
+                                f"《{comic.title}》 {chapter.title}：已完整存在，跳过下载。\n{label}：{existed_path}",
                             )
                             return
                         continue
@@ -818,9 +849,10 @@ class CopyMangaPlugin(Star):
             if not batch:
                 return
 
+            zip_note = "（已打包为 ZIP）" if self.downloader.pack_zip else ""
             lines = [
                 f"《{comic.title}》下载任务结束：共 {len(selected)} 章，"
-                f"新下载 {progress.downloaded} 章，已存在 {progress.existed} 章。"
+                f"新下载 {progress.downloaded} 章，已存在 {progress.existed} 章{zip_note}。"
             ]
             if failed:
                 lines.append(f"失败 {len(failed)} 章：")
@@ -961,10 +993,12 @@ class CopyMangaPlugin(Star):
         if not announce:
             return result
 
+        is_zip = result.path.suffix.lower() == ".zip"
         if result.existed:
+            label = "文件" if is_zip else "目录"
             text = (
                 f"《{comic.title}》 {title}：已存在，跳过下载。\n"
-                f"目录：{result.path}"
+                f"{label}：{result.path}"
             )
         else:
             text = (
@@ -972,7 +1006,10 @@ class CopyMangaPlugin(Star):
             )
             if result.skipped:
                 text += f"，跳过 {result.skipped} 页"
-            text += f"。\n保存目录：{result.path}"
+            if is_zip:
+                text += "，已打包为 ZIP"
+            label = "保存文件" if is_zip else "保存目录"
+            text += f"。\n{label}：{result.path}"
         await self._send(umo, text)
         return result
 

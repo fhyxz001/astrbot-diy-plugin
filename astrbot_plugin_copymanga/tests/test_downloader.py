@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
-from core.downloader import ChapterDownloader, extract_pages, scan_existing_pages
+from core.downloader import (
+    ChapterDownloader,
+    extract_pages,
+    scan_existing_pages,
+    scan_zip_pages,
+)
 from core.errors import ApiError, IncompleteDownloadError
 from core.models import ChapterMeta, ComicMeta
 
@@ -66,11 +72,13 @@ class DownloaderTest(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_download_and_resume(self) -> None:
+    async def test_download_and_resume_without_zip(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             client = FakeClient()
-            downloader = ChapterDownloader(client, None, img_concurrency=2)
+            downloader = ChapterDownloader(
+                client, None, img_concurrency=2, pack_zip=False
+            )
 
             result = await downloader.download(
                 self.comic,
@@ -105,7 +113,89 @@ class DownloaderTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resumed.skipped, 1)
             self.assertTrue((result.path / "002.png").exists())
 
-    async def test_incomplete_download(self) -> None:
+    async def test_download_packs_zip_and_cleans_source_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            client = FakeClient()
+            downloader = ChapterDownloader(client, None, img_concurrency=2)
+
+            result = await downloader.download(
+                self.comic,
+                self.chapter,
+                make_chapter_data(),
+                root,
+            )
+            chapter_dir = root / "漫画A" / "0001 第1话"
+            expected_zip = root / "漫画A" / "0001 第1话.zip"
+            self.assertEqual(result.path, expected_zip)
+            self.assertFalse(result.existed)
+            self.assertTrue(expected_zip.is_file())
+            self.assertFalse(chapter_dir.exists())
+
+            with zipfile.ZipFile(expected_zip, "r") as zf:
+                self.assertEqual(zf.namelist(), ["001.png", "002.png"])
+                self.assertEqual(
+                    zf.read("001.png"), b"\x89PNG\r\n\x1a\n" + b"data"
+                )
+
+            # 再次下载直接命中 ZIP，不触发图片请求
+            calls_after_first = client.calls
+            again = await downloader.download(
+                self.comic,
+                self.chapter,
+                make_chapter_data(),
+                root,
+            )
+            self.assertTrue(again.existed)
+            self.assertEqual(again.path, expected_zip)
+            self.assertEqual(client.calls, calls_after_first)
+
+            # 预检查直接命中 ZIP
+            chapter_with_size = ChapterMeta(
+                uuid="uuid-1", title="第1话", order=1.0, size=2
+            )
+            found = await downloader.is_chapter_downloaded(
+                self.comic, chapter_with_size, root
+            )
+            self.assertEqual(found, expected_zip)
+
+    async def test_pack_zip_keep_source_and_corrupt_zip_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            client = FakeClient()
+            downloader = ChapterDownloader(
+                client,
+                None,
+                img_concurrency=2,
+                pack_zip=True,
+                keep_chapter_dir=True,
+            )
+            result = await downloader.download(
+                self.comic,
+                self.chapter,
+                make_chapter_data(),
+                root,
+            )
+            chapter_dir = root / "漫画A" / "0001 第1话"
+            self.assertTrue(result.path.is_file())
+            self.assertTrue(chapter_dir.is_dir())
+            self.assertEqual(scan_existing_pages(chapter_dir), {1, 2})
+
+            # 损坏 ZIP 时自动重建，且章节目录已存在全部页面时无需重新请求图片 CDN
+            result.path.write_bytes(b"corrupt")
+            self.assertEqual(scan_zip_pages(result.path), set())
+            calls_before = client.calls
+            rebuilt = await downloader.download(
+                self.comic,
+                self.chapter,
+                make_chapter_data(),
+                root,
+            )
+            self.assertTrue(rebuilt.existed)
+            self.assertEqual(client.calls, calls_before)
+            self.assertEqual(scan_zip_pages(rebuilt.path), {1, 2})
+
+    async def test_incomplete_download_does_not_pack_zip(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             client = FakeClient(fail_pages={2})
@@ -119,8 +209,10 @@ class DownloaderTest(unittest.IsolatedAsyncioTestCase):
                 )
 
             chapter_dir = root / "漫画A" / "0001 第1话"
+            chapter_zip = root / "漫画A" / "0001 第1话.zip"
             self.assertTrue((chapter_dir / "001.png").exists())
             self.assertFalse((chapter_dir / "002.png").exists())
+            self.assertFalse(chapter_zip.exists())
 
     async def test_progress_callback(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -145,7 +237,9 @@ class DownloaderTest(unittest.IsolatedAsyncioTestCase):
             client = FakeClient(
                 fail_1500x_urls={"https://img.test/2.c1500x.webp"}
             )
-            downloader = ChapterDownloader(client, None, img_concurrency=2)
+            downloader = ChapterDownloader(
+                client, None, img_concurrency=2, pack_zip=False
+            )
             res = await downloader.download(
                 self.comic, self.chapter, make_chapter_data(), root
             )

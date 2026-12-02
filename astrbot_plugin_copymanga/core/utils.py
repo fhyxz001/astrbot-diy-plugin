@@ -222,3 +222,18 @@ def build_chapter_dir(
         / f"{format_order(order)} {filename_filter(chapter_title)}"
     )
     return ensure_inside(root, path)
+
+
+def build_chapter_zip(
+    root: Path,
+    comic_title: str,
+    order: object,
+    chapter_title: str,
+) -> Path:
+    """生成 漫画/序号 章节名.zip 的压缩包路径。"""
+    path = (
+        root
+        / filename_filter(comic_title)
+        / f"{format_order(order)} {filename_filter(chapter_title)}.zip"
+    )
+    return ensure_inside(root, path)

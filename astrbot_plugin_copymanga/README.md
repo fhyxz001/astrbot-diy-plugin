@@ -7,7 +7,7 @@ AstrBot 的拷贝漫画搜索与下载插件。
 - 在私聊中搜索漫画；
 - 把章节图片下载到配置的本地目录。
 
-不支持群聊、收藏夹、订阅更新、PDF、CBZ 打包或把文件直接发回聊天。
+不支持群聊、收藏夹、订阅更新、PDF 打包或把文件直接发回聊天；每话下载完成后默认打包为 `.zip`。
 
 ## 功能
 
@@ -64,9 +64,20 @@ data/plugins/astrbot_plugin_copymanga/
 | `request_timeout` | 15 | API 请求超时秒数 |
 | `chapter_delay_ms` | 300 | 批量下载章节间请求间隔（毫秒），降低风控概率 |
 | `image_quality` | `high` | `high`（优先 1500x，404 自动回退原图）或 `original` |
+| `pack_zip` | `true` | 每话下载完成后打包为 `<序号 章节名>.zip`，便于漫画阅读器直接识别 |
+| `keep_chapter_dir` | `false` | 打包 ZIP 后是否保留原图片子文件夹（默认删除以避免阅读器重复扫描） |
 | `custom_username` / `custom_password` | 空 | （可选）自定义拷贝漫画账号，填写后优先于自动注册账号池 |
 
-下载目录示例：
+下载目录示例（默认 `pack_zip = true`）：
+
+```text
+<download_dir>/
+└── 漫画名/
+    ├── 0011 第11话.zip
+    └── 0012 第12话.zip
+```
+
+若关闭 `pack_zip`（或开启 `keep_chapter_dir`），则会保留图片子文件夹：
 
 ```text
 <download_dir>/

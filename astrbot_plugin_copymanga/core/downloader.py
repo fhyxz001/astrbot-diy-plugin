@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import uuid
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -21,7 +23,7 @@ from .errors import (
     TokenExpiredError,
 )
 from .models import ChapterMeta, ComicMeta
-from .utils import build_chapter_dir, page_numbers
+from .utils import build_chapter_dir, build_chapter_zip, page_numbers
 
 logger = logging.getLogger(__name__)
 
@@ -77,28 +79,105 @@ def extract_pages(chapter: dict) -> list[tuple[int, str]]:
     ]
 
 
-def scan_existing_pages(directory: Path) -> set[int]:
-    """一次 os.scandir 扫描目录，返回已存在且非空的有效页码集合。"""
-    pages: set[int] = set()
+def _parse_page_number(name: str) -> int | None:
+    if not name or name.startswith(".") or name.endswith(".part"):
+        return None
+    stem, sep, _ext = name.partition(".")
+    if not sep or not stem.isdigit():
+        return None
+    return int(stem)
+
+
+def scan_existing_page_files(directory: Path) -> dict[int, Path]:
+    """一次 os.scandir 扫描目录，返回 {页码: 图片路径}（仅非空常规文件）。"""
+    pages: dict[int, Path] = {}
     try:
         with os.scandir(directory) as it:
             for entry in it:
-                name = entry.name
-                if name.startswith(".") or name.endswith(".part"):
-                    continue
-                stem, sep, _ext = name.partition(".")
-                if not sep or not stem.isdigit():
+                page = _parse_page_number(entry.name)
+                if page is None:
                     continue
                 try:
                     if not entry.is_file(follow_symlinks=False):
                         continue
                     if entry.stat(follow_symlinks=False).st_size > 0:
-                        pages.add(int(stem))
+                        pages[page] = Path(entry.path)
                 except OSError:
                     continue
     except OSError:
-        return set()
+        return {}
     return pages
+
+
+def scan_existing_pages(directory: Path) -> set[int]:
+    """扫描目录，返回已存在且非空的有效页码集合。"""
+    return set(scan_existing_page_files(directory))
+
+
+def scan_zip_pages(zip_path: Path) -> set[int]:
+    """扫描 ZIP 压缩包，返回其中完整且非空的有效页码集合。"""
+    try:
+        if not zip_path.is_file() or zip_path.stat().st_size <= 0:
+            return set()
+        pages: set[int] = set()
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir() or info.file_size <= 0:
+                    continue
+                basename = info.filename.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+                page = _parse_page_number(basename)
+                if page is not None:
+                    pages.add(page)
+        return pages
+    except (OSError, zipfile.BadZipFile):
+        return set()
+
+
+def pack_chapter_zip(
+    chapter_dir: Path,
+    zip_path: Path,
+    *,
+    valid_pages: set[int] | None = None,
+    keep_source: bool = False,
+) -> Path:
+    """将章节目录中的有效图片原子打包为 ZIP，按页码顺序写入。"""
+    page_files = scan_existing_page_files(chapter_dir)
+    if valid_pages is not None:
+        selected = [
+            (page, path)
+            for page, path in page_files.items()
+            if page in valid_pages
+        ]
+    else:
+        selected = list(page_files.items())
+    selected.sort(key=lambda item: item[0])
+
+    if not selected:
+        raise CopyMangaError("没有可打包的章节图片文件。")
+
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_zip = zip_path.parent / f".{zip_path.name}.{uuid.uuid4().hex}.part"
+    try:
+        with zipfile.ZipFile(
+            temp_zip, "w", compression=zipfile.ZIP_STORED
+        ) as zf:
+            for _page, file_path in selected:
+                zf.write(file_path, arcname=file_path.name)
+        os.replace(temp_zip, zip_path)
+    finally:
+        if temp_zip.exists():
+            try:
+                temp_zip.unlink()
+            except OSError:
+                pass
+
+    if not keep_source:
+        try:
+            shutil.rmtree(chapter_dir)
+        except OSError as exc:
+            logger.warning("清理原章节目录 %s 失败：%s", chapter_dir, exc)
+
+    return zip_path
 
 
 def find_existing_page(directory: Path, page: int) -> Path | None:
@@ -120,27 +199,44 @@ class ChapterDownloader:
         pool: AccountPool,
         img_concurrency: int = 8,
         image_quality: str = "high",
+        pack_zip: bool = True,
+        keep_chapter_dir: bool = False,
     ) -> None:
         self.client = client
         self.pool = pool
         self.img_concurrency = max(1, min(20, int(img_concurrency)))
         self.image_quality = (image_quality or "high").strip().lower()
+        self.pack_zip = bool(pack_zip)
+        self.keep_chapter_dir = bool(keep_chapter_dir)
 
     async def is_chapter_downloaded(
         self, comic: ComicMeta, chapter: ChapterMeta, root: Path
     ) -> Path | None:
-        """若目录已知页数已全部完整落盘，返回目录路径以便跳过 fetch_chapter 接口请求。"""
+        """若本地已知页数已全部完整落盘（ZIP 或目录），返回目标路径以便跳过 fetch_chapter 请求。"""
         if chapter.size <= 0:
             return None
+        if self.pack_zip:
+            chapter_zip = build_chapter_zip(
+                root, comic.title, chapter.order, chapter.title
+            )
+
+            def _check_zip() -> bool:
+                existing = scan_zip_pages(chapter_zip)
+                return all(page in existing for page in range(1, chapter.size + 1))
+
+            if await asyncio.to_thread(_check_zip):
+                return chapter_zip
+            return None
+
         chapter_dir = build_chapter_dir(root, comic.title, chapter.order, chapter.title)
 
-        def _check() -> bool:
+        def _check_dir() -> bool:
             if not chapter_dir.is_dir():
                 return False
             existing = scan_existing_pages(chapter_dir)
             return all(page in existing for page in range(1, chapter.size + 1))
 
-        if await asyncio.to_thread(_check):
+        if await asyncio.to_thread(_check_dir):
             return chapter_dir
         return None
 
@@ -196,15 +292,40 @@ class ChapterDownloader:
             size=len(pages),
             index=chapter.index,
         )
+        expected_pages = {page for page, _primary, _fallback in pages}
         chapter_dir = build_chapter_dir(root, comic.title, order, title)
+        chapter_zip = build_chapter_zip(root, comic.title, order, title)
+
+        if self.pack_zip:
+            existing_zip_pages = await asyncio.to_thread(
+                scan_zip_pages, chapter_zip
+            )
+            if expected_pages.issubset(existing_zip_pages):
+                return DownloadResult(
+                    chapter=actual,
+                    path=chapter_zip,
+                    pages=len(pages),
+                    skipped=0,
+                    existed=True,
+                )
+
         await asyncio.to_thread(chapter_dir.mkdir, parents=True, exist_ok=True)
 
         existing_pages = await asyncio.to_thread(scan_existing_pages, chapter_dir)
         # 所有页面已经存在时直接返回，避免重复请求图片 CDN
-        if all(page in existing_pages for page, _primary, _fallback in pages):
+        if expected_pages.issubset(existing_pages):
+            result_path = chapter_dir
+            if self.pack_zip:
+                result_path = await asyncio.to_thread(
+                    pack_chapter_zip,
+                    chapter_dir,
+                    chapter_zip,
+                    valid_pages=expected_pages,
+                    keep_source=self.keep_chapter_dir,
+                )
             return DownloadResult(
                 chapter=actual,
-                path=chapter_dir,
+                path=result_path,
                 pages=len(pages),
                 skipped=0,
                 existed=True,
@@ -213,9 +334,18 @@ class ChapterDownloader:
         skipped = await self._download_pages(
             pages, chapter_dir, existing_pages, progress
         )
+        result_path = chapter_dir
+        if self.pack_zip:
+            result_path = await asyncio.to_thread(
+                pack_chapter_zip,
+                chapter_dir,
+                chapter_zip,
+                valid_pages=expected_pages,
+                keep_source=self.keep_chapter_dir,
+            )
         return DownloadResult(
             chapter=actual,
-            path=chapter_dir,
+            path=result_path,
             pages=len(pages),
             skipped=skipped,
             existed=False,
