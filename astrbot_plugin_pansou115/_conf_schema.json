@@ -41,10 +41,13 @@
     ]
   },
   "cloud_types": {
-    "description": "搜索网盘类型过滤（可选）",
+    "description": "搜索资源类型过滤",
     "type": "list",
-    "hint": "留空默认返回盘搜支持的所有网盘及资源类型（如 115、夸克、百度、阿里、天翼、UC、磁力、ed2k 等）；如需只返回指定类型，可填写如 115、quark、baidu、aliyun、magnet 等",
-    "default": []
+    "hint": "默认仅保留 115 网盘与磁力链接（115 优先排在磁力链接前面）；若留空也将按 115、magnet 处理",
+    "default": [
+      "115",
+      "magnet"
+    ]
   },
   "max_results": {
     "description": "单次最大展示结果数",

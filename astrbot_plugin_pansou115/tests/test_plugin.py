@@ -277,7 +277,8 @@ class TestHelpers(unittest.TestCase):
             ["115", "quark"],
         )
         self.assertEqual(get_configured_cloud_types({"cloud_types": "baidu, magnet"}), ["baidu", "magnet"])
-        self.assertEqual(get_configured_cloud_types({}), [])
+        self.assertEqual(get_configured_cloud_types({}), ["115", "magnet"])
+        self.assertEqual(get_configured_cloud_types({"cloud_types": []}), ["115", "magnet"])
 
 
 class TestPanSouClient(unittest.IsolatedAsyncioTestCase):
@@ -340,7 +341,7 @@ class TestPanSouClient(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0][1], "http://127.0.0.1:8888/api/auth/login")
         self.assertEqual(calls[1][1], "http://127.0.0.1:8888/api/search")
 
-    async def test_search_all_cloud_types_merged_and_round_robin(self):
+    async def test_search_defaults_to_115_and_magnet_with_115_first(self):
         calls = []
 
         async def fake_request(method, url, json_body=None, headers=None):
@@ -354,11 +355,6 @@ class TestPanSouClient(unittest.IsolatedAsyncioTestCase):
                                 {
                                     "url": "https://pan.baidu.com/s/1aaa?pwd=b111",
                                     "note": "百度资源1",
-                                    "source": "tg:bd",
-                                },
-                                {
-                                    "url": "https://pan.baidu.com/s/1bbb",
-                                    "note": "百度资源2 提取码: b222",
                                 },
                             ],
                             "quark": [
@@ -367,22 +363,27 @@ class TestPanSouClient(unittest.IsolatedAsyncioTestCase):
                                     "password": "qpwd",
                                     "note": "夸克资源1",
                                 },
+                            ],
+                            "magnet": [
                                 {
-                                    "url": "https://pan.quark.cn/s/q222",
-                                    "note": "夸克资源2",
+                                    "url": "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Movie.2025.mkv",
+                                    "note": "",
+                                },
+                                {
+                                    "url": "magnet:?xt=urn:btih:FEDCBA9876543210FEDCBA9876543210FEDCBA98&dn=Movie2.mkv",
+                                    "note": "磁力2",
                                 },
                             ],
                             "115": [
                                 {
                                     "url": "https://115.com/s/sw333?password=115p",
                                     "note": "115资源1",
-                                }
-                            ],
-                            "magnet": [
+                                },
                                 {
-                                    "url": "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Movie.2025.mkv",
-                                    "note": "",
-                                }
+                                    "url": "https://115.com/s/sw444",
+                                    "password": "2222",
+                                    "note": "115资源2",
+                                },
                             ],
                         }
                     },
@@ -390,19 +391,17 @@ class TestPanSouClient(unittest.IsolatedAsyncioTestCase):
             )
 
         client = PanSouClient(base_url="http://127.0.0.1:8888", request_fn=fake_request)
-        items = await client.search("Movie", max_results=5)
-        self.assertNotIn("cloud_types", calls[0][2])
-        self.assertEqual(len(items), 5)
-        self.assertEqual([it.index for it in items], [1, 2, 3, 4, 5])
-        # Priority types (115, magnet) appear first, round-robin picks fairly, and final list groups by type
-        self.assertEqual([it.cloud_type for it in items], ["115", "magnet", "baidu", "baidu", "quark"])
+        items = await client.search("Movie", max_results=3)
+        self.assertEqual(calls[0][2]["cloud_types"], ["115", "magnet"])
+        self.assertEqual(len(items), 3)
+        self.assertEqual([it.index for it in items], [1, 2, 3])
+        # Only 115 and magnet are kept; all 115 items come strictly before magnet items
+        self.assertEqual([it.cloud_type for it in items], ["115", "115", "magnet"])
         self.assertEqual(items[0].share_code, "sw333")
-        self.assertEqual(items[1].title, "Movie.2025.mkv")
-        self.assertEqual(items[2].password, "b111")
-        self.assertEqual(items[3].password, "b222")
-        self.assertEqual(items[4].password, "qpwd")
+        self.assertEqual(items[1].share_code, "sw444")
+        self.assertEqual(items[2].title, "Movie.2025.mkv")
 
-    async def test_search_all_from_results_shape(self):
+    async def test_search_from_results_shape_filters_and_prioritizes_115(self):
         async def fake_request(method, url, json_body=None, headers=None):
             return 200, json.dumps(
                 {
@@ -415,7 +414,9 @@ class TestPanSouClient(unittest.IsolatedAsyncioTestCase):
                                 "datetime": "2026-06-01T10:00:00Z",
                                 "links": [
                                     {"type": "aliyun", "url": "https://www.alipan.com/s/ali123", "password": "abcd"},
+                                    {"type": "magnet", "url": "magnet:?xt=urn:btih:1111111111111111111111111111111111111111", "password": ""},
                                     {"type": "quark", "url": "https://pan.quark.cn/s/qk999", "password": ""},
+                                    {"type": "115", "url": "https://115.com/s/sw777?password=xyz1", "password": ""},
                                 ],
                             }
                         ]
@@ -426,9 +427,9 @@ class TestPanSouClient(unittest.IsolatedAsyncioTestCase):
         client = PanSouClient(base_url="http://127.0.0.1:8888", request_fn=fake_request)
         items = await client.search("三体", max_results=10)
         self.assertEqual(len(items), 2)
-        self.assertEqual(items[0].cloud_type, "aliyun")
-        self.assertEqual(items[0].password, "abcd")
-        self.assertEqual(items[1].cloud_type, "quark")
+        self.assertEqual([it.cloud_type for it in items], ["115", "magnet"])
+        self.assertEqual(items[0].share_code, "sw777")
+        self.assertEqual(items[0].password, "xyz1")
         self.assertEqual(items[1].source, "tg:scifi")
 
 

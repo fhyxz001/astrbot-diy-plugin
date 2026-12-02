@@ -17,7 +17,13 @@ try:
         OfflineTaskResult115,
         TransferResult115,
     )
-    from .pansou_client import PanSouClient, PanSouError, PanSouResource, format_cloud_type
+    from .pansou_client import (
+        DEFAULT_CLOUD_TYPES,
+        PanSouClient,
+        PanSouError,
+        PanSouResource,
+        format_cloud_type,
+    )
 except ImportError:  # pragma: no cover - fallback for direct script execution
     from cloud115_client import (
         Cloud115Client,
@@ -26,7 +32,13 @@ except ImportError:  # pragma: no cover - fallback for direct script execution
         OfflineTaskResult115,
         TransferResult115,
     )
-    from pansou_client import PanSouClient, PanSouError, PanSouResource, format_cloud_type
+    from pansou_client import (
+        DEFAULT_CLOUD_TYPES,
+        PanSouClient,
+        PanSouError,
+        PanSouResource,
+        format_cloud_type,
+    )
 
 # Matches natural phrases like:
 # "用盘搜找一下 流浪地球", "帮我用盘搜搜一下三体", "盘搜找一下 庆余年"
@@ -104,7 +116,7 @@ def get_configured_dirs(config: Any) -> list[TargetDirEntry]:
 
 
 def get_configured_cloud_types(config: Any) -> list[str]:
-    """Read optional cloud_types filter from config; empty list means all types."""
+    """Read cloud_types filter from config, defaulting to ['115', 'magnet']."""
     raw = config.get("cloud_types")
     candidates: list[str] = []
 
@@ -120,7 +132,7 @@ def get_configured_cloud_types(config: Any) -> list[str]:
         if ct and ct not in seen:
             seen.add(ct)
             result.append(ct)
-    return result
+    return result or list(DEFAULT_CLOUD_TYPES)
 
 
 def parse_dir_choice(text: str, dirs: list[TargetDirEntry]) -> TargetDirEntry:
@@ -462,8 +474,7 @@ class Pansou115Plugin(Star):
             lines.append(f"❌ 盘搜服务：{exc}")
 
         cloud_types = get_configured_cloud_types(self.config)
-        scope_desc = "全部网盘类型" if not cloud_types else ", ".join(cloud_types)
-        lines.append(f"🔎 搜索范围：{scope_desc}")
+        lines.append(f"🔎 搜索范围：{', '.join(cloud_types)}")
 
         dirs = get_configured_dirs(self.config)
         client_115: Cloud115Client | None = None

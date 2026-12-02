@@ -32,6 +32,7 @@ CLOUD_TYPE_LABELS: dict[str, str] = {
     "others": "其他",
 }
 
+DEFAULT_CLOUD_TYPES: tuple[str, ...] = ("115", "magnet")
 _PRIORITY_TYPE_ORDER: tuple[str, ...] = ("115", "magnet", "ed2k")
 
 _URL_DOMAIN_TYPE_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
@@ -278,78 +279,57 @@ def _build_resources(
     buckets: dict[str, list[dict[str, Any]]],
     limit: int,
 ) -> list[PanSouResource]:
-    """Round-robin across cloud types up to limit, then group cleanly by type."""
+    """Collect resources in priority order (115 before magnet) up to limit."""
     if not buckets:
         return []
 
     type_order = _ordered_type_keys(list(buckets.keys()))
     seen: set[tuple[str, str, str]] = set()
-    cursors = {ctype: 0 for ctype in type_order}
-    picked_by_type: dict[str, list[PanSouResource]] = {ctype: [] for ctype in type_order}
-    total_picked = 0
-
-    while total_picked < limit:
-        progressed = False
-        for ctype in type_order:
-            items = buckets[ctype]
-            idx = cursors[ctype]
-            while idx < len(items):
-                item = items[idx]
-                idx += 1
-                raw_url = str(item.get("url") or "").strip()
-                if not raw_url:
-                    continue
-
-                raw_pwd = str(item.get("password") or "").strip()
-                note = str(item.get("note") or "").strip()
-                share_code, pwd_115 = parse_115_link(raw_url, raw_pwd, note)
-                if share_code:
-                    resolved_type = "115"
-                    parsed_pwd = pwd_115
-                    dedupe_id = share_code
-                else:
-                    resolved_type = infer_cloud_type(raw_url, str(item.get("cloud_type") or ctype))
-                    parsed_pwd = extract_link_password(raw_url, raw_pwd, note)
-                    dedupe_id = raw_url
-
-                dedupe_key = (resolved_type, dedupe_id, parsed_pwd)
-                if dedupe_key in seen:
-                    continue
-                seen.add(dedupe_key)
-
-                picked_by_type[ctype].append(
-                    PanSouResource(
-                        index=0,
-                        title=_clean_title(
-                            note,
-                            cloud_type=resolved_type,
-                            share_code=share_code,
-                            url=raw_url,
-                        ),
-                        url=raw_url,
-                        share_code=share_code,
-                        password=parsed_pwd,
-                        source=str(item.get("source") or "").strip(),
-                        datetime=str(item.get("datetime") or "").strip(),
-                        cloud_type=resolved_type,
-                    )
-                )
-                total_picked += 1
-                progressed = True
-                break
-
-            cursors[ctype] = idx
-            if total_picked >= limit:
-                break
-
-        if not progressed:
-            break
-
     results: list[PanSouResource] = []
+
     for ctype in type_order:
-        for res in picked_by_type[ctype]:
-            res.index = len(results) + 1
-            results.append(res)
+        for item in buckets[ctype]:
+            raw_url = str(item.get("url") or "").strip()
+            if not raw_url:
+                continue
+
+            raw_pwd = str(item.get("password") or "").strip()
+            note = str(item.get("note") or "").strip()
+            share_code, pwd_115 = parse_115_link(raw_url, raw_pwd, note)
+            if share_code:
+                resolved_type = "115"
+                parsed_pwd = pwd_115
+                dedupe_id = share_code
+            else:
+                resolved_type = infer_cloud_type(raw_url, str(item.get("cloud_type") or ctype))
+                parsed_pwd = extract_link_password(raw_url, raw_pwd, note)
+                dedupe_id = raw_url
+
+            dedupe_key = (resolved_type, dedupe_id, parsed_pwd)
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+
+            results.append(
+                PanSouResource(
+                    index=len(results) + 1,
+                    title=_clean_title(
+                        note,
+                        cloud_type=resolved_type,
+                        share_code=share_code,
+                        url=raw_url,
+                    ),
+                    url=raw_url,
+                    share_code=share_code,
+                    password=parsed_pwd,
+                    source=str(item.get("source") or "").strip(),
+                    datetime=str(item.get("datetime") or "").strip(),
+                    cloud_type=resolved_type,
+                )
+            )
+            if len(results) >= limit:
+                return results
+
     return results
 
 
@@ -449,7 +429,7 @@ class PanSouClient:
         max_results: int = 10,
         cloud_types: list[str] | None = None,
     ) -> list[PanSouResource]:
-        """Search PanSou for resources matching the keyword across all or selected cloud types."""
+        """Search PanSou for resources matching the keyword (defaults to 115 and magnet)."""
         kw = (keyword or "").strip()
         if not kw:
             raise PanSouError("搜索关键词不能为空。")
@@ -458,12 +438,14 @@ class PanSouClient:
         cleaned_types = [
             str(t).strip().lower() for t in (cloud_types or []) if str(t).strip()
         ]
+        if not cleaned_types:
+            cleaned_types = list(DEFAULT_CLOUD_TYPES)
+
         body: dict[str, Any] = {
             "kw": kw,
+            "cloud_types": cleaned_types,
             "res": "merge",
         }
-        if cleaned_types:
-            body["cloud_types"] = cleaned_types
 
         headers = await self._build_auth_headers()
         status, text = await self._request("POST", "/api/search", json_body=body, headers=headers)
@@ -514,7 +496,7 @@ class PanSouClient:
             status, _ = await self._request(
                 "POST",
                 "/api/search",
-                json_body={"kw": "test", "res": "merge"},
+                json_body={"kw": "test", "cloud_types": list(DEFAULT_CLOUD_TYPES), "res": "merge"},
                 headers=headers,
             )
             if status < 400:
