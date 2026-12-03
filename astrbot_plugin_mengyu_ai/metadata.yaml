@@ -1,0 +1,8 @@
+name: astrbot_plugin_mengyu_ai
+display_name: 梦羽 AI Studio 生图与改图
+desc: 通过梦羽 AI Studio（sd.exacg.cc）API 进行文生图与 Qwen Image Edit 改图，支持 15 个图片模型切换及宽高/步数/CFG/种子/负面提示词等参数控制
+short_desc: 梦羽 AI Studio 文生图与改图
+version: 0.1.0
+author: DIY
+repo: https://github.com/fhyxz001/astrbot-diy-plugin
+astrbot_version: ">=4.13,<5"

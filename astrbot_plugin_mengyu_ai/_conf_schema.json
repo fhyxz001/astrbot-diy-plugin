@@ -1,0 +1,203 @@
+{
+  "base_url": {
+    "description": "梦羽 AI Studio 服务地址",
+    "type": "string",
+    "default": "https://sd.exacg.cc",
+    "hint": "默认 https://sd.exacg.cc；插件会自动请求 /api/v1/generate_image，也可直接填完整接口地址。"
+  },
+  "api_key": {
+    "description": "开发者 API Key",
+    "type": "string",
+    "default": "",
+    "secret": true,
+    "hint": "在 https://sd.exacg.cc/userinfo 获取；对应请求头 Authorization: Bearer <API Key>，只填 Key 本身即可。"
+  },
+  "model_index": {
+    "description": "默认生图模型",
+    "type": "string",
+    "default": "0",
+    "options": ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"],
+    "labels": [
+      "0: Miaomiao Harem vPred Dogma 1.1",
+      "1: MiaoMiao Pixel 像素 1.0",
+      "2: NoobAIXL V1.1",
+      "3: illustrious_pencil 融合",
+      "4: [全新模型] one_obsession",
+      "5: [全新模型] MiaoMiao RealSkin EPS 1.3",
+      "6: [全新模型] MiaoMiao RealSkin vPred 1.1",
+      "7: [新服开放] MiaoMiao RealSkin vPred 1.0",
+      "8: [全新模型] Wainsfw illustrious v17",
+      "9: [全新模型] Wainsfw illustrious v16",
+      "10: [新服开放] Wainsfw illustrious v15",
+      "11: [新服开放] MiaoMiao Harem 1.75",
+      "12: [新服开放] MiaoMiao Harem 1.6G",
+      "13: [自然语言文生图] Z-Image (推荐 8 步)",
+      "14: Qwen Image Edit2511版 (改图专用，需原图 URL)"
+    ],
+    "hint": "文生图建议使用 0~13；索引 14 为改图模型（需配合 image_source）；15~18 为视频模型，API 暂不支持。"
+  },
+  "edit_model_index": {
+    "description": "默认改图模型索引",
+    "type": "int",
+    "default": 14,
+    "slider": {
+      "min": 0,
+      "max": 14,
+      "step": 1
+    },
+    "hint": "使用 /梦羽改图、/梦羽微调 或 /梦羽 带图时默认使用的模型索引，官方改图模型为 14（Qwen Image Edit2511版）。"
+  },
+  "default_negative_prompt": {
+    "description": "默认负面提示词",
+    "type": "string",
+    "default": "",
+    "hint": "例如：blurry, low quality, distorted；单次可通过 --neg \"...\" 覆盖。"
+  },
+  "width": {
+    "description": "默认图像宽度",
+    "type": "int",
+    "default": 512,
+    "slider": {
+      "min": 64,
+      "max": 2048,
+      "step": 64
+    },
+    "hint": "范围 64–2048，文档默认 512；单次可通过 --w 或 --size / --ar 覆盖。"
+  },
+  "height": {
+    "description": "默认图像高度",
+    "type": "int",
+    "default": 512,
+    "slider": {
+      "min": 64,
+      "max": 2048,
+      "step": 64
+    },
+    "hint": "范围 64–2048，文档默认 512；单次可通过 --h 或 --size / --ar 覆盖。"
+  },
+  "steps": {
+    "description": "默认采样步数",
+    "type": "int",
+    "default": 20,
+    "slider": {
+      "min": 1,
+      "max": 50,
+      "step": 1
+    },
+    "hint": "范围 1–50，文档默认 20；Z-Image（模型 13）官方建议改为 8 步。"
+  },
+  "z_image_auto_steps": {
+    "description": "Z-Image 自动使用 8 步",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，使用模型 13（Z-Image）且未显式传入 --steps 时，自动将步数设为 8 步（符合文档建议）。"
+  },
+  "cfg": {
+    "description": "默认 CFG 引导强度",
+    "type": "float",
+    "default": 7.0,
+    "hint": "范围 1.0–10.0，文档默认 7.0；单次可通过 --cfg 覆盖。"
+  },
+  "seed": {
+    "description": "默认随机种子",
+    "type": "int",
+    "default": -1,
+    "hint": "-1 表示随机种子；单次可通过 --seed 覆盖。"
+  },
+  "image_count": {
+    "description": "每次默认生成数量",
+    "type": "int",
+    "default": 1,
+    "slider": {
+      "min": 1,
+      "max": 4,
+      "step": 1
+    },
+    "hint": "注意：接口按次计费，每次请求生成 1 张；调大后会连续发起多次调用（最多 4 张）。"
+  },
+  "request_timeout": {
+    "description": "请求超时（秒）",
+    "type": "int",
+    "default": 120,
+    "slider": {
+      "min": 30,
+      "max": 600,
+      "step": 10
+    },
+    "hint": "生图通常需要数秒至数十秒，高分辨率或高峰期可适当调大。"
+  },
+  "max_concurrency": {
+    "description": "最大并发请求数",
+    "type": "int",
+    "default": 2,
+    "slider": {
+      "min": 1,
+      "max": 8,
+      "step": 1
+    },
+    "hint": "同时向接口发起的生图请求上限，避免并发过高触发限流。"
+  },
+  "cooldown_seconds": {
+    "description": "用户冷却时间（秒）",
+    "type": "int",
+    "default": 10,
+    "slider": {
+      "min": 0,
+      "max": 600,
+      "step": 5
+    },
+    "hint": "同一用户两次生图之间的最小间隔；0 表示不限制，请求失败时自动回滚冷却。"
+  },
+  "allow_group": {
+    "description": "允许在群聊中使用",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后群聊里的生图与改图指令将被拒绝，仅允许私聊使用。"
+  },
+  "image_retention_hours": {
+    "description": "本地图片保留时长（小时）",
+    "type": "int",
+    "default": 24,
+    "slider": {
+      "min": 1,
+      "max": 720,
+      "step": 1
+    },
+    "hint": "图片发出后仍暂存在插件数据目录，超过时长会在后续生图时自动清理。"
+  },
+  "last_image_ttl": {
+    "description": "上下文图片记忆时长（秒）",
+    "type": "int",
+    "default": 600,
+    "slider": {
+      "min": 60,
+      "max": 3600,
+      "step": 60
+    },
+    "hint": "用于“用上一张 / /梦羽微调”以及“先发图再发 /梦羽改图”的记忆有效期。"
+  },
+  "show_progress_hint": {
+    "description": "发送进度与排队提示",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后开始生图/排队时会先回复等待提示；关闭则静默生成完成后直接发图。"
+  },
+  "merge_multi_images": {
+    "description": "多张图片合并为一条消息发送",
+    "type": "bool",
+    "default": true,
+    "hint": "生成多张图片时将文字与图片合并在同一条消息发送（部分平台不支持时可关闭）。"
+  },
+  "show_generation_info": {
+    "description": "附带展示模型与参数信息",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后会在结果消息中附带本次使用的模型名称、分辨率、步数、CFG 与耗时。"
+  },
+  "enable_llm_tool": {
+    "description": "允许大模型在对话中自动生图",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后可在自然对话中直接让 AI 调用梦羽 AI Studio 生成图片。"
+  }
+}
