@@ -4,7 +4,7 @@
 
 1. 用户发送触发词（默认 ``排行榜`` / ``榜单`` / ``海报`` / ``看榜`` / ``rank``），
    插件用相同参数**成对**请求海报图片接口和下载链接接口（先图后链接），保证序号一致。
-2. 插件将裁剪后的海报上传到支持 NSFW 的图床，发出海报链接并询问要下载哪个视频
+2. 插件将裁剪后的海报上传到自建 RangPic 图床，发出海报链接并询问要下载哪个视频
    （回复 1-10，回复 0 表示结束/取消）。
 3. 用户可以继续用 ``周榜`` / ``月榜`` / ``总榜`` 切换榜单，用 ``下一页`` /
    ``上一页`` / ``第2页`` 翻页（每次翻页同样成对请求两个接口）。
@@ -141,6 +141,8 @@ class RankPosterPlugin(Star):
             headers={"User-Agent": settings.user_agent},
             timeout=aiohttp.ClientTimeout(total=settings.request_timeout, connect=15),
             cookie_jar=aiohttp.CookieJar(unsafe=True),
+            # 榜单服务与图床通常是内网/直连地址，不走系统代理，避免被代理拦截。
+            trust_env=False,
         )
 
     def _ensure_session(self) -> aiohttp.ClientSession:
@@ -602,12 +604,13 @@ class RankPosterPlugin(Star):
         return "group" in (umo or "").lower()
 
     async def _build_check_message(self, settings: PluginSettings) -> str:
-        fallback_note = "开启备用回退" if settings.image_host_fallback else "关闭回退"
         lines: list[str] = [
             f"⚙️ 开放下载：{settings.server_url}/api/open/download"
             f"（Key：{'已配置' if settings.open_download_key else '未配置'}；"
             f"子目录：{settings.download_subdir or '下载根目录'}）",
-            f"🖼️ 海报图床：{settings.image_host}（{fallback_note}）",
+            f"🖼️ 海报图床：{settings.image_host_url}"
+            f"（账号：{settings.image_host_username or '未配置'}；"
+            f"保留：{settings.image_host_expires_hours} 小时）",
         ]
         started = time.perf_counter()
         try:

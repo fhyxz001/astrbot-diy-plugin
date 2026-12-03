@@ -11,7 +11,7 @@
 - **一次请求、两份数据**：每次查询都用相同参数**成对**请求
   `/api/rank-poster/image` 和 `/api/rank-poster/links`（先图后链接，复用同一份
   快照），保证「图片上的序号 == 下载链接的序号」。
-- **上传图床返回直链**：拼接裁剪后的海报不再直接发图，而是上传到支持 NSFW 的匿名图床（默认 `Uguu.se`，支持 `PixHost` / `Pomf` / `Litterbox` / `Catbox` 及自动回退）并返回图片链接。
+- **上传图床返回直链**：拼接裁剪后的海报不再直接发图，而是上传到自建 RangPic（咸鱼图床），使用管理员账号登录上传，默认 1 小时后由服务端自动过期删除，并返回图片直链。
 - **连续选号与防重复**：发海报后回复 `1-10` 提交下载；提交后保留当前会话状态，支持继续补选其他序号、翻页或切换榜单（已提交过的序号自动跳过防覆盖），回复 `0` 结束。
 - **切换榜单**：日榜 / 周榜 / 月榜 / 总榜（`year` 对应站点总榜）。
 - **翻页**：`下一页` / `上一页` / `第2页`，每页 10 个，最多 10 页（100 个）。
@@ -37,7 +37,7 @@
 1. 把 `astrbot_plugin_rank_poster` 整个目录放到 AstrBot 的 `data/plugins/` 下；
    或在 AstrBot WebUI「插件」页上传打包好的 zip。
 2. 在 WebUI 插件配置里填写排行榜服务地址（默认 `192.168.1.13:2617`）、
-   开放下载 Key（默认值与接口文档一致）和可选的下载子目录。
+   开放下载 Key（默认值与接口文档一致）、图床上传密码和可选的下载子目录。
 3. 重载插件。依赖 `aiohttp`、`Pillow` 会按 `requirements.txt` 自动安装。
 
 ## 配置
@@ -55,11 +55,10 @@
 | `open_download_key` | `912bdbc4a3354d5d86843309e3bc52b7` | 服务端「任务 → 任务设置 → 开放下载 Key」 |
 | `download_subdir` | 空 | 相对服务端下载根目录的子目录，如 `astrbot`；留空直接放下载根目录 |
 | `verify_ssl` | `true` | 自签名 HTTPS 时关闭 |
-| `image_host` | `uguu` | 海报图床：`uguu`（直链 3 小时，推荐）/ `pixhost`（永久 NSFW）/ `pomf` / `litterbox` / `catbox` |
-| `litterbox_ttl` | `24h` | Litterbox 临时存储时长：`1h` / `12h` / `24h` / `72h` |
-| `image_host_userhash` | 空 | 可选 Catbox `userhash`，留空则完全匿名上传 |
-| `image_host_custom_url` | 空 | 可选自定义图床上传地址（`pomf` 默认 `https://pomf.lain.la/upload.php`） |
-| `image_host_fallback` | `true` | 主图床失败时自动依次尝试其他支持 NSFW 的备用图床 |
+| `image_host_url` | `http://122.51.115.245:17777` | 自建 RangPic 图床地址 |
+| `image_host_username` | `hexbkyoma` | 图床上传账号（管理员） |
+| `image_host_password` | 空 | 图床管理员密码，请在 WebUI 插件配置中填写；留空时上传会提示未配置 |
+| `image_host_expires_hours` | `1` | 海报在图床的保留小时数，服务端到期自动清理 |
 
 ### 开放下载接口
 
@@ -88,7 +87,7 @@
 ```
 用户：排行榜
 Bot：📊 日榜 · 第 1 页（序号 1-10，共 10 个视频）
-     🖼️ 海报链接：https://files.catbox.moe/xxxxxx.jpg
+     🖼️ 海报链接：http://122.51.115.245:17777/i/xxxxxxxx.jpg
 
      需要下载哪个视频？
      · 单个：回复 1
@@ -155,7 +154,7 @@ astrbot_plugin_rank_poster/
 │   ├── parsing.py       # 榜单类型 / 页码 / 序号解析
 │   ├── poster_api.py    # 两个接口的成对请求与校验
 │   ├── open_download.py # 开放下载接口客户端与进度查询
-│   ├── image_host.py    # NSFW 图床上传客户端（Uguu / PixHost / Pomf / Litterbox / Catbox）
+│   ├── image_host.py    # RangPic 图床上传客户端（管理员登录 + 1 小时过期）
 │   └── image_util.py    # 多组拼图裁剪
 ├── _conf_schema.json
 ├── metadata.yaml

@@ -76,45 +76,30 @@
     "default": true,
     "hint": "使用自签名证书的 HTTPS 服务时请关闭。"
   },
-  "image_host": {
-    "description": "海报图床（支持 NSFW）",
+  "image_host_url": {
+    "description": "海报图床服务地址",
     "type": "string",
-    "default": "uguu",
-    "options": ["uguu", "pixhost", "pomf", "litterbox", "catbox"],
-    "labels": [
-      "Uguu.se（直链无广告，3 小时，推荐）",
-      "PixHost（永久，显式支持 NSFW）",
-      "Pomf 兼容 / 自定义图床",
-      "Litterbox（临时，支持 NSFW）",
-      "Catbox（永久，部分网络可能受限）"
-    ],
-    "hint": "拼接好的海报会上传到图床并返回链接；以上图床均支持合法 NSFW 且无需强制账号。"
+    "default": "http://122.51.115.245:17777",
+    "hint": "自建 RangPic（咸鱼图床）地址；只填 IP 和端口也可以，会自动补全 http://。"
   },
-  "litterbox_ttl": {
-    "description": "Litterbox 临时图床保留时长",
+  "image_host_username": {
+    "description": "图床上传账号",
     "type": "string",
-    "default": "24h",
-    "options": ["1h", "12h", "24h", "72h"],
-    "labels": ["1 小时", "12 小时", "24 小时", "72 小时"],
-    "hint": "仅在使用或回退到 Litterbox 时生效。"
+    "default": "hexbkyoma",
+    "hint": "使用图床管理员账号上传海报。"
   },
-  "image_host_userhash": {
-    "description": "Catbox Userhash（可选）",
+  "image_host_password": {
+    "description": "图床上传密码",
     "type": "string",
     "default": "",
     "secret": true,
-    "hint": "留空则完全匿名上传；填写后上传的文件会归属到你的 Catbox 账号下。"
+    "hint": "图床管理员密码，仅用于登录图床上传海报；请在此填写，不要写进源码。"
   },
-  "image_host_custom_url": {
-    "description": "自定义图床上传地址（可选）",
-    "type": "string",
-    "default": "",
-    "hint": "选择 Pomf 兼容图床时默认使用 https://pomf.lain.la/upload.php，也可填写自建 Pomf/兼容接口 URL。"
-  },
-  "image_host_fallback": {
-    "description": "主图床失败时自动切换备用图床",
-    "type": "bool",
-    "default": true,
-    "hint": "开启后，若主图床临时超时或异常，会自动依次尝试其他支持 NSFW 的图床。"
+  "image_host_expires_hours": {
+    "description": "海报在图床的保留时间（小时）",
+    "type": "int",
+    "default": 1,
+    "slider": {"min": 1, "max": 87600, "step": 1},
+    "hint": "通过图床 expires_hours 参数由服务端定时清理，默认 1 小时。"
   }
 }
