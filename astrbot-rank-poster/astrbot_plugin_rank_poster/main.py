@@ -4,8 +4,8 @@
 
 1. 用户发送触发词（默认 ``排行榜`` / ``榜单`` / ``海报`` / ``看榜`` / ``rank``），
    插件用相同参数**成对**请求海报图片接口和下载链接接口（先图后链接），保证序号一致。
-2. 插件将裁剪后的海报上传到自建 RangPic 图床，发出海报链接并询问要下载哪个视频
-   （回复 1-10，回复 0 表示结束/取消）。
+2. 插件将海报（每页 3 组、共 30 张封面）上传到自建 RangPic 图床，发出海报链接并询问要下载哪个视频
+   （回复 1-30，回复 0 表示结束/取消）。
 3. 用户可以继续用 ``周榜`` / ``月榜`` / ``总榜`` 切换榜单，用 ``下一页`` /
    ``上一页`` / ``第2页`` 翻页（每次翻页同样成对请求两个接口）。
 4. 用户回复序号后，插件把当前海报对应的链接逐条提交给服务端的
@@ -29,6 +29,7 @@ from astrbot.api.star import Context, Star
 from .core.config import PluginSettings
 from .core.image_host import ImageHostClient, ImageHostError
 from .core.image_util import crop_page
+from .core.layout import GROUPS_PER_PAGE, MAX_PAGE, PAGE_SIZE
 from .core.open_download import (
     OpenDownloadClient,
     OpenDownloadError,
@@ -39,7 +40,6 @@ from .core.parsing import TYPE_LABELS, detect_page, detect_type, parse_selection
 from .core.poster_api import RankPosterClient, RankPosterError
 
 PLUGIN_NAME = "astrbot_plugin_rank_poster"
-PAGE_SIZE = 10
 TASK_RETENTION_SECONDS = 3600.0
 MAX_TRACKED_TASKS_PER_UMO = 20
 
@@ -239,7 +239,7 @@ class RankPosterPlugin(Star):
         hint = detect_page(text)
         if hint is not None:
             page = hint.absolute if hint.absolute else state.page + hint.delta
-            return Followup("page", page=max(1, min(settings.max_page, page)))
+            return Followup("page", page=max(1, min(self._max_page(settings), page)))
 
         if selection.kind == "all":
             return Followup("download", select_all=True)
@@ -371,11 +371,11 @@ class RankPosterPlugin(Star):
     async def _show_rank(self, event: AstrMessageEvent, type_key: str, page: int, settings: PluginSettings, note: str | None = None):
         if type_key not in TYPE_LABELS:
             type_key = settings.default_type
-        page = max(1, min(settings.max_page, int(page or 1)))
+        page = max(1, min(self._max_page(settings), int(page or 1)))
 
         client = RankPosterClient(self._ensure_session(), settings)
         try:
-            snapshot = await client.fetch(type_key, page)
+            snapshot = await client.fetch(type_key, page * GROUPS_PER_PAGE)
         except RankPosterError as exc:
             self.logger.warning("fetch rank poster failed: %s", exc)
             yield event.plain_result(f"❌ 获取榜单失败：{exc}")
@@ -460,7 +460,7 @@ class RankPosterPlugin(Star):
         if note:
             lines.append(note)
         if state.page > 1 and not cropped:
-            lines.append("（服务端返回的是整张多组拼图，请按上面的序号选择）")
+            lines.append("（未能裁剪出本页 30 张，服务端返回的是整张多组拼图，请按上面的序号选择）")
         lines.extend(
             [
                 "",
@@ -579,12 +579,18 @@ class RankPosterPlugin(Star):
 
     def _extract_initial_page(self, text: str, settings: PluginSettings) -> int:
         hint = detect_page(text)
+        max_page = self._max_page(settings)
         if hint is not None and hint.absolute:
-            return max(1, min(settings.max_page, hint.absolute))
+            return max(1, min(max_page, hint.absolute))
         match = re.search(r"(?<![a-z])rank\b[^\d]{0,24}(\d{1,2})(?!\d)", text, re.IGNORECASE)
         if match:
-            return max(1, min(settings.max_page, int(match.group(1))))
+            return max(1, min(max_page, int(match.group(1))))
         return 1
+
+    @staticmethod
+    def _max_page(settings: PluginSettings) -> int:
+        """实际可选的最大页码：配置值与服务端 groups 上限取小。"""
+        return max(1, min(settings.max_page, MAX_PAGE))
 
     def _match_trigger(self, text: str, settings: PluginSettings) -> bool:
         value = text.lower()
@@ -615,7 +621,7 @@ class RankPosterPlugin(Star):
         started = time.perf_counter()
         try:
             snapshot = await RankPosterClient(self._ensure_session(), settings).fetch(
-                settings.default_type, 1
+                settings.default_type, GROUPS_PER_PAGE
             )
             cost = (time.perf_counter() - started) * 1000
             lines.append(f"✅ 榜单服务正常：{snapshot.label} {snapshot.count} 条（{cost:.0f} ms）")

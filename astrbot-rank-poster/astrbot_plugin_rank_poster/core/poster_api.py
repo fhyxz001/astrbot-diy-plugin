@@ -22,6 +22,7 @@ from typing import Any
 import aiohttp
 
 from .config import PluginSettings
+from .layout import COVERS_PER_GROUP, MAX_GROUPS
 from .parsing import TYPE_LABELS
 
 IMAGE_PATH = "/api/rank-poster/image"
@@ -79,7 +80,7 @@ class RankPosterClient:
         """
         if not self.base_url:
             raise RankPosterError("未配置排行榜海报服务地址，请在插件配置里填写 server_url。")
-        groups = max(1, min(10, int(groups)))
+        groups = max(1, min(MAX_GROUPS, int(groups)))
         params = {"type": type_key, "groups": str(groups)}
 
         image = await self._fetch_image(params)
@@ -102,7 +103,7 @@ class RankPosterClient:
             video_url = str(raw.get("video_url") or "").strip()
             if not video_url:
                 continue
-            group = int(raw.get("group") or ((index - 1) // 10 + 1))
+            group = int(raw.get("group") or ((index - 1) // COVERS_PER_GROUP + 1))
             items.append(RankItem(group=group, index=index, video_url=video_url))
 
         if not items:

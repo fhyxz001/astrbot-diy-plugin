@@ -1,4 +1,4 @@
-"""海报图片处理：把多组拼图裁剪成当前页那一组。"""
+"""海报图片处理：把多组拼图裁剪成当前页对应的 3 组（30 张封面）。"""
 
 from __future__ import annotations
 
@@ -9,20 +9,33 @@ try:  # Pillow 已在 requirements.txt 中声明；缺失时优雅降级。
 except ImportError:  # pragma: no cover - 取决于运行环境
     Image = None  # type: ignore[assignment]
 
-GROUP_GAP = 12
-GROUP_HEIGHT = 2560
+from .layout import GROUP_GAP, GROUP_HEIGHT, GROUPS_PER_PAGE
+
+
+def group_range(page: int) -> tuple[int, int]:
+    """第 page 页对应的组区间，返回 [start, end)（组号从 1 开始计）。"""
+    start = (max(1, page) - 1) * GROUPS_PER_PAGE + 1
+    return start, start + GROUPS_PER_PAGE
 
 
 def crop_page(image_bytes: bytes, groups: int, page: int) -> tuple[bytes, bool]:
-    """从 groups 组的拼图里裁出第 page 组（页码从 1 开始）。
+    """从 groups 组的拼图里裁出第 page 页对应的连续 3 组。
 
     Returns:
         (图片字节, 是否真的裁剪过)
     """
-    if not image_bytes or groups <= 1 or page <= 1 or page > groups:
+    if not image_bytes or groups <= 1 or page <= 1:
         return image_bytes, False
     if Image is None:
         return image_bytes, False
+
+    start, end = group_range(page)
+    if start > groups:
+        return image_bytes, False
+    if start <= 1 and end - 1 >= groups:
+        # 请求的组全部属于这一页，整图就是答案。
+        return image_bytes, False
+    end = min(end, groups + 1)
 
     try:
         source = Image.open(io.BytesIO(image_bytes))
@@ -38,11 +51,12 @@ def crop_page(image_bytes: bytes, groups: int, page: int) -> tuple[bytes, bool]:
     else:
         group_height = max(1, (height - (groups - 1) * GROUP_GAP) // groups)
 
-    top = (page - 1) * (group_height + GROUP_GAP)
-    if top + group_height > height + GROUP_GAP:
+    span = end - start
+    top = (start - 1) * (group_height + GROUP_GAP)
+    bottom = top + span * group_height + (span - 1) * GROUP_GAP
+    if top < 0 or bottom > height:
         return image_bytes, False
 
-    bottom = min(top + group_height, height)
     try:
         cropped = source.crop((0, top, width, bottom))
         if cropped.mode != "RGB":

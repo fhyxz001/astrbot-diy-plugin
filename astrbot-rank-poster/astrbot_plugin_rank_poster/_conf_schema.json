@@ -53,9 +53,9 @@
   "max_page": {
     "description": "最大页码",
     "type": "int",
-    "default": 10,
-    "slider": {"min": 1, "max": 10, "step": 1},
-    "hint": "每页 10 个，页码即接口的 groups 参数，接口最多 10 组（100 个视频）。"
+    "default": 3,
+    "slider": {"min": 1, "max": 3, "step": 1},
+    "hint": "每页 30 个（3 组 × 10 张封面）。第 N 页请求接口 groups=N×3 后裁出最后 3 组；接口最多 10 组，因此最多 3 页（90 个视频）。"
   },
   "open_download_key": {
     "description": "开放下载 Key",

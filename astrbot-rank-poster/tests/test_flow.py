@@ -54,8 +54,11 @@ from astrbot_plugin_rank_poster.core.parsing import (  # noqa: E402
 )
 from astrbot_plugin_rank_poster.main import RankPosterPlugin  # noqa: E402
 
+COVERS_PER_GROUP = 10
 GROUP_HEIGHT = 2560
 GROUP_GAP = 12
+GROUPS_PER_PAGE = 3
+PAGE_HEIGHT = GROUPS_PER_PAGE * GROUP_HEIGHT + (GROUPS_PER_PAGE - 1) * GROUP_GAP
 COLORS = [(220, 40, 40), (40, 180, 60), (50, 80, 220), (200, 180, 40)]
 LABELS = {"day": "日榜", "week": "周榜", "month": "月榜", "year": "总榜"}
 
@@ -63,6 +66,11 @@ LABELS = {"day": "日榜", "week": "周榜", "month": "月榜", "year": "总榜"
 def check(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+def close_color(pixel, expected, tolerance: int = 12) -> bool:
+    """JPEG 有损压缩会轻微改变像素值，按容差比较颜色。"""
+    return all(abs(int(a) - int(b)) <= tolerance for a, b in zip(pixel, expected))
 
 
 class MockState:
@@ -103,11 +111,11 @@ def build_app(state: MockState) -> web.Application:
         origin = str(request.url.origin())
         items = [
             {
-                "group": (index - 1) // 10 + 1,
+                "group": (index - 1) // COVERS_PER_GROUP + 1,
                 "index": index,
                 "video_url": f"{origin}/video/{index}?type={type_key}&groups={groups}",
             }
-            for index in range(1, groups * 10 + 1)
+            for index in range(1, groups * COVERS_PER_GROUP + 1)
         ]
         return web.json_response(
             {
@@ -351,77 +359,112 @@ async def test_flow() -> None:
         event = FakeEvent(umo=umo)
         results = await say(plugin, event, "排行榜")
         check(event.stopped, "触发后应终止事件传播")
-        check(state.image_calls == [("day", 1)], f"图片接口调用异常：{state.image_calls}")
-        check(state.link_calls == [("day", 1)], f"链接接口调用异常：{state.link_calls}")
+        check(state.image_calls == [("day", GROUPS_PER_PAGE)], f"图片接口调用异常：{state.image_calls}")
+        check(state.link_calls == [("day", GROUPS_PER_PAGE)], f"链接接口调用异常：{state.link_calls}")
 
         image_paths = [value for kind, value in results if kind == "image"]
         check(len(image_paths) == 0, f"不应直接发送图片：{image_paths}")
         check(len(state.upload_calls) == 1, f"应上传图床 1 次：{state.upload_calls}")
         uploaded_url = state.upload_calls[-1]["url"]
         with Image.open(io.BytesIO(state.uploaded_images[uploaded_url])) as poster:
-            check(poster.size == (576, GROUP_HEIGHT), f"第1页海报尺寸异常：{poster.size}")
+            check(poster.size == (576, PAGE_HEIGHT), f"第1页海报尺寸异常（应为 30 张封面的高度）：{poster.size}")
         prompt = "\n".join(texts_of(results))
         check(uploaded_url in prompt, f"回复未包含图床链接：{prompt}")
-        check("序号 1-10" in prompt, f"提示缺少序号范围：{prompt}")
+        check("序号 1-30" in prompt, f"提示缺少序号范围：{prompt}")
         check("回复 0" in prompt, "提示缺少 0 取消说明")
 
         current = plugin._states[umo]
         check(current.type_key == "day" and current.page == 1, "状态错误")
-        check(current.indices == list(range(1, 11)), "第1页序号应为 1-10")
+        check(current.indices == list(range(1, 31)), "第1页序号应为 1-30")
 
         # 2. 切换榜单：重新同时请求两个接口
         await say(plugin, event, "周榜")
-        check(state.image_calls[-1] == ("week", 1), f"切周榜失败：{state.image_calls}")
-        check(state.link_calls[-1] == ("week", 1), f"切周榜链接失败：{state.link_calls}")
+        check(state.image_calls[-1] == ("week", GROUPS_PER_PAGE), f"切周榜失败：{state.image_calls}")
+        check(state.link_calls[-1] == ("week", GROUPS_PER_PAGE), f"切周榜链接失败：{state.link_calls}")
         check(plugin._states[umo].type_key == "week", "状态未切到周榜")
 
-        # 3. 翻页：请求 groups=2 并裁剪出第 2 组后上传图床
+        # 3. 翻页：请求 groups=6 并裁出第 4-6 组（序号 31-60）后上传图床
         before_images = len(state.image_calls)
         results = await say(plugin, event, "下一页")
         check(len(state.image_calls) == before_images + 1, "翻页应重新查询")
-        check(state.image_calls[-1] == ("week", 2), f"翻页参数异常：{state.image_calls}")
-        check(state.link_calls[-1] == ("week", 2), f"翻页链接参数异常：{state.link_calls}")
+        check(
+            state.image_calls[-1] == ("week", GROUPS_PER_PAGE * 2),
+            f"翻页参数异常：{state.image_calls}",
+        )
+        check(
+            state.link_calls[-1] == ("week", GROUPS_PER_PAGE * 2),
+            f"翻页链接参数异常：{state.link_calls}",
+        )
 
         page2 = plugin._states[umo]
         check(page2.page == 2, "页码未更新")
-        check(page2.indices == list(range(11, 21)), f"第2页序号异常：{page2.indices}")
+        check(page2.indices == list(range(31, 61)), f"第2页序号异常：{page2.indices}")
         prompt = "\n".join(texts_of(results))
-        check("序号 11-20" in prompt, f"第2页提示异常：{prompt}")
+        check("序号 31-60" in prompt, f"第2页提示异常：{prompt}")
 
         page2_url = state.upload_calls[-1]["url"]
         check(page2_url in prompt, f"第2页提示未包含图床链接：{prompt}")
         with Image.open(io.BytesIO(state.uploaded_images[page2_url])) as poster:
-            check(poster.size == (576, GROUP_HEIGHT), f"裁剪后高度异常：{poster.size}")
+            check(poster.size == (576, PAGE_HEIGHT), f"裁剪后高度异常：{poster.size}")
             pixel = poster.convert("RGB").getpixel((20, 20))
-        check(abs(pixel[1] - COLORS[1][1]) < 30 and pixel[0] < 90, f"裁剪到的不是第2组：{pixel}")
+        check(close_color(pixel, COLORS[3]), f"裁剪到的不是第4组：{pixel}")
+
+        # 3.1 再翻一页：groups=9，裁出第 7-9 组（序号 61-90）
+        results = await say(plugin, event, "第3页")
+        check(state.image_calls[-1] == ("week", GROUPS_PER_PAGE * 3), f"第3页参数异常：{state.image_calls}")
+        page3 = plugin._states[umo]
+        check(page3.indices == list(range(61, 91)), f"第3页序号异常：{page3.indices}")
+        page3_url = state.upload_calls[-1]["url"]
+        with Image.open(io.BytesIO(state.uploaded_images[page3_url])) as poster:
+            check(poster.size == (576, PAGE_HEIGHT), f"第3页裁剪高度异常：{poster.size}")
+            pixel = poster.convert("RGB").getpixel((20, 20))
+        check(close_color(pixel, COLORS[6 % len(COLORS)]), f"裁剪到的不是第7组：{pixel}")
+
+        # 3.2 页码超过上限时回落到最后一页（最多 3 页）
+        await say(plugin, event, "第9页")
+        check(plugin._states[umo].page == 3, f"页码未回落到 3：{plugin._states[umo].page}")
+        check(plugin._states[umo].indices == list(range(61, 91)), "超限页码序号异常")
+
+        # 3.3 回到第 1 页，后续选号在 1-30 范围内进行
+        await say(plugin, event, "第1页")
+        check(plugin._states[umo].page == 1, "回到第1页失败")
+        check(plugin._states[umo].indices == list(range(1, 31)), "回到第1页后序号异常")
+
 
         # 4. 无关消息不应被处理
         check(await say(plugin, event, "今天天气不错") == [], "无关消息不应被插件处理")
 
         # 5. 按序号提交开放下载：使用当前快照，并保留状态支持继续选号
         before_images, before_links = len(state.image_calls), len(state.link_calls)
-        results = await say(plugin, FakeEvent(umo=umo), "12")
+        results = await say(plugin, FakeEvent(umo=umo), "25")
         check(len(state.image_calls) == before_images, "提交不应再请求图片接口")
         check(len(state.link_calls) == before_links, "提交不应再请求链接接口")
         check(umo in plugin._states, "提交后应保留会话状态以支持继续选号或翻页")
-        check(12 in plugin._states[umo].submitted, "已提交序号应记录在状态中")
+        check(25 in plugin._states[umo].submitted, "已提交序号应记录在状态中")
 
         reply = "\n".join(texts_of(results))
-        check("已提交到下载服务" in reply and "序号 12" in reply, f"提交回复异常：{reply}")
+        check("已提交到下载服务" in reply and "序号 25" in reply, f"提交回复异常：{reply}")
         calls = submit_calls(state)
         check(len(calls) == 1, f"下载服务应收到 1 个任务：{calls}")
-        check(calls[0]["url"].endswith("/video/12?type=week&groups=2"), "提交的 URL 与序号不匹配")
-        check(calls[0]["path"] == "week_p012_12.mp4", f"提交路径异常：{calls[0]}")
+        check(
+            calls[0]["url"].endswith(f"/video/25?type=week&groups={GROUPS_PER_PAGE}"),
+            "提交的 URL 与序号不匹配",
+        )
+        check(calls[0]["path"] == "week_p025_25.mp4", f"提交路径异常：{calls[0]}")
         check(calls[0]["key"] == "test-key", f"key 未正确传递：{calls[0]}")
-        check("/data/downloads/week_p012_12.mp4" in reply, f"回复未包含服务端保存路径：{reply}")
+        check("/data/downloads/week_p025_25.mp4" in reply, f"回复未包含服务端保存路径：{reply}")
 
-        # 5.1 连续选号：重复提交 12 被跳过，新选 13 正常提交
-        results = await say(plugin, FakeEvent(umo=umo), "12,13")
+        # 5.1 连续选号：重复提交 25 被跳过，新选 26 正常提交
+        results = await say(plugin, FakeEvent(umo=umo), "25,26")
         reply = "\n".join(texts_of(results))
-        check("序号 12 本轮已提交过" in reply, f"重复提交未提示跳过：{reply}")
-        check("已提交到下载服务 1 个任务" in reply and "序号 13" in reply, f"连续选号提交失败：{reply}")
+        check("序号 25 本轮已提交过" in reply, f"重复提交未提示跳过：{reply}")
+        check("已提交到下载服务 1 个任务" in reply and "序号 26" in reply, f"连续选号提交失败：{reply}")
         calls = submit_calls(state)
-        check(len(calls) == 2 and calls[-1]["url"].endswith("/video/13?type=week&groups=2"), "连续选号未提交第 13 个")
+        check(
+            len(calls) == 2
+            and calls[-1]["url"].endswith(f"/video/26?type=week&groups={GROUPS_PER_PAGE}"),
+            "连续选号未提交第 26 个",
+        )
 
         # 5.2 查询下载进度：模拟任务 12 完成、任务 13 失败
         task_ids = list(state.tasks.keys())
@@ -447,7 +490,7 @@ async def test_flow() -> None:
         event3 = FakeEvent(umo=umo)
         await say(plugin, event3, "排行榜")
         check(umo in plugin._states, "重新查看榜单后应有状态")
-        results = await say(plugin, event3, "15")
+        results = await say(plugin, event3, "45")
         check(any("不在当前页" in text for text in texts_of(results)), "非法序号应提示范围")
         check(umo in plugin._states, "非法序号不应清除状态")
 
@@ -461,7 +504,10 @@ async def test_flow() -> None:
 
         # 9. 指令风格：rank week 2
         await say(plugin, FakeEvent(umo="aiocqhttp:GroupMessage:200"), "rank week 2")
-        check(state.image_calls[-1] == ("week", 2), f"rank week 2 解析失败：{state.image_calls}")
+        check(
+            state.image_calls[-1] == ("week", GROUPS_PER_PAGE * 2),
+            f"rank week 2 解析失败：{state.image_calls}",
+        )
 
         # 10. 自检指令
         check_event = FakeEvent(umo="aiocqhttp:GroupMessage:300")

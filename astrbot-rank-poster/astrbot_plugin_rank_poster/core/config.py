@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 from urllib.parse import urlsplit, urlunsplit
 
+from .layout import MAX_PAGE
+
 DEFAULT_SERVER = "http://192.168.1.13:2617"
 DEFAULT_OPEN_DOWNLOAD_KEY = "912bdbc4a3354d5d86843309e3bc52b7"
 SERVER_PORT = 2617
@@ -134,7 +136,7 @@ class PluginSettings:
     allow_group: bool = True
     request_timeout: float = 60.0
     state_ttl: float = 600.0
-    max_page: int = 10
+    max_page: int = MAX_PAGE
     open_download_key: str = DEFAULT_OPEN_DOWNLOAD_KEY
     download_subdir: str = ""
     verify_ssl: bool = True
@@ -142,7 +144,7 @@ class PluginSettings:
     image_host_username: str = "hexbkyoma"
     image_host_password: str = ""
     image_host_expires_hours: int = 1
-    user_agent: str = "AstrBot-RankPoster/2.1.0 (+https://gitee.com/hexbkyoma/astrbot-rank-poster)"
+    user_agent: str = "AstrBot-RankPoster/2.2.0 (+https://gitee.com/hexbkyoma/astrbot-rank-poster)"
 
     @classmethod
     def from_config(cls, config: Any) -> "PluginSettings":
@@ -168,7 +170,7 @@ class PluginSettings:
             allow_group=_as_bool(data.get("allow_group"), True),
             request_timeout=max(5.0, _as_float(data.get("request_timeout"), 60.0)),
             state_ttl=max(30.0, _as_float(data.get("state_ttl"), 600.0)),
-            max_page=_as_int(data.get("max_page"), 10, 1, 10),
+            max_page=_as_int(data.get("max_page"), MAX_PAGE, 1, MAX_PAGE),
             open_download_key=_as_str(open_key_raw),
             download_subdir=_as_str(data.get("download_subdir")).strip("/\\ "),
             verify_ssl=_as_bool(data.get("verify_ssl"), True),
