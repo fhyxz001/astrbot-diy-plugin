@@ -1,0 +1,183 @@
+{
+  "api_key": {
+    "description": "和风天气 API Key",
+    "type": "string",
+    "default": "",
+    "obvious_hint": true,
+    "hint": "在和风天气控制台「项目管理 -> 凭据」创建 API KEY，将通过 X-QW-Api-Key 请求头发送。"
+  },
+  "api_host": {
+    "description": "和风天气专属 API Host",
+    "type": "string",
+    "default": "",
+    "obvious_hint": true,
+    "hint": "填写和风天气控制台「设置」中分配的独立域名，例如 xxxxxx.qweatherapi.com（无需 https://）。留空时尝试回退旧版公共域名 devapi.qweather.com。"
+  },
+  "province": {
+    "description": "默认省份 / 直辖市",
+    "type": "string",
+    "default": "",
+    "obvious_hint": true,
+    "hint": "例如：广东省、浙江省、北京市。与城市配合使用，避免同名区县匹配歧义（如朝阳区）。"
+  },
+  "city": {
+    "description": "默认城市 / 区县",
+    "type": "string",
+    "default": "",
+    "obvious_hint": true,
+    "hint": "例如：深圳市、杭州市、朝阳区。未在指令中指定地区时，查询天气、预警及每日自动推送均使用此地区。"
+  },
+  "bind_umo": {
+    "description": "接收私聊推送的 UMO",
+    "type": "string",
+    "default": "",
+    "obvious_hint": true,
+    "hint": "格式：平台ID:消息类型:会话ID，例如 aiocqhttp:FriendMessage:123456789。可在目标私聊中发送 /sid 获取，或直接发送 /天气 绑定。"
+  },
+  "daily_push_enabled": {
+    "description": "开启每日定时天气推送",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，将在每天设定的时间检查当日天气（结合通勤过滤开关决定是否推送）。"
+  },
+  "daily_push_time": {
+    "description": "每日定时推送时间",
+    "type": "string",
+    "default": "07:00",
+    "obvious_hint": true,
+    "hint": "24 小时制 HH:MM，例如 07:00、07:30。默认每天早上 7:00。"
+  },
+  "timezone": {
+    "description": "定时推送时区",
+    "type": "string",
+    "default": "Asia/Shanghai",
+    "hint": "IANA 时区名称，默认 Asia/Shanghai（北京时间 UTC+8）。"
+  },
+  "commute_filter_enabled": {
+    "description": "仅影响通勤天气时推送",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后：晴天、多云、阴天等平稳天气不推送；仅在雨天、雪天、冰雹、雾天、霾、沙尘、强风或存在气象预警等影响通勤时主动私聊提醒。关闭后每天定时必推。"
+  },
+  "commute_weather_keywords": {
+    "description": "影响通勤天气关键词",
+    "type": "list",
+    "default": [
+      "雨",
+      "雪",
+      "雹",
+      "雾",
+      "霾",
+      "沙",
+      "尘",
+      "雷",
+      "暴风",
+      "台风",
+      "飓风",
+      "龙卷",
+      "冰粒",
+      "冻"
+    ],
+    "hint": "当日白天/夜间预报或实况天气描述命中任一关键词（或和风天气图标码属于雨雪雾霾沙尘范围 300~599）时触发通勤提醒。"
+  },
+  "commute_wind_scale_threshold": {
+    "description": "触发通勤提醒的风力阈值（级）",
+    "type": "int",
+    "default": 6,
+    "slider": {
+      "min": 0,
+      "max": 12,
+      "step": 1
+    },
+    "hint": "当日白天或夜间最大风力达到此级别及以上时视为影响通勤；设为 0 表示不按风力触发。"
+  },
+  "alert_push_enabled": {
+    "description": "开启天气预警主动推送",
+    "type": "bool",
+    "default": true,
+    "hint": "定时轮询配置地区的官方气象灾害预警，发现新预警时立即私聊推送（同一预警自动去重，不重复刷屏）。"
+  },
+  "alert_poll_interval": {
+    "description": "天气预警轮询间隔（分钟）",
+    "type": "int",
+    "default": 30,
+    "slider": {
+      "min": 5,
+      "max": 360,
+      "step": 5
+    },
+    "hint": "每隔多少分钟检查一次天气预警，默认 30 分钟。"
+  },
+  "alert_api_mode": {
+    "description": "天气预警接口模式",
+    "type": "string",
+    "default": "auto",
+    "options": [
+      "auto",
+      "v1",
+      "v7"
+    ],
+    "labels": [
+      "自动兼容（优先 v1，失败回退 v7）",
+      "新版 Weather Alert v1 (/weatheralert/v1/current)",
+      "经典 Warning v7 (/v7/warning/now)"
+    ],
+    "hint": "和风天气新版专属 API Host 推荐使用 v1；旧版 devapi.qweather.com 使用 v7；默认自动兼容。"
+  },
+  "extra_targets": {
+    "description": "额外推送目标（可选）",
+    "type": "template_list",
+    "hint": "如需为其他城市或好友单独推送，可在此添加多组地区与私聊 UMO。",
+    "default": [],
+    "templates": {
+      "target": {
+        "name": "地区推送目标",
+        "hint": "配置一个需要定时提醒与预警监控的地区及私聊 UMO。",
+        "display_item": "city",
+        "items": {
+          "province": {
+            "description": "省份 / 直辖市",
+            "type": "string",
+            "default": "",
+            "hint": "例如：江苏省"
+          },
+          "city": {
+            "description": "城市 / 区县",
+            "type": "string",
+            "default": "",
+            "obvious_hint": true,
+            "hint": "例如：南京市"
+          },
+          "bind_umo": {
+            "description": "接收私聊的 UMO",
+            "type": "string",
+            "default": "",
+            "obvious_hint": true,
+            "hint": "格式：平台ID:消息类型:会话ID"
+          },
+          "enabled": {
+            "description": "启用此目标",
+            "type": "bool",
+            "default": true
+          }
+        }
+      }
+    }
+  },
+  "request_timeout": {
+    "description": "API 请求超时（秒）",
+    "type": "int",
+    "default": 15,
+    "slider": {
+      "min": 5,
+      "max": 60,
+      "step": 1
+    }
+  },
+  "enable_llm_tool": {
+    "description": "允许大模型自动查询天气",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，在日常对话中询问某地天气或预警时，大模型可自动调用和风天气接口回答。"
+  }
+}
