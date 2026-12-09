@@ -49,6 +49,9 @@ def _ensure_astrbot_stubs() -> None:
             return text
 
     class FilterStub:
+        class EventMessageType:
+            ALL = "all"
+
         @staticmethod
         def command(*args, **kwargs):
             def decorator(fn):
@@ -58,6 +61,13 @@ def _ensure_astrbot_stubs() -> None:
 
         @staticmethod
         def llm_tool(*args, **kwargs):
+            def decorator(fn):
+                return fn
+
+            return decorator
+
+        @staticmethod
+        def event_message_type(*args, **kwargs):
             def decorator(fn):
                 return fn
 
@@ -349,6 +359,25 @@ class PluginFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         replies = [r async for r in plugin.alert_command(alert_ev)]
         self.assertIn("杭州市暴雪蓝色预警", replies[0])
+
+        # 私聊无前缀直接发送 "天气" 也能触发，且普通句子 "天气真好" 不误触
+        bare_ev = AstrMessageEvent(
+            "天气",
+            umo="aiocqhttp:FriendMessage:888",
+        )
+        bare_replies = [r async for r in plugin.on_bare_private_command(bare_ev)]
+        self.assertEqual(len(bare_replies), 1)
+        self.assertIn("杭州市", bare_replies[0])
+        # 防重复触发
+        dup_replies = [r async for r in plugin.weather_command(bare_ev)]
+        self.assertEqual(dup_replies, [])
+
+        chat_ev = AstrMessageEvent(
+            "天气真好",
+            umo="aiocqhttp:FriendMessage:888",
+        )
+        chat_replies = [r async for r in plugin.on_bare_private_command(chat_ev)]
+        self.assertEqual(chat_replies, [])
 
 
 if __name__ == "__main__":

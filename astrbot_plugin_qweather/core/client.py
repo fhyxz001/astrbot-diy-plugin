@@ -80,6 +80,13 @@ class QWeatherClient:
             return self.api_host
         return DEFAULT_GEO_HOST
 
+    @property
+    def geo_lookup_path(self) -> str:
+        # 专属域名使用 /geo/v2/city/lookup；旧版公共域名 geoapi.qweather.com 使用 /v2/city/lookup。
+        if self.geo_host == DEFAULT_GEO_HOST:
+            return "/v2/city/lookup"
+        return "/geo/v2/city/lookup"
+
     async def _ensure_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
@@ -143,6 +150,7 @@ class QWeatherClient:
             message = hint or detail or f"HTTP {response.status_code}"
             if detail and hint and detail not in hint:
                 message = f"{hint}（{detail}）"
+            message = f"{message} [接口: {host}{path}, code={err_code}]"
             raise QWeatherError(
                 message,
                 code=err_code,
@@ -150,13 +158,17 @@ class QWeatherClient:
             )
 
         if payload is None:
-            raise QWeatherError("和风天气返回了非 JSON 响应。")
+            raise QWeatherError(f"和风天气返回了非 JSON 响应 [接口: {host}{path}]。")
 
         # v7 / geo v2 返回 "code": "200"；weatheralert v1 不含顶层 code 字段而是 metadata/alerts。
         if "code" in payload and str(payload["code"]) != "200":
             code = str(payload["code"])
             hint = _STATUS_ERROR_HINTS.get(code, f"和风天气返回错误码：{code}")
-            raise QWeatherError(hint, code=code, status_code=response.status_code)
+            raise QWeatherError(
+                f"{hint} [接口: {host}{path}, code={code}]",
+                code=code,
+                status_code=response.status_code,
+            )
 
         return payload
 
@@ -199,14 +211,22 @@ class QWeatherClient:
         if cached and cached[0] > now_ts:
             return cached[1]
 
-        attempts: list[tuple[str, str]] = [(prov, city_name)]
         short_prov = self._strip_admin_suffix(prov) if prov else ""
         short_city = self._strip_admin_suffix(city_name)
-        if (short_prov, short_city) != (prov, city_name):
-            attempts.append((short_prov, short_city))
+        raw_attempts: list[tuple[str, str]] = [
+            (short_prov, short_city) if prov else ("", short_city),
+            (prov, city_name),
+        ]
         if prov:
-            # 若加了 adm 仍未命中，最后尝试将省市拼接查询
-            attempts.append(("", f"{short_prov or prov}{short_city or city_name}"))
+            # 若带 adm 参数仍未命中，回退纯城市名检索并由 _pick_best_location 按省份优选。
+            raw_attempts.append(("", short_city))
+            raw_attempts.append(("", city_name))
+            raw_attempts.append(("", f"{short_prov or prov}{short_city or city_name}"))
+
+        attempts: list[tuple[str, str]] = []
+        for pair in raw_attempts:
+            if pair[1] and pair not in attempts:
+                attempts.append(pair)
 
         last_error: QWeatherError | None = None
         locations: list[dict[str, Any]] = []
@@ -214,7 +234,7 @@ class QWeatherClient:
             params: dict[str, Any] = {
                 "location": loc_arg,
                 "lang": "zh",
-                "number": 5,
+                "number": 10 if not adm_arg and prov else 5,
             }
             if adm_arg:
                 params["adm"] = adm_arg
@@ -223,7 +243,7 @@ class QWeatherClient:
 
             try:
                 data = await self._request_json(
-                    self.geo_host, "/geo/v2/city/lookup", params=params
+                    self.geo_host, self.geo_lookup_path, params=params
                 )
                 raw_locs = data.get("location")
                 if isinstance(raw_locs, list) and raw_locs:
@@ -376,14 +396,27 @@ class QWeatherClient:
                     raise
         return await self._get_alerts_v7(location.id)
 
+    @staticmethod
+    def _format_coord(raw: str) -> str:
+        """新版 WeatherAlert v1 建议经纬度保留 2 位小数。"""
+        text = (raw or "").strip()
+        if not text:
+            return ""
+        try:
+            return f"{float(text):.2f}"
+        except ValueError:
+            return text
+
     async def _get_alerts_v1(self, location: LocationInfo) -> list[WeatherAlert]:
-        if not location.lat or not location.lon:
+        lat = self._format_coord(location.lat)
+        lon = self._format_coord(location.lon)
+        if not lat or not lon:
             raise QWeatherError("缺少地区经纬度，无法调用新版天气预警接口。")
-        path = f"/weatheralert/v1/current/{location.lat}/{location.lon}"
+        path = f"/weatheralert/v1/current/{lat}/{lon}"
         data = await self._request_json(
             self.weather_host,
             path,
-            params={"localTime": "true", "lang": "zh"},
+            params={"localTime": "true", "lang": "zh-Hans"},
         )
         raw_alerts = data.get("alerts")
         if not isinstance(raw_alerts, list):

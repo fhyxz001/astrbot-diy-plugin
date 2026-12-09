@@ -33,8 +33,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                                 "adm1": "广东省",
                                 "adm2": "深圳",
                                 "country": "中国",
-                                "lat": "22.547",
-                                "lon": "114.085",
+                                "lat": "22.54712",
+                                "lon": "114.08534",
                             }
                         ],
                     },
@@ -84,7 +84,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                         ],
                     },
                 )
-            if request.url.path == "/weatheralert/v1/current/22.547/114.085":
+            if request.url.path == "/weatheralert/v1/current/22.55/114.09":
                 return httpx.Response(
                     200,
                     json={
@@ -138,20 +138,26 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             await client.close()
 
     async def test_alert_auto_fallback_to_v7_and_auth_error(self) -> None:
+        seen_paths: list[tuple[str, str]] = []
+
         def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/geo/v2/city/lookup":
+            seen_paths.append((request.url.host, request.url.path))
+            if request.url.path == "/v2/city/lookup":
+                adm = request.url.params.get("adm", "")
+                if adm == "山东省":
+                    return httpx.Response(200, json={"code": "404"})
                 return httpx.Response(
                     200,
                     json={
                         "code": "200",
                         "location": [
                             {
-                                "id": "101010100",
-                                "name": "北京",
-                                "adm1": "北京市",
-                                "adm2": "北京",
-                                "lat": "39.904",
-                                "lon": "116.407",
+                                "id": "101120801",
+                                "name": "泰安",
+                                "adm1": "山东省",
+                                "adm2": "泰安",
+                                "lat": "36.19489",
+                                "lon": "117.08761",
                             }
                         ],
                     },
@@ -166,9 +172,9 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                         "warning": [
                             {
                                 "id": "v7-1",
-                                "sender": "北京市气象台",
+                                "sender": "泰安市气象台",
                                 "pubTime": "2026-12-09T06:00+08:00",
-                                "title": "北京市气象台发布大雾黄色预警",
+                                "title": "泰安市气象台发布大雾黄色预警",
                                 "typeName": "大雾",
                                 "level": "黄色",
                                 "severity": "Moderate",
@@ -185,15 +191,23 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.MockTransport(handler),
         )
         try:
-            loc = await client.lookup_city("北京市", "北京")
+            loc = await client.lookup_city("山东省", "泰安市")
+            self.assertEqual(loc.id, "101120801")
+            self.assertIn(("geoapi.qweather.com", "/v2/city/lookup"), seen_paths)
+
             alerts = await client.get_alerts(loc, mode="auto")
             self.assertEqual(len(alerts), 1)
             self.assertEqual(alerts[0].event_type, "大雾")
             self.assertEqual(alerts[0].color, "黄色")
+            self.assertIn(
+                ("devapi.qweather.com", "/weatheralert/v1/current/36.19/117.09"),
+                seen_paths,
+            )
 
             with self.assertRaises(QWeatherError) as ctx:
                 await client.get_weather_now(loc.id)
             self.assertEqual(ctx.exception.code, "401")
+            self.assertIn("devapi.qweather.com/v7/weather/now", str(ctx.exception))
         finally:
             await client.close()
 

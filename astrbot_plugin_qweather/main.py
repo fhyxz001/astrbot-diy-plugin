@@ -378,11 +378,22 @@ class QWeatherPlugin(Star):
 
         return settings.province, settings.city
 
-    @filter.command("天气", alias={"weather", "tq"})
-    async def weather_command(self, event: AstrMessageEvent):
-        """查询天气、预警或管理私聊通勤推送绑定。"""
-        settings = await self._sync_settings()
-        arg = extract_command_arg(event.message_str, WEATHER_COMMANDS)
+    @staticmethod
+    def _mark_handled(event: AstrMessageEvent) -> None:
+        setattr(event, "_qweather_handled", True)
+        should_call_llm = getattr(event, "should_call_llm", None)
+        if callable(should_call_llm):
+            should_call_llm(False)
+        stop_event = getattr(event, "stop_event", None)
+        if callable(stop_event):
+            stop_event()
+
+    async def _dispatch_weather_arg(
+        self,
+        event: AstrMessageEvent,
+        arg: str,
+        settings: RuntimeSettings,
+    ):
         lowered = arg.lower()
 
         if lowered in {"帮助", "help", "?"}:
@@ -401,13 +412,23 @@ class QWeatherPlugin(Star):
                 yield event.plain_result("当前会话尚未绑定任何推送订阅。")
             return
 
-        if lowered == "绑定" or lowered.startswith("绑定 ") or lowered == "订阅" or lowered.startswith("订阅 "):
+        if (
+            lowered == "绑定"
+            or lowered.startswith("绑定 ")
+            or lowered == "订阅"
+            or lowered.startswith("订阅 ")
+        ):
             region_arg = arg[2:].strip()
             async for msg in self._handle_bind(event, region_arg, settings):
                 yield msg
             return
 
-        if lowered == "预警" or lowered.startswith("预警 ") or lowered == "alert" or lowered.startswith("alert "):
+        if (
+            lowered == "预警"
+            or lowered.startswith("预警 ")
+            or lowered == "alert"
+            or lowered.startswith("alert ")
+        ):
             prefix_len = 5 if lowered.startswith("alert") else 2
             region_arg = arg[prefix_len:].strip()
             async for msg in self._handle_alert_query(event, region_arg, settings):
@@ -423,13 +444,57 @@ class QWeatherPlugin(Star):
         async for msg in self._handle_weather_query(event, arg, settings):
             yield msg
 
+    @filter.command("天气", alias={"weather", "tq"})
+    async def weather_command(self, event: AstrMessageEvent):
+        """查询天气、预警或管理私聊通勤推送绑定。"""
+        if getattr(event, "_qweather_handled", False):
+            return
+        self._mark_handled(event)
+        settings = await self._sync_settings()
+        arg = extract_command_arg(event.message_str, WEATHER_COMMANDS)
+        async for msg in self._dispatch_weather_arg(event, arg, settings):
+            yield msg
+
     @filter.command("天气预警", alias={"预警", "weatheralert"})
     async def alert_command(self, event: AstrMessageEvent):
         """查询指定地区或默认地区的官方气象预警。"""
+        if getattr(event, "_qweather_handled", False):
+            return
+        self._mark_handled(event)
         settings = await self._sync_settings()
         arg = extract_command_arg(event.message_str, ALERT_COMMANDS)
         async for msg in self._handle_alert_query(event, arg, settings):
             yield msg
+
+    @filter.event_message_type(filter.EventMessageType.ALL)
+    async def on_bare_private_command(self, event: AstrMessageEvent):
+        """支持私聊中直接发送无前缀的“天气”“天气 城市”“天气预警”指令。"""
+        if getattr(event, "_qweather_handled", False):
+            return
+        get_group_id = getattr(event, "get_group_id", None)
+        if callable(get_group_id) and get_group_id():
+            return
+
+        text = str(getattr(event, "message_str", "") or "").strip()
+        if not text:
+            return
+        stripped = text.lstrip("/!！.。").strip()
+
+        if stripped == "天气预警" or stripped.startswith("天气预警 ") or stripped == "预警" or stripped.startswith("预警 "):
+            self._mark_handled(event)
+            settings = await self._sync_settings()
+            arg = extract_command_arg(stripped, ALERT_COMMANDS)
+            async for msg in self._handle_alert_query(event, arg, settings):
+                yield msg
+            return
+
+        if stripped == "天气" or stripped.startswith("天气 "):
+            self._mark_handled(event)
+            settings = await self._sync_settings()
+            arg = extract_command_arg(stripped, WEATHER_COMMANDS)
+            async for msg in self._dispatch_weather_arg(event, arg, settings):
+                yield msg
+            return
 
     @filter.llm_tool("query_qweather")
     async def llm_query_weather(
