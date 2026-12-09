@@ -180,6 +180,21 @@ def is_valid_push_time(raw: str) -> bool:
     return 0 <= hour <= 23 and 0 <= minute <= 59
 
 
+def is_time_in_window(
+    current_minutes: int,
+    start_hm: tuple[int, int],
+    end_hm: tuple[int, int],
+) -> bool:
+    """判断当前分钟数是否落在半开区间 [start, end) 内（支持跨午夜区间）。"""
+    start_min = start_hm[0] * 60 + start_hm[1]
+    end_min = end_hm[0] * 60 + end_hm[1]
+    if start_min == end_min:
+        return False
+    if start_min < end_min:
+        return start_min <= current_minutes < end_min
+    return current_minutes >= start_min or current_minutes < end_min
+
+
 def resolve_timezone(tz_name: str) -> tzinfo:
     """解析 IANA 时区名称，Windows 缺少 tzdata 时对国内时区回退 UTC+8。"""
     cleaned = (tz_name or "").strip() or "Asia/Shanghai"

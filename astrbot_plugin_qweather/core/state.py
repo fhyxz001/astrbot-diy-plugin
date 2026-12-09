@@ -28,6 +28,7 @@ class PluginStateStore:
     def __init__(self, state_file: Path) -> None:
         self.state_file = state_file
         self._last_daily_push: dict[str, str] = {}
+        self._evening_forecast_warned: dict[str, dict[str, float]] = {}
         self._seen_alerts: dict[str, dict[str, float]] = {}
         self._subscriptions: dict[str, ChatSubscription] = {}
         self.load()
@@ -48,6 +49,22 @@ class PluginStateStore:
             self._last_daily_push = {
                 str(k): str(v) for k, v in daily.items() if k and v
             }
+
+        evening = raw.get("evening_forecast_warned")
+        if isinstance(evening, dict):
+            cleaned_evening: dict[str, dict[str, float]] = {}
+            for target_key, entries in evening.items():
+                if not isinstance(entries, dict):
+                    continue
+                valid_entries: dict[str, float] = {}
+                for fx_date, ts in entries.items():
+                    try:
+                        valid_entries[str(fx_date)] = float(ts)
+                    except (TypeError, ValueError):
+                        continue
+                if valid_entries:
+                    cleaned_evening[str(target_key)] = valid_entries
+            self._evening_forecast_warned = cleaned_evening
 
         seen = raw.get("seen_alerts")
         if isinstance(seen, dict):
@@ -86,6 +103,7 @@ class PluginStateStore:
         self._prune_expired_alerts()
         payload: dict[str, Any] = {
             "last_daily_push": self._last_daily_push,
+            "evening_forecast_warned": self._evening_forecast_warned,
             "seen_alerts": self._seen_alerts,
             "subscriptions": [
                 {
@@ -104,14 +122,15 @@ class PluginStateStore:
 
     def _prune_expired_alerts(self, now_ts: float | None = None) -> None:
         cutoff = (now_ts if now_ts is not None else time.time()) - _ALERT_RETENTION_SECONDS
-        for target_key in list(self._seen_alerts):
-            entries = {
-                k: v for k, v in self._seen_alerts[target_key].items() if v >= cutoff
-            }
-            if entries:
-                self._seen_alerts[target_key] = entries
-            else:
-                del self._seen_alerts[target_key]
+        for bucket_map in (self._seen_alerts, self._evening_forecast_warned):
+            for target_key in list(bucket_map):
+                entries = {
+                    k: v for k, v in bucket_map[target_key].items() if v >= cutoff
+                }
+                if entries:
+                    bucket_map[target_key] = entries
+                else:
+                    del bucket_map[target_key]
 
     def get_last_daily_date(self, target_key: str) -> str:
         return self._last_daily_push.get(target_key, "")
@@ -119,6 +138,27 @@ class PluginStateStore:
     def mark_daily_done(self, target_key: str, date_str: str) -> None:
         self._last_daily_push[target_key] = date_str
         self.save()
+
+    def has_evening_forecast_warned(
+        self, target_key: str, fx_date: str
+    ) -> bool:
+        return fx_date in self._evening_forecast_warned.get(target_key, {})
+
+    def mark_evening_forecast_warned(
+        self, target_key: str, fx_date: str, now_ts: float | None = None
+    ) -> None:
+        if not fx_date:
+            return
+        stamp = now_ts if now_ts is not None else time.time()
+        bucket = self._evening_forecast_warned.setdefault(target_key, {})
+        bucket[fx_date] = stamp
+        self.save()
+
+    def is_alert_seen(
+        self, target_key: str, dedup_keys: tuple[str, ...] | list[str]
+    ) -> bool:
+        seen = self._seen_alerts.get(target_key, {})
+        return any(key in seen for key in dedup_keys if key)
 
     def filter_unseen_alerts(
         self, target_key: str, alert_keys: list[str]

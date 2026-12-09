@@ -10,6 +10,7 @@ if str(ROOT) not in sys.path:
 
 from core.utils import (  # noqa: E402
     extract_command_arg,
+    is_time_in_window,
     is_valid_push_time,
     is_valid_umo,
     max_wind_scale,
@@ -87,6 +88,19 @@ class UtilsTests(unittest.TestCase):
             extract_command_arg("/weather", ("天气", "weather")),
             "",
         )
+
+    def test_is_time_in_window(self) -> None:
+        # 02:00 ~ 07:00 免打扰窗口
+        self.assertFalse(is_time_in_window(1 * 60 + 59, (2, 0), (7, 0)))
+        self.assertTrue(is_time_in_window(2 * 60, (2, 0), (7, 0)))
+        self.assertTrue(is_time_in_window(6 * 60 + 59, (2, 0), (7, 0)))
+        self.assertFalse(is_time_in_window(7 * 60, (2, 0), (7, 0)))
+
+        # 18:00 ~ 02:00 跨午夜晚间预警窗口
+        self.assertFalse(is_time_in_window(17 * 60 + 59, (18, 0), (2, 0)))
+        self.assertTrue(is_time_in_window(18 * 60, (18, 0), (2, 0)))
+        self.assertTrue(is_time_in_window(0 * 60 + 30, (18, 0), (2, 0)))
+        self.assertFalse(is_time_in_window(2 * 60, (18, 0), (2, 0)))
 
 
 if __name__ == "__main__":

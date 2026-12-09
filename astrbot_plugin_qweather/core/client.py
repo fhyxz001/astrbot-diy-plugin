@@ -52,14 +52,19 @@ class QWeatherClient:
         api_host: str = "",
         *,
         timeout: float = 15.0,
+        cache_ttl_seconds: float = 300.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.api_key = (api_key or "").strip()
         self.api_host = normalize_api_host(api_host)
         self.timeout = max(5.0, float(timeout))
+        self.cache_ttl_seconds = max(0.0, float(cache_ttl_seconds))
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
         self._geo_cache: dict[tuple[str, str], tuple[float, LocationInfo]] = {}
+        self._now_cache: dict[str, tuple[float, WeatherNow]] = {}
+        self._daily_cache: dict[str, tuple[float, list[WeatherDaily]]] = {}
+        self._alert_cache: dict[tuple[str, str], tuple[float, list[WeatherAlert]]] = {}
 
     @property
     def configured(self) -> bool:
@@ -102,8 +107,11 @@ class QWeatherClient:
         self._client = None
 
     def clear_cache(self) -> None:
-        """清空城市位置缓存。"""
+        """清空城市与天气/预警响应缓存。"""
         self._geo_cache.clear()
+        self._now_cache.clear()
+        self._daily_cache.clear()
+        self._alert_cache.clear()
 
     async def _request_json(
         self,
@@ -311,8 +319,16 @@ class QWeatherClient:
                 best_score = score
         return best
 
-    async def get_weather_now(self, location_id: str) -> WeatherNow:
-        """获取实时天气 (/v7/weather/now)。"""
+    async def get_weather_now(
+        self, location_id: str, *, use_cache: bool = True
+    ) -> WeatherNow:
+        """获取实时天气 (/v7/weather/now)，支持短期缓存。"""
+        now_ts = time.monotonic()
+        if use_cache and self.cache_ttl_seconds > 0:
+            cached = self._now_cache.get(location_id)
+            if cached and cached[0] > now_ts:
+                return cached[1]
+
         data = await self._request_json(
             self.weather_host,
             "/v7/weather/now",
@@ -321,7 +337,7 @@ class QWeatherClient:
         now = data.get("now")
         if not isinstance(now, dict):
             raise QWeatherError("实况天气响应格式异常。")
-        return WeatherNow(
+        result = WeatherNow(
             obs_time=str(now.get("obsTime") or ""),
             temp=str(now.get("temp") or ""),
             feels_like=str(now.get("feelsLike") or ""),
@@ -335,9 +351,23 @@ class QWeatherClient:
             vis=str(now.get("vis") or ""),
             cloud=str(now.get("cloud") or ""),
         )
+        if self.cache_ttl_seconds > 0:
+            self._now_cache[location_id] = (
+                now_ts + self.cache_ttl_seconds,
+                result,
+            )
+        return result
 
-    async def get_weather_3d(self, location_id: str) -> list[WeatherDaily]:
-        """获取未来 3 天逐日天气预报 (/v7/weather/3d)。"""
+    async def get_weather_3d(
+        self, location_id: str, *, use_cache: bool = True
+    ) -> list[WeatherDaily]:
+        """获取未来 3 天逐日天气预报 (/v7/weather/3d)，支持短期缓存。"""
+        now_ts = time.monotonic()
+        if use_cache and self.cache_ttl_seconds > 0:
+            cached = self._daily_cache.get(location_id)
+            if cached and cached[0] > now_ts:
+                return list(cached[1])
+
         data = await self._request_json(
             self.weather_host,
             "/v7/weather/3d",
@@ -371,30 +401,55 @@ class QWeatherClient:
                     sunset=str(entry.get("sunset") or ""),
                 )
             )
+        if self.cache_ttl_seconds > 0:
+            self._daily_cache[location_id] = (
+                now_ts + self.cache_ttl_seconds,
+                list(items),
+            )
         return items
 
     async def get_alerts(
-        self, location: LocationInfo, *, mode: str = "auto"
+        self,
+        location: LocationInfo,
+        *,
+        mode: str = "auto",
+        use_cache: bool = True,
     ) -> list[WeatherAlert]:
         """获取官方天气预警。支持新版 Weather Alert v1 与经典 Warning v7。"""
         normalized_mode = (mode or "auto").strip().lower()
-        if normalized_mode == "v7":
-            return await self._get_alerts_v7(location.id)
-        if normalized_mode == "v1":
-            return await self._get_alerts_v1(location)
+        cache_key = (location.id, normalized_mode)
+        now_ts = time.monotonic()
+        if use_cache and self.cache_ttl_seconds > 0:
+            cached = self._alert_cache.get(cache_key)
+            if cached and cached[0] > now_ts:
+                return list(cached[1])
 
-        # auto 模式：优先新版 v1（若具备经纬度），在 400/403/404 时回退 v7
-        if location.lat and location.lon:
-            try:
-                return await self._get_alerts_v1(location)
-            except QWeatherError as exc:
-                if exc.code not in {"400", "403", "404"} and exc.status_code not in {
-                    400,
-                    403,
-                    404,
-                }:
-                    raise
-        return await self._get_alerts_v7(location.id)
+        if normalized_mode == "v7":
+            alerts = await self._get_alerts_v7(location.id)
+        elif normalized_mode == "v1":
+            alerts = await self._get_alerts_v1(location)
+        else:
+            # auto 模式：优先新版 v1（若具备经纬度），在 400/403/404 时回退 v7
+            alerts = None
+            if location.lat and location.lon:
+                try:
+                    alerts = await self._get_alerts_v1(location)
+                except QWeatherError as exc:
+                    if exc.code not in {"400", "403", "404"} and exc.status_code not in {
+                        400,
+                        403,
+                        404,
+                    }:
+                        raise
+            if alerts is None:
+                alerts = await self._get_alerts_v7(location.id)
+
+        if self.cache_ttl_seconds > 0:
+            self._alert_cache[cache_key] = (
+                now_ts + self.cache_ttl_seconds,
+                list(alerts),
+            )
+        return alerts
 
     @staticmethod
     def _format_coord(raw: str) -> str:

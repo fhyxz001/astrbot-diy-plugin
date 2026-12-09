@@ -129,11 +129,10 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                     for host, _, headers in seen_requests
                 )
             )
-            # 二次查询应命中城市缓存，不再调用 /geo/v2/city/lookup
+            # 二次查询应命中城市与天气/预警缓存，不再发起网络请求
             seen_requests.clear()
             await client.fetch_weather_report("广东省", "深圳市")
-            paths = [p for _, p, _ in seen_requests]
-            self.assertNotIn("/geo/v2/city/lookup", paths)
+            self.assertEqual(seen_requests, [])
         finally:
             await client.close()
 

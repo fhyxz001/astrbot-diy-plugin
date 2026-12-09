@@ -125,6 +125,7 @@ class FakeQWeatherClient:
         self.geo_host = "mock.qweatherapi.com"
         self.reports_by_city: dict[str, WeatherReport] = {}
         self.alerts_by_city: dict[str, list[WeatherAlert]] = {}
+        self.daily_by_city: dict[str, list[WeatherDaily]] = {}
 
     async def close(self) -> None:
         return None
@@ -142,8 +143,20 @@ class FakeQWeatherClient:
             lon="114.08",
         )
 
+    async def get_weather_3d(
+        self, location_id: str, *, use_cache: bool = True
+    ) -> list[WeatherDaily]:
+        for city_name, days in self.daily_by_city.items():
+            if city_name:
+                return days
+        return []
+
     async def get_alerts(
-        self, location: LocationInfo, *, mode: str = "auto"
+        self,
+        location: LocationInfo,
+        *,
+        mode: str = "auto",
+        use_cache: bool = True,
     ) -> list[WeatherAlert]:
         return self.alerts_by_city.get(location.name, [])
 
@@ -293,18 +306,166 @@ class PluginFlowTests(unittest.IsolatedAsyncioTestCase):
             description="强降雨持续。",
         )
         client.alerts_by_city["深圳市"] = [alert]
+        daytime = datetime(2026, 12, 9, 10, 0, tzinfo=resolve_timezone("Asia/Shanghai"))
 
-        self.assertEqual(await plugin._process_alert_poll(), 1)
+        self.assertEqual(await plugin._process_alert_poll(now_dt=daytime), 1)
         self.assertEqual(len(ctx.sent), 1)
         self.assertIn("气象预警提醒", ctx.sent[0][1][0])
 
-        # 同一预警不重复推送（即使重启重新加载状态文件）
+        # 同一预警不重复推送（即使重启重新加载状态文件，或 issuedTime 变化但内容未变）
         reloaded_store = PluginStateStore(self.state_file)
         plugin2 = QWeatherPlugin(
             ctx, config, client=client, state_store=reloaded_store
         )
-        self.assertEqual(await plugin2._process_alert_poll(), 0)
+        self.assertEqual(await plugin2._process_alert_poll(now_dt=daytime), 0)
         self.assertEqual(len(ctx.sent), 1)
+
+        client.alerts_by_city["深圳市"] = [
+            WeatherAlert(
+                alert_id="sz-rain-1-refreshed",
+                title="深圳市气象台发布暴雨橙色预警",
+                event_type="暴雨",
+                severity="severe",
+                color="orange",
+                issued_time="2026-12-09T09:00+08:00",
+                description="强降雨持续。",
+            )
+        ]
+        self.assertEqual(await plugin2._process_alert_poll(now_dt=daytime), 0)
+        self.assertEqual(len(ctx.sent), 1)
+
+    async def test_quiet_hours_after_2am_and_evening_next_day_alert(self) -> None:
+        ctx = FakeContext()
+        client = FakeQWeatherClient()
+        store = PluginStateStore(self.state_file)
+        config = {
+            "api_key": "test-key",
+            "province": "山东省",
+            "city": "泰安市",
+            "bind_umo": "aiocqhttp:FriendMessage:12345",
+            "alert_push_enabled": True,
+            "evening_forecast_enabled": True,
+            "evening_forecast_start_time": "18:00",
+            "quiet_hours_enabled": True,
+            "quiet_start_time": "02:00",
+            "quiet_end_time": "07:00",
+        }
+        plugin = QWeatherPlugin(ctx, config, client=client, state_store=store)
+        tz = resolve_timezone("Asia/Shanghai")
+
+        day_today = WeatherDaily(
+            fx_date="2026-12-09",
+            temp_max="10",
+            temp_min="2",
+            icon_day="100",
+            text_day="晴",
+            icon_night="101",
+            text_night="多云",
+            wind_dir_day="北风",
+            wind_scale_day="2",
+            wind_dir_night="北风",
+            wind_scale_night="2",
+            humidity="50",
+            precip="0.0",
+            vis="15",
+        )
+        day_tomorrow_rain = WeatherDaily(
+            fx_date="2026-12-10",
+            temp_max="6",
+            temp_min="-1",
+            icon_day="305",
+            text_day="小雨",
+            icon_night="400",
+            text_night="小雪",
+            wind_dir_day="东北风",
+            wind_scale_day="4",
+            wind_dir_night="北风",
+            wind_scale_night="3",
+            humidity="85",
+            precip="8.0",
+            vis="5",
+        )
+        client.daily_by_city["泰安市"] = [day_today, day_tomorrow_rain]
+        client.alerts_by_city["泰安市"] = [
+            WeatherAlert(
+                alert_id="ta-snow-1",
+                title="泰安市气象台发布道路结冰黄色预警",
+                event_type="道路结冰",
+                severity="moderate",
+                color="yellow",
+                issued_time="2026-12-10T02:30+08:00",
+            )
+        ]
+
+        # 1. 白天 15:00 未到晚间预警窗口（18:00），不触发次日预报预警
+        self.assertEqual(
+            await plugin._process_evening_forecast_alert(
+                now_dt=datetime(2026, 12, 9, 15, 0, tzinfo=tz)
+            ),
+            0,
+        )
+
+        # 2. 晚间 20:30：命中明天(2026-12-10)雨雪，发送一次次日通勤提前预警
+        self.assertEqual(
+            await plugin._process_evening_forecast_alert(
+                now_dt=datetime(2026, 12, 9, 20, 30, tzinfo=tz)
+            ),
+            1,
+        )
+        self.assertEqual(len(ctx.sent), 1)
+        self.assertIn("明日通勤天气提前预警", ctx.sent[0][1][0])
+        self.assertIn("2026-12-10", ctx.sent[0][1][0])
+
+        # 3. 同一晚 22:30 及跨午夜 00:30（且即使重启加载状态）：同一天(2026-12-10)严禁重复推送
+        self.assertEqual(
+            await plugin._process_evening_forecast_alert(
+                now_dt=datetime(2026, 12, 9, 22, 30, tzinfo=tz)
+            ),
+            0,
+        )
+        reloaded = PluginStateStore(self.state_file)
+        plugin_reloaded = QWeatherPlugin(
+            ctx, config, client=client, state_store=reloaded
+        )
+        self.assertEqual(
+            await plugin_reloaded._process_evening_forecast_alert(
+                now_dt=datetime(2026, 12, 10, 0, 30, tzinfo=tz)
+            ),
+            0,
+        )
+        self.assertEqual(len(ctx.sent), 1)
+
+        # 4. 凌晨 02:00 ~ 06:59 免打扰时段：官方预警、次日预警均严禁主动推送
+        self.assertEqual(
+            await plugin_reloaded._process_alert_poll(
+                now_dt=datetime(2026, 12, 10, 2, 15, tzinfo=tz)
+            ),
+            0,
+        )
+        self.assertEqual(
+            await plugin_reloaded._process_evening_forecast_alert(
+                now_dt=datetime(2026, 12, 10, 3, 0, tzinfo=tz)
+            ),
+            0,
+        )
+        self.assertEqual(len(ctx.sent), 1)
+
+        # 5. 07:05 退出免打扰后，官方预警恢复推送（且只推送一次）
+        self.assertEqual(
+            await plugin_reloaded._process_alert_poll(
+                now_dt=datetime(2026, 12, 10, 7, 5, tzinfo=tz)
+            ),
+            1,
+        )
+        self.assertEqual(len(ctx.sent), 2)
+        self.assertIn("道路结冰黄色预警", ctx.sent[1][1][0])
+        self.assertEqual(
+            await plugin_reloaded._process_alert_poll(
+                now_dt=datetime(2026, 12, 10, 7, 35, tzinfo=tz)
+            ),
+            0,
+        )
+        self.assertEqual(len(ctx.sent), 2)
 
     async def test_commands_weather_alert_and_private_bind(self) -> None:
         ctx = FakeContext()

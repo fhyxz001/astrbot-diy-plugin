@@ -30,6 +30,7 @@ if __package__:
         assess_commute_weather,
         format_alerts_message,
         format_daily_commute_push,
+        format_evening_next_day_push,
         format_weather_query,
     )
     from .core.models import PushTarget, WeatherReport
@@ -39,6 +40,7 @@ if __package__:
         as_int,
         as_text,
         extract_command_arg,
+        is_time_in_window,
         is_valid_push_time,
         is_valid_umo,
         normalize_api_host,
@@ -54,6 +56,7 @@ else:
         assess_commute_weather,
         format_alerts_message,
         format_daily_commute_push,
+        format_evening_next_day_push,
         format_weather_query,
     )
     from core.models import PushTarget, WeatherReport
@@ -63,6 +66,7 @@ else:
         as_int,
         as_text,
         extract_command_arg,
+        is_time_in_window,
         is_valid_push_time,
         is_valid_umo,
         normalize_api_host,
@@ -118,13 +122,30 @@ class RuntimeSettings:
     alert_push_enabled: bool
     alert_poll_interval_minutes: int
     alert_api_mode: str
+    evening_forecast_enabled: bool
+    evening_forecast_start_hour: int
+    evening_forecast_start_minute: int
+    evening_forecast_start_text: str
+    quiet_hours_enabled: bool
+    quiet_start_hour: int
+    quiet_start_minute: int
+    quiet_start_text: str
+    quiet_end_hour: int
+    quiet_end_minute: int
+    quiet_end_text: str
+    api_cache_minutes: int
     extra_targets: tuple[PushTarget, ...]
     request_timeout: int
     enable_llm_tool: bool
 
     @property
-    def client_signature(self) -> tuple[str, str, int]:
-        return (self.api_key, self.api_host, self.request_timeout)
+    def client_signature(self) -> tuple[str, str, int, int]:
+        return (
+            self.api_key,
+            self.api_host,
+            self.request_timeout,
+            self.api_cache_minutes,
+        )
 
 
 @register(
@@ -160,9 +181,10 @@ class QWeatherPlugin(Star):
         )
 
         self._scheduler_task: asyncio.Task[None] | None = None
+        self._push_lock = asyncio.Lock()
         self._closing = False
         self._last_alert_poll_mono = 0.0
-        self._warned_time_raw = ""
+        self._warned_time_keys: set[str] = set()
 
     async def initialize(self) -> None:
         """插件激活时启动后台定时推送与预警轮询任务。"""
@@ -208,20 +230,36 @@ class QWeatherPlugin(Star):
             api_key=settings.api_key,
             api_host=settings.api_host,
             timeout=float(settings.request_timeout),
+            cache_ttl_seconds=float(settings.api_cache_minutes * 60),
         )
 
-    def _read_settings(self) -> RuntimeSettings:
-        raw_time = as_text(self.config.get("daily_push_time") or "07:00")
+    def _parse_hhmm_setting(
+        self, key: str, default: tuple[int, int]
+    ) -> tuple[int, int]:
+        default_str = f"{default[0]:02d}:{default[1]:02d}"
+        raw_time = as_text(self.config.get(key) or default_str)
         if not is_valid_push_time(raw_time):
-            if raw_time and raw_time != self._warned_time_raw:
-                self._warned_time_raw = raw_time
+            warn_sig = f"{key}:{raw_time}"
+            if raw_time and warn_sig not in self._warned_time_keys:
+                self._warned_time_keys.add(warn_sig)
                 logger.warning(
-                    "daily_push_time 配置格式无效：%s，已回退为 07:00。",
+                    "%s 配置格式无效：%s，已回退为 %s。",
+                    key,
                     raw_time,
+                    default_str,
                 )
-            hour, minute = 7, 0
-        else:
-            hour, minute = parse_push_time(raw_time, default=(7, 0))
+            return default
+        return parse_push_time(raw_time, default=default)
+
+    def _read_settings(self) -> RuntimeSettings:
+        hour, minute = self._parse_hhmm_setting("daily_push_time", (7, 0))
+        eve_hour, eve_minute = self._parse_hhmm_setting(
+            "evening_forecast_start_time", (18, 0)
+        )
+        qs_hour, qs_minute = self._parse_hhmm_setting(
+            "quiet_start_time", (2, 0)
+        )
+        qe_hour, qe_minute = self._parse_hhmm_setting("quiet_end_time", (7, 0))
 
         raw_mode = as_text(self.config.get("alert_api_mode") or "auto").lower()
         alert_mode = raw_mode if raw_mode in VALID_ALERT_MODES else "auto"
@@ -256,6 +294,24 @@ class QWeatherPlugin(Star):
                 self.config.get("alert_poll_interval"), 30, 5, 360
             ),
             alert_api_mode=alert_mode,
+            evening_forecast_enabled=as_bool(
+                self.config.get("evening_forecast_enabled"), True
+            ),
+            evening_forecast_start_hour=eve_hour,
+            evening_forecast_start_minute=eve_minute,
+            evening_forecast_start_text=f"{eve_hour:02d}:{eve_minute:02d}",
+            quiet_hours_enabled=as_bool(
+                self.config.get("quiet_hours_enabled"), True
+            ),
+            quiet_start_hour=qs_hour,
+            quiet_start_minute=qs_minute,
+            quiet_start_text=f"{qs_hour:02d}:{qs_minute:02d}",
+            quiet_end_hour=qe_hour,
+            quiet_end_minute=qe_minute,
+            quiet_end_text=f"{qe_hour:02d}:{qe_minute:02d}",
+            api_cache_minutes=as_int(
+                self.config.get("api_cache_minutes"), 5, 0, 60
+            ),
             extra_targets=self._parse_extra_targets(),
             request_timeout=as_int(self.config.get("request_timeout"), 15, 5, 60),
             enable_llm_tool=as_bool(self.config.get("enable_llm_tool"), True),
@@ -748,6 +804,9 @@ class QWeatherPlugin(Star):
             f"• 通勤过滤：{'开启（晴/阴/多云跳过，雨雪雹雾等提醒）' if settings.commute_filter_enabled else '关闭（每日必推）'}",
             f"• 风力阈值：{settings.commute_wind_threshold} 级" if settings.commute_wind_threshold > 0 else "• 风力阈值：不限制",
             f"• 预警轮询：{'开启' if settings.alert_push_enabled else '关闭'}（每 {settings.alert_poll_interval_minutes} 分钟，模式 {settings.alert_api_mode}）",
+            f"• 晚间次日预警：{'开启' if settings.evening_forecast_enabled else '关闭'}（{settings.evening_forecast_start_text} 起监测次日恶劣天气）",
+            f"• 凌晨免打扰：{'开启' if settings.quiet_hours_enabled else '关闭'}（{settings.quiet_start_text}~{settings.quiet_end_text} 禁止主动推送）",
+            f"• 接口缓存：{settings.api_cache_minutes} 分钟",
             f"• 当前会话 UMO：{event.unified_msg_origin}",
             f"• 已生效推送目标（{len(targets)} 个）：",
         ]
@@ -760,18 +819,61 @@ class QWeatherPlugin(Star):
             lines.append("  - 暂无（请配置 bind_umo 或在私聊发送 `/天气 绑定 [省 市]`）")
         return "\n".join(lines)
 
+    @staticmethod
+    def _is_quiet_hours(current: datetime, settings: RuntimeSettings) -> bool:
+        """判断是否处于凌晨免打扰时段（默认 02:00~07:00 严禁主动推送）。"""
+        if not settings.quiet_hours_enabled:
+            return False
+        now_minutes = current.hour * 60 + current.minute
+        return is_time_in_window(
+            now_minutes,
+            (settings.quiet_start_hour, settings.quiet_start_minute),
+            (settings.quiet_end_hour, settings.quiet_end_minute),
+        )
+
+    @staticmethod
+    def _resolve_evening_target_date(
+        current: datetime, settings: RuntimeSettings
+    ) -> str:
+        """若当前处于晚间次日预警时段，返回目标预报日期 YYYY-MM-DD；否则返回空字符串。"""
+        if not settings.evening_forecast_enabled:
+            return ""
+        now_minutes = current.hour * 60 + current.minute
+        start_hm = (
+            settings.evening_forecast_start_hour,
+            settings.evening_forecast_start_minute,
+        )
+        end_hm = (
+            (settings.quiet_start_hour, settings.quiet_start_minute)
+            if settings.quiet_hours_enabled
+            else (5, 0)
+        )
+        if not is_time_in_window(now_minutes, start_hm, end_hm):
+            return ""
+
+        start_minutes = start_hm[0] * 60 + start_hm[1]
+        if now_minutes >= start_minutes:
+            # 傍晚/深夜（如 18:00~23:59）：预警明天
+            return (current + timedelta(days=1)).strftime("%Y-%m-%d")
+        # 午夜过后到 02:00 前（如 00:00~01:59）：预警即将到来的今天白天
+        return current.strftime("%Y-%m-%d")
+
     async def _scheduler_loop(self) -> None:
-        """后台调度循环：每分钟检查一次每日定时推送，并按配置间隔轮询天气预警。"""
-        # 启动后稍等数秒，待平台适配器就绪后再开始首轮预警检查。
+        """后台调度循环：每分钟检查每日定时推送，并按配置间隔轮询官方预警与晚间次日天气。"""
+        # 启动后稍等数秒，待平台适配器就绪后再开始首轮检查。
         try:
             await asyncio.sleep(5)
             while not self._closing:
                 try:
                     settings = await self._sync_settings()
                     if self.client.configured:
-                        if settings.daily_push_enabled:
-                            await self._process_daily_push(settings)
-                        if settings.alert_push_enabled:
+                        tz = resolve_timezone(settings.timezone_name)
+                        now_local = datetime.now(tz)
+                        if not self._is_quiet_hours(now_local, settings):
+                            if settings.daily_push_enabled:
+                                await self._process_daily_push(
+                                    settings, now_dt=now_local
+                                )
                             loop_now = asyncio.get_running_loop().time()
                             interval_sec = settings.alert_poll_interval_minutes * 60
                             if (
@@ -779,7 +881,14 @@ class QWeatherPlugin(Star):
                                 or loop_now - self._last_alert_poll_mono >= interval_sec
                             ):
                                 self._last_alert_poll_mono = loop_now
-                                await self._process_alert_poll(settings)
+                                if settings.alert_push_enabled:
+                                    await self._process_alert_poll(
+                                        settings, now_dt=now_local
+                                    )
+                                if settings.evening_forecast_enabled:
+                                    await self._process_evening_forecast_alert(
+                                        settings, now_dt=now_local
+                                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -796,152 +905,278 @@ class QWeatherPlugin(Star):
         now_dt: datetime | None = None,
     ) -> int:
         """执行每日定时天气检查与通勤提醒推送，返回本次实际发送条数。"""
-        if settings is None:
-            settings = await self._sync_settings()
-        if not settings.daily_push_enabled or not self.client.configured:
-            return 0
+        async with self._push_lock:
+            if settings is None:
+                settings = await self._sync_settings()
+            if not settings.daily_push_enabled or not self.client.configured:
+                return 0
 
-        targets = self._collect_push_targets(settings)
-        if not targets:
-            return 0
+            targets = self._collect_push_targets(settings)
+            if not targets:
+                return 0
 
-        tz = resolve_timezone(settings.timezone_name)
-        current = now_dt.astimezone(tz) if now_dt is not None else datetime.now(tz)
-        scheduled = current.replace(
-            hour=settings.daily_push_hour,
-            minute=settings.daily_push_minute,
-            second=0,
-            microsecond=0,
-        )
-        elapsed_seconds = (current - scheduled).total_seconds()
-        if elapsed_seconds < 0 or elapsed_seconds > DAILY_CATCHUP_MINUTES * 60:
-            return 0
-
-        today_str = current.strftime("%Y-%m-%d")
-        sent_count = 0
-        report_cache: dict[tuple[str, str], WeatherReport] = {}
-
-        for target in targets:
-            if self.state.get_last_daily_date(target.key) == today_str:
-                continue
-
-            region_key = (target.province.strip(), target.city.strip())
-            try:
-                report = report_cache.get(region_key)
-                if report is None:
-                    report = await self.client.fetch_weather_report(
-                        target.province,
-                        target.city,
-                        alert_mode=settings.alert_api_mode,
-                    )
-                    report_cache[region_key] = report
-            except QWeatherError as exc:
-                logger.warning(
-                    "每日天气检查失败（%s）：%s", target.region_label, exc
-                )
-                continue
-            except Exception:
-                logger.exception(
-                    "每日天气检查异常（%s）。", target.region_label
-                )
-                continue
-
-            assessment = assess_commute_weather(
-                report,
-                filter_enabled=settings.commute_filter_enabled,
-                keywords=settings.commute_keywords,
-                wind_threshold=settings.commute_wind_threshold,
+            tz = resolve_timezone(settings.timezone_name)
+            current = (
+                now_dt.astimezone(tz) if now_dt is not None else datetime.now(tz)
             )
-            if not assessment.should_push:
-                logger.info(
-                    "每日天气检查完成（%s）：今日无影响通勤天气，跳过推送。",
-                    report.location.display_name,
-                )
-                self.state.mark_daily_done(target.key, today_str)
-                continue
+            if self._is_quiet_hours(current, settings):
+                return 0
 
-            message = format_daily_commute_push(report, assessment)
-            if await self._send_private_message(target.bind_umo, message):
-                self.state.mark_daily_done(target.key, today_str)
-                sent_count += 1
-                logger.info(
-                    "已发送每日通勤天气私聊提醒：%s -> %s（原因：%s）",
-                    report.location.display_name,
-                    target.bind_umo,
-                    "、".join(assessment.reasons) or "定时全量推送",
-                )
+            scheduled = current.replace(
+                hour=settings.daily_push_hour,
+                minute=settings.daily_push_minute,
+                second=0,
+                microsecond=0,
+            )
+            elapsed_seconds = (current - scheduled).total_seconds()
+            if elapsed_seconds < 0 or elapsed_seconds > DAILY_CATCHUP_MINUTES * 60:
+                return 0
 
-        return sent_count
+            today_str = current.strftime("%Y-%m-%d")
+            sent_count = 0
+            report_cache: dict[tuple[str, str], WeatherReport] = {}
+
+            for target in targets:
+                if self.state.get_last_daily_date(target.key) == today_str:
+                    continue
+
+                region_key = (target.province.strip(), target.city.strip())
+                try:
+                    report = report_cache.get(region_key)
+                    if report is None:
+                        report = await self.client.fetch_weather_report(
+                            target.province,
+                            target.city,
+                            alert_mode=settings.alert_api_mode,
+                        )
+                        report_cache[region_key] = report
+                except QWeatherError as exc:
+                    logger.warning(
+                        "每日天气检查失败（%s）：%s", target.region_label, exc
+                    )
+                    continue
+                except Exception:
+                    logger.exception(
+                        "每日天气检查异常（%s）。", target.region_label
+                    )
+                    continue
+
+                assessment = assess_commute_weather(
+                    report,
+                    filter_enabled=settings.commute_filter_enabled,
+                    keywords=settings.commute_keywords,
+                    wind_threshold=settings.commute_wind_threshold,
+                )
+                if not assessment.should_push:
+                    logger.info(
+                        "每日天气检查完成（%s）：今日无影响通勤天气，跳过推送。",
+                        report.location.display_name,
+                    )
+                    self.state.mark_daily_done(target.key, today_str)
+                    continue
+
+                message = format_daily_commute_push(report, assessment)
+                if await self._send_private_message(target.bind_umo, message):
+                    self.state.mark_daily_done(target.key, today_str)
+                    sent_count += 1
+                    logger.info(
+                        "已发送每日通勤天气私聊提醒：%s -> %s（原因：%s）",
+                        report.location.display_name,
+                        target.bind_umo,
+                        "、".join(assessment.reasons) or "定时全量推送",
+                    )
+
+            return sent_count
 
     async def _process_alert_poll(
         self,
         settings: RuntimeSettings | None = None,
+        *,
+        now_dt: datetime | None = None,
     ) -> int:
-        """轮询官方气象预警并对未推送过的新预警主动私聊提醒。"""
-        if settings is None:
-            settings = await self._sync_settings()
-        if not settings.alert_push_enabled or not self.client.configured:
-            return 0
+        """轮询官方气象预警并对未推送过的新预警主动私聊提醒（受免打扰与严格去重约束）。"""
+        async with self._push_lock:
+            if settings is None:
+                settings = await self._sync_settings()
+            if not settings.alert_push_enabled or not self.client.configured:
+                return 0
 
-        targets = self._collect_push_targets(settings)
-        if not targets:
-            return 0
-
-        sent_count = 0
-        alert_cache: dict[tuple[str, str], tuple[Any, list[Any]]] = {}
-
-        for target in targets:
-            region_key = (target.province.strip(), target.city.strip())
-            try:
-                cached = alert_cache.get(region_key)
-                if cached is None:
-                    location = await self.client.lookup_city(
-                        target.province, target.city
-                    )
-                    alerts = await self.client.get_alerts(
-                        location, mode=settings.alert_api_mode
-                    )
-                    cached = (location, alerts)
-                    alert_cache[region_key] = cached
-                else:
-                    location, alerts = cached
-            except QWeatherError as exc:
-                logger.warning(
-                    "天气预警轮询失败（%s）：%s", target.region_label, exc
-                )
-                continue
-            except Exception:
-                logger.exception(
-                    "天气预警轮询异常（%s）。", target.region_label
-                )
-                continue
-
-            if not alerts:
-                continue
-
-            unseen_keys = set(
-                self.state.filter_unseen_alerts(
-                    target.key, [a.dedup_key for a in alerts]
-                )
+            tz = resolve_timezone(settings.timezone_name)
+            current = (
+                now_dt.astimezone(tz) if now_dt is not None else datetime.now(tz)
             )
-            new_alerts = [a for a in alerts if a.dedup_key in unseen_keys]
-            if not new_alerts:
-                continue
+            if self._is_quiet_hours(current, settings):
+                return 0
 
-            message = format_alerts_message(location, new_alerts, is_push=True)
-            if await self._send_private_message(target.bind_umo, message):
-                self.state.mark_alerts_seen(
-                    target.key, [a.dedup_key for a in new_alerts]
-                )
-                sent_count += 1
-                logger.info(
-                    "已推送新气象预警：%s -> %s（%d 条）",
-                    location.display_name,
-                    target.bind_umo,
-                    len(new_alerts),
-                )
+            targets = self._collect_push_targets(settings)
+            if not targets:
+                return 0
 
-        return sent_count
+            sent_count = 0
+            alert_cache: dict[tuple[str, str], tuple[Any, list[Any]]] = {}
+
+            for target in targets:
+                region_key = (target.province.strip(), target.city.strip())
+                try:
+                    cached = alert_cache.get(region_key)
+                    if cached is None:
+                        location = await self.client.lookup_city(
+                            target.province, target.city
+                        )
+                        alerts = await self.client.get_alerts(
+                            location, mode=settings.alert_api_mode
+                        )
+                        cached = (location, alerts)
+                        alert_cache[region_key] = cached
+                    else:
+                        location, alerts = cached
+                except QWeatherError as exc:
+                    logger.warning(
+                        "天气预警轮询失败（%s）：%s", target.region_label, exc
+                    )
+                    continue
+                except Exception:
+                    logger.exception(
+                        "天气预警轮询异常（%s）。", target.region_label
+                    )
+                    continue
+
+                if not alerts:
+                    continue
+
+                new_alerts = [
+                    a
+                    for a in alerts
+                    if not self.state.is_alert_seen(target.key, a.dedup_keys)
+                ]
+                if not new_alerts:
+                    continue
+
+                message = format_alerts_message(
+                    location, new_alerts, is_push=True
+                )
+                if await self._send_private_message(target.bind_umo, message):
+                    all_keys: list[str] = []
+                    for alert in new_alerts:
+                        all_keys.extend(alert.dedup_keys)
+                    self.state.mark_alerts_seen(target.key, all_keys)
+                    sent_count += 1
+                    logger.info(
+                        "已推送新气象预警：%s -> %s（%d 条）",
+                        location.display_name,
+                        target.bind_umo,
+                        len(new_alerts),
+                    )
+
+            return sent_count
+
+    async def _process_evening_forecast_alert(
+        self,
+        settings: RuntimeSettings | None = None,
+        *,
+        now_dt: datetime | None = None,
+    ) -> int:
+        """晚间检查第二天预报：若存在影响通勤天气则提前预警一次（按日期持久化防重，02:00 后禁止推送）。"""
+        async with self._push_lock:
+            if settings is None:
+                settings = await self._sync_settings()
+            if (
+                not settings.evening_forecast_enabled
+                or not self.client.configured
+            ):
+                return 0
+
+            tz = resolve_timezone(settings.timezone_name)
+            current = (
+                now_dt.astimezone(tz) if now_dt is not None else datetime.now(tz)
+            )
+            if self._is_quiet_hours(current, settings):
+                return 0
+
+            target_date_str = self._resolve_evening_target_date(
+                current, settings
+            )
+            if not target_date_str:
+                return 0
+
+            targets = self._collect_push_targets(settings)
+            if not targets:
+                return 0
+
+            sent_count = 0
+            forecast_cache: dict[tuple[str, str], tuple[Any, list[Any]]] = {}
+
+            for target in targets:
+                if self.state.has_evening_forecast_warned(
+                    target.key, target_date_str
+                ):
+                    continue
+
+                region_key = (target.province.strip(), target.city.strip())
+                try:
+                    cached = forecast_cache.get(region_key)
+                    if cached is None:
+                        location = await self.client.lookup_city(
+                            target.province, target.city
+                        )
+                        daily_list = await self.client.get_weather_3d(
+                            location.id
+                        )
+                        cached = (location, daily_list)
+                        forecast_cache[region_key] = cached
+                    else:
+                        location, daily_list = cached
+                except QWeatherError as exc:
+                    logger.warning(
+                        "晚间次日天气预警检查失败（%s）：%s",
+                        target.region_label,
+                        exc,
+                    )
+                    continue
+                except Exception:
+                    logger.exception(
+                        "晚间次日天气预警检查异常（%s）。",
+                        target.region_label,
+                    )
+                    continue
+
+                target_day = next(
+                    (d for d in daily_list if d.fx_date == target_date_str),
+                    None,
+                )
+                if target_day is None:
+                    continue
+
+                assessment = assess_commute_weather(
+                    WeatherReport(
+                        location=location,
+                        now=None,
+                        daily=[target_day],
+                        alerts=[],
+                    ),
+                    filter_enabled=True,
+                    keywords=settings.commute_keywords,
+                    wind_threshold=settings.commute_wind_threshold,
+                )
+                if not assessment.should_push:
+                    continue
+
+                message = format_evening_next_day_push(
+                    location, target_day, assessment
+                )
+                if await self._send_private_message(target.bind_umo, message):
+                    self.state.mark_evening_forecast_warned(
+                        target.key, target_date_str
+                    )
+                    sent_count += 1
+                    logger.info(
+                        "已发送晚间次日通勤天气预警：%s（%s）-> %s",
+                        location.display_name,
+                        target_date_str,
+                        target.bind_umo,
+                    )
+
+            return sent_count
 
     async def _send_private_message(self, umo: str, text: str) -> bool:
         """通过 AstrBot Context 发送主动私聊消息。"""

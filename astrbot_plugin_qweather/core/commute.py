@@ -290,3 +290,38 @@ def format_daily_commute_push(
         lines.append(f"💡 出行建议：{assessment.summary_tip}")
 
     return "\n".join(lines)
+
+
+def format_evening_next_day_push(
+    location: LocationInfo,
+    target_day: WeatherDaily,
+    assessment: CommuteAssessment,
+) -> str:
+    """格式化晚间次日通勤恶劣天气提前预警文案。"""
+    if target_day.text_day == target_day.text_night or not target_day.text_night:
+        cond = target_day.text_day or target_day.text_night or "未知"
+    else:
+        cond = f"{target_day.text_day}转{target_day.text_night}"
+
+    # 把评估原因中的“今日”替换为“明日”，语义更贴合晚间提前预警。
+    reasons = [
+        r.replace("今日", "明日") for r in assessment.reasons
+    ]
+    lines: list[str] = [
+        f"🌙 明日通勤天气提前预警｜{location.display_name}",
+        f"预警日期：{target_day.fx_date}（明天）",
+    ]
+    if reasons:
+        lines.append(f"关注原因：{'、'.join(reasons)}")
+    lines.append(
+        f"明日预报：{cond}，气温 {target_day.temp_min}~{target_day.temp_max}°C"
+    )
+    lines.append(
+        f"风力湿度：{target_day.wind_dir_day} {target_day.wind_scale_day}级 | "
+        f"湿度 {target_day.humidity}% | 降水量 {target_day.precip}mm | 能见度 {target_day.vis}km"
+    )
+    if assessment.summary_tip:
+        lines.append("")
+        lines.append(f"💡 提前准备：{assessment.summary_tip}")
+
+    return "\n".join(lines)

@@ -124,6 +124,47 @@
     ],
     "hint": "和风天气新版专属 API Host 推荐使用 v1；旧版 devapi.qweather.com 使用 v7；默认自动兼容。"
   },
+  "evening_forecast_enabled": {
+    "description": "开启晚间次日天气预警",
+    "type": "bool",
+    "default": true,
+    "hint": "晚上提前检测第二天是否存在雨、雪、冰雹、雾、强风等影响通勤天气，命中时提前发送一次私聊提醒（同一天绝不重复推送）。"
+  },
+  "evening_forecast_start_time": {
+    "description": "晚间次日预警开始时间",
+    "type": "string",
+    "default": "18:00",
+    "hint": "24 小时制 HH:MM，默认 18:00。从该时间起至免打扰开始时间前检测次日天气。"
+  },
+  "quiet_hours_enabled": {
+    "description": "开启凌晨免打扰（禁止主动推送）",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，在免打扰时段内（默认 02:00~07:00）严禁任何主动私聊推送（含定时播报、官方预警与次日预警）。"
+  },
+  "quiet_start_time": {
+    "description": "免打扰开始时间",
+    "type": "string",
+    "default": "02:00",
+    "hint": "24 小时制 HH:MM，默认 02:00（晚上两点之后不允许再主动推送）。"
+  },
+  "quiet_end_time": {
+    "description": "免打扰结束时间",
+    "type": "string",
+    "default": "07:00",
+    "hint": "24 小时制 HH:MM，默认 07:00（与早间推送时间衔接）。"
+  },
+  "api_cache_minutes": {
+    "description": "接口结果缓存时间（分钟）",
+    "type": "int",
+    "default": 5,
+    "slider": {
+      "min": 0,
+      "max": 60,
+      "step": 1
+    },
+    "hint": "同一地区在缓存有效期内复用已拉取的天气与预警数据，减少接口调用次数；0 表示不缓存。"
+  },
   "extra_targets": {
     "description": "额外推送目标（可选）",
     "type": "template_list",

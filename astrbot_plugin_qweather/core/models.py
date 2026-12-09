@@ -89,9 +89,33 @@ class WeatherAlert:
     @property
     def dedup_key(self) -> str:
         """用于预警去重的稳定标识。"""
-        base = self.alert_id.strip() or f"{self.title}:{self.event_type}"
-        stamp = self.issued_time.strip() or self.effective_time.strip()
-        return f"{base}@{stamp}" if stamp else base
+        base = self.alert_id.strip()
+        if base:
+            return base
+        title_part = self.title.strip() or self.event_type.strip() or "alert"
+        eff = (self.effective_time or self.issued_time)[:10].strip()
+        return f"{title_part}:{self.color.lower()}:{eff}"
+
+    @property
+    def dedup_keys(self) -> tuple[str, ...]:
+        """返回用于严格去重的多个标识（ID + 内容指纹），防止同一预警改时间或跨接口重复推送。"""
+        keys: list[str] = []
+        primary = self.dedup_key
+        if primary:
+            keys.append(primary)
+        eff_day = (self.effective_time or self.issued_time)[:10].strip()
+        fingerprint = "|".join(
+            [
+                (self.title or "").strip(),
+                (self.event_type or "").strip(),
+                (self.color or "").strip().lower(),
+                (self.severity or "").strip().lower(),
+                eff_day,
+            ]
+        )
+        if fingerprint.strip("|") and fingerprint not in keys:
+            keys.append(f"fp:{fingerprint}")
+        return tuple(keys)
 
 
 @dataclass(frozen=True)
