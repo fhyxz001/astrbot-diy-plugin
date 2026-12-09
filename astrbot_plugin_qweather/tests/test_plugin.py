@@ -164,6 +164,65 @@ class FakeContext:
         return True
 
 
+class FakeLLMResponse:
+    def __init__(self, completion_text: str) -> None:
+        self.completion_text = completion_text
+
+
+class FakePersonaManager:
+    def __init__(self, personas: dict[str, dict]) -> None:
+        self.personas = personas
+
+    def get_persona_v3_by_id(self, persona_id: str):
+        return self.personas.get(persona_id)
+
+    async def get_default_persona_v3(self, umo: str):
+        return self.personas.get("default")
+
+
+class FakeAIContext(FakeContext):
+    """带 LLM 与人格管理器能力的测试用 Context。"""
+
+    def __init__(
+        self,
+        completion_text: str = "",
+        *,
+        raise_on_generate: bool = False,
+        personas: dict[str, dict] | None = None,
+    ) -> None:
+        super().__init__()
+        self.completion_text = completion_text
+        self.raise_on_generate = raise_on_generate
+        self.generate_calls: list[dict] = []
+        self.persona_manager = FakePersonaManager(
+            personas
+            if personas is not None
+            else {
+                "default": {
+                    "name": "小晴",
+                    "prompt": "你是一只爱聊天气的猫娘助手，说话带“喵”。",
+                }
+            }
+        )
+
+    async def get_current_chat_provider_id(self, umo: str | None = None) -> str:
+        return "fake-provider"
+
+    async def llm_generate(
+        self, *, chat_provider_id: str, prompt: str, system_prompt: str
+    ) -> FakeLLMResponse:
+        self.generate_calls.append(
+            {
+                "chat_provider_id": chat_provider_id,
+                "prompt": prompt,
+                "system_prompt": system_prompt,
+            }
+        )
+        if self.raise_on_generate:
+            raise RuntimeError("模拟模型调用失败")
+        return FakeLLMResponse(self.completion_text)
+
+
 def _sample_report(
     city_name: str, text_day: str, text_night: str = "阴"
 ) -> WeatherReport:
@@ -419,6 +478,115 @@ class PluginFlowTests(unittest.IsolatedAsyncioTestCase):
             state_store=PluginStateStore(self.state_file),
         )
         self.assertEqual(configured._config_missing_text(), "")
+
+    async def test_weather_query_polished_with_persona(self) -> None:
+        """开启 AI 润色后，/天气 查询回复应为人格化文案。"""
+        polished = (
+            "广东省 深圳市 南山区当前中雨，实况19°C（东风2级，湿度70%），"
+            "未来三天16~23°C、东风3级，出门记得带伞喵～"
+        )
+        ctx = FakeAIContext(polished)
+        client = FakeAmapClient()
+        client.reports_by_city["深圳市"] = _sample_report("深圳市", "中雨", "阴")
+        plugin = AmapWeatherPlugin(
+            ctx,
+            {
+                "amap_key": "test-key",
+                "province": "广东省",
+                "city": "深圳市",
+            },
+            client=client,
+            state_store=PluginStateStore(self.state_file),
+        )
+        ev = AstrMessageEvent("/天气", umo="aiocqhttp:FriendMessage:10001")
+        replies = [r async for r in plugin.weather_command(ev)]
+        self.assertEqual(replies, [polished])
+        self.assertEqual(len(ctx.generate_calls), 1)
+        self.assertIn("人格设定：小晴", ctx.generate_calls[0]["system_prompt"])
+        self.assertIn("猫娘", ctx.generate_calls[0]["system_prompt"])
+
+    async def test_polish_disabled_returns_raw_text(self) -> None:
+        ctx = FakeAIContext("不应出现")
+        client = FakeAmapClient()
+        client.reports_by_city["深圳市"] = _sample_report("深圳市", "中雨", "阴")
+        plugin = AmapWeatherPlugin(
+            ctx,
+            {
+                "amap_key": "test-key",
+                "province": "广东省",
+                "city": "深圳市",
+                "ai_polish_enabled": False,
+            },
+            client=client,
+            state_store=PluginStateStore(self.state_file),
+        )
+        ev = AstrMessageEvent("/天气", umo="aiocqhttp:FriendMessage:10001")
+        replies = [r async for r in plugin.weather_command(ev)]
+        self.assertEqual(len(replies), 1)
+        self.assertIn("当前实况", replies[0])
+        self.assertNotIn("不应出现", replies[0])
+        self.assertEqual(ctx.generate_calls, [])
+
+    async def test_polish_fallback_on_llm_failure(self) -> None:
+        """模型调用失败时回退为原始模板文案，不影响查询与推送。"""
+        ctx = FakeAIContext("任意文本", raise_on_generate=True)
+        client = FakeAmapClient()
+        client.reports_by_city["深圳市"] = _sample_report("深圳市", "中雨", "阴")
+        plugin = AmapWeatherPlugin(
+            ctx,
+            {"amap_key": "test-key", "province": "广东省", "city": "深圳市"},
+            client=client,
+            state_store=PluginStateStore(self.state_file),
+        )
+        ev = AstrMessageEvent("/天气", umo="aiocqhttp:FriendMessage:10001")
+        replies = [r async for r in plugin.weather_command(ev)]
+        self.assertEqual(len(replies), 1)
+        self.assertIn("当前实况：中雨", replies[0])
+        self.assertIn("未来 3 天预报", replies[0])
+
+    async def test_polish_fallback_on_missing_numbers(self) -> None:
+        """润色结果丢失关键数值（温度等）时回退原文，保证数据准确。"""
+        ctx = FakeAIContext("今天有雨，出门带伞喵～")
+        client = FakeAmapClient()
+        client.reports_by_city["深圳市"] = _sample_report("深圳市", "中雨", "阴")
+        plugin = AmapWeatherPlugin(
+            ctx,
+            {"amap_key": "test-key", "province": "广东省", "city": "深圳市"},
+            client=client,
+            state_store=PluginStateStore(self.state_file),
+        )
+        ev = AstrMessageEvent("/天气", umo="aiocqhttp:FriendMessage:10001")
+        replies = [r async for r in plugin.weather_command(ev)]
+        self.assertEqual(len(replies), 1)
+        self.assertIn("当前实况：中雨", replies[0])
+
+    async def test_daily_push_polished(self) -> None:
+        """早间通勤推送同样经过 AI 润色后发送。"""
+        polished = (
+            "广东省 深圳市 南山区今天中雨转阴，气温16到23度，东风3级，"
+            "湿度70%，实况19度东风2级，通勤记得带伞喵～"
+        )
+        ctx = FakeAIContext(polished)
+        client = FakeAmapClient()
+        client.reports_by_city["深圳市"] = _sample_report("深圳市", "中雨", "阴")
+        plugin = AmapWeatherPlugin(
+            ctx,
+            {
+                "amap_key": "test-key",
+                "province": "广东省",
+                "city": "深圳市",
+                "bind_umo": "aiocqhttp:FriendMessage:12345",
+            },
+            client=client,
+            state_store=PluginStateStore(self.state_file),
+        )
+        tz = resolve_timezone("Asia/Shanghai")
+        count = await plugin._process_daily_push(
+            now_dt=datetime(2026, 12, 10, 7, 2, tzinfo=tz)
+        )
+        self.assertEqual(count, 1)
+        self.assertEqual(len(ctx.sent), 1)
+        self.assertEqual(ctx.sent[0][1][0], polished)
 
 
 if __name__ == "__main__":

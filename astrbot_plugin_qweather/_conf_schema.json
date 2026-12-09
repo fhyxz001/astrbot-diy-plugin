@@ -180,5 +180,34 @@
     "type": "bool",
     "default": true,
     "hint": "开启后，在日常对话中询问某地天气时，大模型可自动调用高德天气接口回答。"
+  },
+  "ai_polish_enabled": {
+    "description": "开启天气文案 AI 润色",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，/天气 查询回复与每日通勤、晚间次日推送文案会结合 AstrBot 当前人格进行 AI 润色；润色失败或超时自动回退为原始模板文案，不影响推送。"
+  },
+  "ai_provider_id": {
+    "description": "润色使用的聊天模型 ID",
+    "type": "string",
+    "default": "",
+    "hint": "留空则跟随目标会话当前使用的聊天模型；也可在 WebUI 模型提供商页面查看并填写指定模型 ID。"
+  },
+  "ai_persona_id": {
+    "description": "润色使用的人格 ID",
+    "type": "string",
+    "default": "",
+    "hint": "留空则按顺序解析：目标会话当前对话的人格 → 默认人格。可在 WebUI 人格管理中查看人格 ID。"
+  },
+  "ai_timeout_seconds": {
+    "description": "AI 润色超时（秒）",
+    "type": "int",
+    "default": 30,
+    "slider": {
+      "min": 5,
+      "max": 120,
+      "step": 1
+    },
+    "hint": "润色调用超过该时长将放弃并回退为原始模板文案。"
   }
 }

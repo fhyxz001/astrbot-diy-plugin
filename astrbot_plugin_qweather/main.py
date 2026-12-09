@@ -9,6 +9,8 @@
    晴天、阴天、多云等平稳天气静默跳过，仅在雨天、雪天、冰雹、雾天、霾、沙尘、
    强风等影响通勤的天气时主动私聊提醒；
 4. 晚间（默认 18:00 起）提前检查次日是否存在影响通勤的天气，命中则私聊提醒一次。
+5. 天气查询回复与定时推送文案可结合 AstrBot 当前人格进行 AI 润色
+   （可配置模型/人格/超时，失败自动回退原始模板文案）。
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ if __package__:
         format_weather_query,
     )
     from .core.models import PushTarget, WeatherReport
+    from .core.polisher import polish_weather_text
     from .core.state import PluginStateStore
     from .core.utils import (
         as_bool,
@@ -58,6 +61,7 @@ else:
         format_weather_query,
     )
     from core.models import PushTarget, WeatherReport
+    from core.polisher import polish_weather_text
     from core.state import PluginStateStore
     from core.utils import (
         as_bool,
@@ -129,6 +133,10 @@ class RuntimeSettings:
     extra_targets: tuple[PushTarget, ...]
     request_timeout: int
     enable_llm_tool: bool
+    ai_polish_enabled: bool
+    ai_provider_id: str
+    ai_persona_id: str
+    ai_timeout_seconds: int
 
     @property
     def client_signature(self) -> tuple[str, int, int]:
@@ -143,7 +151,7 @@ class RuntimeSettings:
     PLUGIN_NAME,
     "hexbkyoma",
     "高德天气查询与每日早7点通勤恶劣天气私聊提醒",
-    "2.0.0",
+    "2.1.0",
 )
 class AmapWeatherPlugin(Star):
     """AstrBot 高德天气插件主类。"""
@@ -191,12 +199,13 @@ class AmapWeatherPlugin(Star):
         targets = self._collect_push_targets(settings)
         logger.info(
             "高德天气插件已启动：定时推送=%s（%s %s），通勤过滤=%s，"
-            "晚间次日提醒=%s，生效目标数=%d。",
+            "晚间次日提醒=%s，AI 润色=%s，生效目标数=%d。",
             "开启" if settings.daily_push_enabled else "关闭",
             settings.daily_push_time_text,
             settings.timezone_name,
             "开启" if settings.commute_filter_enabled else "关闭",
             "开启" if settings.evening_forecast_enabled else "关闭",
+            "开启" if settings.ai_polish_enabled else "关闭",
             len(targets),
         )
         if not settings.amap_key:
@@ -309,6 +318,12 @@ class AmapWeatherPlugin(Star):
             extra_targets=self._parse_extra_targets(),
             request_timeout=as_int(self.config.get("request_timeout"), 15, 5, 60),
             enable_llm_tool=as_bool(self.config.get("enable_llm_tool"), True),
+            ai_polish_enabled=as_bool(self.config.get("ai_polish_enabled"), True),
+            ai_provider_id=as_text(self.config.get("ai_provider_id")),
+            ai_persona_id=as_text(self.config.get("ai_persona_id")),
+            ai_timeout_seconds=as_int(
+                self.config.get("ai_timeout_seconds"), 30, 5, 120
+            ),
         )
 
     def _parse_extra_targets(self) -> tuple[PushTarget, ...]:
@@ -437,6 +452,31 @@ class AmapWeatherPlugin(Star):
         stop_event = getattr(event, "stop_event", None)
         if callable(stop_event):
             stop_event()
+
+    async def _polish_weather_text(
+        self,
+        text: str,
+        umo: str,
+        settings: RuntimeSettings,
+        *,
+        scene: str = "query",
+    ) -> str:
+        """结合人格润色天气文案；润色失败时静默回退为原始模板文案。"""
+        if not settings.ai_polish_enabled:
+            return text
+        try:
+            return await polish_weather_text(
+                self.context,
+                umo=umo,
+                base_text=text,
+                provider_id=settings.ai_provider_id,
+                persona_id=settings.ai_persona_id,
+                timeout=float(settings.ai_timeout_seconds),
+                scene=scene,
+            )
+        except Exception:
+            logger.debug("天气文案 AI 润色失败，回退原始文案。", exc_info=True)
+            return text
 
     async def _dispatch_weather_arg(
         self,
@@ -582,7 +622,14 @@ class AmapWeatherPlugin(Star):
             yield event.plain_result("天气查询失败：服务异常，请稍后再试。")
             return
 
-        yield event.plain_result(format_weather_query(report))
+        base_text = format_weather_query(report)
+        polished = await self._polish_weather_text(
+            base_text,
+            event.unified_msg_origin,
+            settings,
+            scene="query",
+        )
+        yield event.plain_result(polished)
 
     async def _handle_bind(
         self,
@@ -699,6 +746,12 @@ class AmapWeatherPlugin(Star):
                 continue
 
             text = format_daily_commute_push(report, assessment)
+            text = await self._polish_weather_text(
+                text,
+                target.bind_umo,
+                settings,
+                scene="daily",
+            )
             sent = await self._send_private_message(target.bind_umo, text)
             if sent:
                 summary_lines.append(
@@ -729,6 +782,13 @@ class AmapWeatherPlugin(Star):
             f"• 晚间次日提醒：{'开启' if settings.evening_forecast_enabled else '关闭'}（{settings.evening_forecast_start_text} 起监测次日恶劣天气）",
             f"• 凌晨免打扰：{'开启' if settings.quiet_hours_enabled else '关闭'}（{settings.quiet_start_text}~{settings.quiet_end_text} 禁止主动推送）",
             f"• 接口缓存：{settings.api_cache_minutes} 分钟",
+            (
+                f"• AI 润色：开启（超时 {settings.ai_timeout_seconds} 秒，"
+                f"模型 {settings.ai_provider_id or '跟随会话'}，"
+                f"人格 {settings.ai_persona_id or '跟随会话/默认'}，失败回退原文）"
+                if settings.ai_polish_enabled
+                else "• AI 润色：关闭"
+            ),
             f"• 当前会话 UMO：{event.unified_msg_origin}",
             f"• 已生效推送目标（{len(targets)} 个）：",
         ]
@@ -894,6 +954,12 @@ class AmapWeatherPlugin(Star):
                     continue
 
                 message = format_daily_commute_push(report, assessment)
+                message = await self._polish_weather_text(
+                    message,
+                    target.bind_umo,
+                    settings,
+                    scene="daily",
+                )
                 if await self._send_private_message(target.bind_umo, message):
                     self.state.mark_daily_done(target.key, today_str)
                     sent_count += 1
@@ -996,6 +1062,12 @@ class AmapWeatherPlugin(Star):
 
                 message = format_evening_next_day_push(
                     location, target_day, assessment
+                )
+                message = await self._polish_weather_text(
+                    message,
+                    target.bind_umo,
+                    settings,
+                    scene="evening",
                 )
                 if await self._send_private_message(target.bind_umo, message):
                     self.state.mark_evening_forecast_warned(
