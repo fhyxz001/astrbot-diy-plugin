@@ -3,7 +3,8 @@
 AstrBot 和风天气（QWeather）通勤与预警助手插件：
 
 - **省市天气查询**：通过配置默认省市或指令指定地区，查询实时天气、未来 3 天预报与当前生效的气象预警；
-- **官方气象预警监控**：自动兼容和风天气新版 Weather Alert v1（`/weatheralert/v1/current/{lat}/{lon}`）与经典 Warning v7（`/v7/warning/now`），支持指令查询与后台定时轮询主动私聊提醒（内置接口缓存与 ID + 内容指纹双重持久化去重，严禁重复推送）；
+- **对接 2026 版官方接口**：GeoAPI v2 城市搜索（`/geo/v2/city/lookup`）、Weather v1 实时与每日预报（`/weather/v1/current|daily/{lat}/{lon}`）、Weather Alert v1 实时预警（`/weatheralert/v1/current/{lat}/{lon}`），使用专属 API Host + `X-QW-Api-Key` 请求头认证；
+- **官方气象预警监控**：定时轮询 Weather Alert v1 接口，支持指令查询与后台定时轮询主动私聊提醒（内置接口缓存与 ID + 内容指纹双重持久化去重，严禁重复推送）；
 - **晚间次日恶劣天气提前预警**：每天 `18:00`（可配置）起检测**第二天**是否存在雨、雪、冰雹、雾、霾、沙尘、强风等影响通勤的天气，命中则提前发送一次私聊提醒（按目标日期缓存去重，绝不重复预警）；
 - **凌晨免打扰时段**：默认 **`02:00` ~ `07:00`**（晚上两点之后）严禁任何主动私聊推送；
 - **每日早 7 点通勤天气私聊推送**：每天早上 `07:00`（时间、时区可配置）检查当日天气。**晴天、阴天、多云等平稳天气静默跳过，仅在雨天、雪天、冰雹、雾天、霾、沙尘、强风或存在气象预警等影响通勤的天气时才主动发送私聊提醒**（也可关闭过滤改为每日必推）。
@@ -31,15 +32,27 @@ astrbot_plugin_qweather/
 ## 快速配置
 
 1. 前往 [和风天气控制台](https://console.qweather.com/)：
-   - 在 **设置** 中查看你的专属 **API Host**（形如 `xxxxxx.qweatherapi.com`）；
+   - 在 **设置** 中查看你的专属 **API Host**（形如 `xxxxxx.qweatherapi.com`，**必填**）；
    - 在 **项目管理 -> 凭据** 中创建 **API Key**（选择 API KEY 凭据）。
 2. 在 AstrBot WebUI 插件配置中填写：
    - `api_key`：和风天气 API Key；
-   - `api_host`：你的专属 API Host（如 `xxxxxx.qweatherapi.com`；老账号留空将回退 `devapi.qweather.com` / `geoapi.qweather.com`）；
+   - `api_host`：你的专属 API Host（如 `xxxxxx.qweatherapi.com`）。旧版公共域名
+     `devapi.qweather.com` / `api.qweather.com` / `geoapi.qweather.com` 已停止服务，留空将无法查询；
    - `province` / `city`：默认省份与城市/区县（例如 `广东省` / `深圳市`）；
    - `bind_umo`：接收自动私聊推送的会话 UMO（在目标私聊中发送 `/sid` 获取，或直接在私聊里发送 `/天气 绑定`）；
    - `daily_push_time`：默认 `07:00`（可按 `HH:MM` 自定义）；
    - `commute_filter_enabled`：默认 `true`（仅雨/雪/雹/雾/霾/沙尘/强风/预警时推送；关闭后每天必推）。
+
+## 接口说明
+
+| 用途 | 请求路径 | 认证 |
+| :--- | :--- | :--- |
+| 城市搜索 | `GET https://{api_host}/geo/v2/city/lookup` | `X-QW-Api-Key` |
+| 实时天气 | `GET https://{api_host}/weather/v1/current/{lat}/{lon}?localTime=true&lang=zh` | `X-QW-Api-Key` |
+| 每日预报（3 天） | `GET https://{api_host}/weather/v1/daily/{lat}/{lon}?days=3&localTime=true&lang=zh` | `X-QW-Api-Key` |
+| 实时预警 | `GET https://{api_host}/weatheralert/v1/current/{lat}/{lon}?localTime=true&lang=zh` | `X-QW-Api-Key` |
+
+> 旧版 WebAPI v7 的 `/v7/warning/now` 已于 2026-10-01 停服，`/v7/weather/now`、`/v7/weather/{days}` 也已进入弃用周期（2027-06-01 停服），插件已全部迁移至 v1 接口。
 
 ## 指令一览
 

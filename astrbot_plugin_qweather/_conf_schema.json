@@ -11,7 +11,7 @@
     "type": "string",
     "default": "",
     "obvious_hint": true,
-    "hint": "填写和风天气控制台「设置」中分配的独立域名，例如 xxxxxx.qweatherapi.com（无需 https://）。留空时尝试回退旧版公共域名 devapi.qweather.com。"
+    "hint": "必填。填写和风天气控制台「设置」中分配的独立域名，例如 xxxxxx.qweatherapi.com（无需 https://）。旧版公共域名 devapi/api/geoapi.qweather.com 已停止服务，不可再使用。"
   },
   "province": {
     "description": "默认省份 / 直辖市",
@@ -111,18 +111,16 @@
   "alert_api_mode": {
     "description": "天气预警接口模式",
     "type": "string",
-    "default": "auto",
+    "default": "v1",
     "options": [
-      "auto",
       "v1",
-      "v7"
+      "auto"
     ],
     "labels": [
-      "自动兼容（优先 v1，失败回退 v7）",
-      "新版 Weather Alert v1 (/weatheralert/v1/current)",
-      "经典 Warning v7 (/v7/warning/now)"
+      "Weather Alert v1（推荐，/weatheralert/v1/current）",
+      "自动（始终使用 v1，兼容旧配置）"
     ],
-    "hint": "和风天气新版专属 API Host 推荐使用 v1；旧版 devapi.qweather.com 使用 v7；默认自动兼容。"
+    "hint": "和风天气旧版 /v7/warning/now 已于 2026-10-01 停止服务，插件仅使用新版 Weather Alert v1；历史配置中的 v7 会自动回退为 v1。"
   },
   "evening_forecast_enabled": {
     "description": "开启晚间次日天气预警",

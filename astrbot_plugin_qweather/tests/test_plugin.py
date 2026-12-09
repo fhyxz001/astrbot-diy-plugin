@@ -144,7 +144,7 @@ class FakeQWeatherClient:
         )
 
     async def get_weather_3d(
-        self, location_id: str, *, use_cache: bool = True
+        self, location: LocationInfo, *, use_cache: bool = True
     ) -> list[WeatherDaily]:
         for city_name, days in self.daily_by_city.items():
             if city_name:
@@ -466,6 +466,31 @@ class PluginFlowTests(unittest.IsolatedAsyncioTestCase):
             0,
         )
         self.assertEqual(len(ctx.sent), 2)
+
+    async def test_legacy_v7_alert_mode_and_missing_host_hint(self) -> None:
+        store = PluginStateStore(self.state_file)
+        plugin = QWeatherPlugin(
+            FakeContext(),
+            {
+                "api_key": "test-key",
+                "api_host": "demo.qweatherapi.com",
+                "province": "广东省",
+                "city": "深圳市",
+                "alert_api_mode": "v7",
+            },
+            client=FakeQWeatherClient(),
+            state_store=store,
+        )
+        # 旧版 /v7/warning/now 已停服，配置值应自动回退为 v1
+        self.assertEqual(plugin._read_settings().alert_api_mode, "v1")
+
+        without_host = QWeatherPlugin(
+            FakeContext(),
+            {"api_key": "test-key"},
+            client=FakeQWeatherClient(),
+            state_store=PluginStateStore(self.state_file),
+        )
+        self.assertIn("api_host", without_host._config_missing_text())
 
     async def test_commands_weather_alert_and_private_bind(self) -> None:
         ctx = FakeContext()

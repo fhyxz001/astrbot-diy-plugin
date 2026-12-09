@@ -7,8 +7,14 @@ from datetime import timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-DEFAULT_API_HOST = "devapi.qweather.com"
-DEFAULT_GEO_HOST = "geoapi.qweather.com"
+# 旧版公共域名自 2026 年起已陆续停止服务，仅用于提示用户更换为专属 API Host。
+LEGACY_PUBLIC_HOSTS: frozenset[str] = frozenset(
+    {
+        "api.qweather.com",
+        "devapi.qweather.com",
+        "geoapi.qweather.com",
+    }
+)
 
 # 常见省级行政区前缀，用于拆分如“广东省深圳市”“浙江杭州”“北京市朝阳区”等连写输入。
 PROVINCE_PREFIXES: tuple[str, ...] = (
@@ -150,6 +156,11 @@ def normalize_api_host(raw: str) -> str:
     text = re.sub(r"^https?://", "", text, flags=re.IGNORECASE)
     text = text.split("/", 1)[0].strip()
     return text
+
+
+def is_legacy_public_host(host: str) -> bool:
+    """判断是否为已停止服务的旧版公共 API 域名。"""
+    return (host or "").strip().lower() in LEGACY_PUBLIC_HOSTS
 
 
 def is_valid_umo(umo: str) -> bool:

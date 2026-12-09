@@ -1,8 +1,10 @@
 """AstrBot 和风天气通勤与预警助手插件。
 
 功能概览：
-1. 对接和风天气（QWeather）GeoAPI v2、Weather v7（实时/3日预报）与气象预警接口
-   （自动兼容新版 Weather Alert v1 与经典 Warning v7）；
+1. 对接和风天气 2026 版开发文档中的现行接口：GeoAPI v2 城市搜索
+   （/geo/v2/city/lookup）、Weather v1 实时与每日预报
+   （/weather/v1/current|daily/{lat}/{lon}）、Weather Alert v1 实时预警
+   （/weatheralert/v1/current/{lat}/{lon}）；
 2. 支持配置专属 api_host、api_key 与默认省市地区，支持命令查询任意省市天气与预警；
 3. 每天早上 07:00（时间与过滤规则可配置）自动检测当日天气：
    晴天、阴天、多云等平稳天气静默跳过，仅在雨天、雪天、冰雹、雾天、霾、沙尘、
@@ -43,6 +45,7 @@ if __package__:
         is_time_in_window,
         is_valid_push_time,
         is_valid_umo,
+        is_legacy_public_host,
         normalize_api_host,
         parse_keywords,
         parse_push_time,
@@ -69,6 +72,7 @@ else:
         is_time_in_window,
         is_valid_push_time,
         is_valid_umo,
+        is_legacy_public_host,
         normalize_api_host,
         parse_keywords,
         parse_push_time,
@@ -90,7 +94,9 @@ ALERT_COMMANDS = ("天气预警", "预警", "weatheralert")
 
 # 定时推送允许的滞后补偿窗口（分钟），防止进程于 07:00 附近重启漏推，同时避免白天晚些时候误推。
 DAILY_CATCHUP_MINUTES = 30
-VALID_ALERT_MODES = ("auto", "v1", "v7")
+VALID_ALERT_MODES = ("v1", "auto")
+# 旧版 /v7/warning/now 已于 2026-10-01 停服，历史配置值统一回退到 v1。
+LEGACY_ALERT_MODES = ("v7", "warning", "warning_v7")
 
 HELP_TEXT = """和风天气通勤与预警助手
 /天气 [省 市 | 城市]      查询实时天气、未来3天预报与当前预警（留空查默认地区）
@@ -152,7 +158,7 @@ class RuntimeSettings:
     PLUGIN_NAME,
     "hexbkyoma",
     "和风天气查询、气象预警监控与每日早7点通勤恶劣天气私聊提醒",
-    "1.0.0",
+    "1.1.0",
 )
 class QWeatherPlugin(Star):
     """AstrBot 和风天气插件主类。"""
@@ -167,6 +173,8 @@ class QWeatherPlugin(Star):
     ) -> None:
         super().__init__(context)
         self.config: Any = config if config is not None else {}
+        # 必须在 _read_settings() 之前初始化，配置告警去重依赖该集合。
+        self._warned_time_keys: set[str] = set()
 
         settings = self._read_settings()
         self._client_signature = settings.client_signature
@@ -184,7 +192,6 @@ class QWeatherPlugin(Star):
         self._push_lock = asyncio.Lock()
         self._closing = False
         self._last_alert_poll_mono = 0.0
-        self._warned_time_keys: set[str] = set()
 
     async def initialize(self) -> None:
         """插件激活时启动后台定时推送与预警轮询任务。"""
@@ -208,6 +215,16 @@ class QWeatherPlugin(Star):
             settings.alert_poll_interval_minutes,
             len(targets),
         )
+        if not settings.api_host:
+            logger.warning(
+                "和风天气插件未配置专属 api_host：旧版公共域名已停止服务，"
+                "所有天气与预警请求都将失败，请前往控制台-设置获取专属 API Host。"
+            )
+        elif is_legacy_public_host(settings.api_host):
+            logger.warning(
+                "和风天气 api_host=%s 属于已停服的旧版公共域名，请更换为专属 API Host。",
+                settings.api_host,
+            )
 
     async def terminate(self) -> None:
         """插件卸载或重载时取消后台任务并释放 HTTP 连接池。"""
@@ -232,6 +249,23 @@ class QWeatherPlugin(Star):
             timeout=float(settings.request_timeout),
             cache_ttl_seconds=float(settings.api_cache_minutes * 60),
         )
+
+    def _config_missing_text(self) -> str:
+        """按缺失项返回可操作的配置提示文案。"""
+        settings = self._read_settings()
+        if not settings.api_key and not settings.api_host:
+            return (
+                "尚未配置和风天气 API Key 与专属 API Host，"
+                "请先在插件配置中填写 api_key 和 api_host。"
+            )
+        if not settings.api_key:
+            return "尚未配置和风天气 API Key，请先在插件配置中填写 api_key。"
+        if not settings.api_host:
+            return (
+                "尚未配置和风天气专属 API Host（形如 xxxxxx.qweatherapi.com）。"
+                "旧版公共域名已停止服务，请在插件配置中填写 api_host。"
+            )
+        return ""
 
     def _parse_hhmm_setting(
         self, key: str, default: tuple[int, int]
@@ -261,8 +295,21 @@ class QWeatherPlugin(Star):
         )
         qe_hour, qe_minute = self._parse_hhmm_setting("quiet_end_time", (7, 0))
 
-        raw_mode = as_text(self.config.get("alert_api_mode") or "auto").lower()
-        alert_mode = raw_mode if raw_mode in VALID_ALERT_MODES else "auto"
+        raw_mode = as_text(self.config.get("alert_api_mode") or "v1").lower()
+        if raw_mode in LEGACY_ALERT_MODES:
+            warn_sig = f"alert_api_mode:{raw_mode}"
+            if warn_sig not in self._warned_time_keys:
+                self._warned_time_keys.add(warn_sig)
+                logger.warning(
+                    "alert_api_mode=%s 对应的 /v7/warning/now 已于 2026-10-01 停服，"
+                    "已自动改用 Weather Alert v1。",
+                    raw_mode,
+                )
+            alert_mode = "v1"
+        elif raw_mode in VALID_ALERT_MODES:
+            alert_mode = raw_mode
+        else:
+            alert_mode = "auto"
 
         return RuntimeSettings(
             api_key=as_text(self.config.get("api_key")),
@@ -569,7 +616,7 @@ class QWeatherPlugin(Star):
         if not settings.enable_llm_tool:
             return "当前已禁用和风天气大模型工具，请使用 /天气 指令。"
         if not self.client.configured:
-            return "尚未配置和风天气 api_key，请先在插件设置中填写。"
+            return self._config_missing_text() or "尚未配置和风天气接口凭据。"
 
         prov = province.strip()
         city_name = city.strip()
@@ -600,7 +647,7 @@ class QWeatherPlugin(Star):
     ):
         if not self.client.configured:
             yield event.plain_result(
-                "尚未配置和风天气 API Key，请先在插件配置中填写 api_key（及专属 api_host）。"
+                self._config_missing_text() or "尚未配置和风天气接口凭据。"
             )
             return
 
@@ -635,7 +682,7 @@ class QWeatherPlugin(Star):
     ):
         if not self.client.configured:
             yield event.plain_result(
-                "尚未配置和风天气 API Key，请先在插件配置中填写 api_key。"
+                self._config_missing_text() or "尚未配置和风天气接口凭据。"
             )
             return
 
@@ -674,7 +721,7 @@ class QWeatherPlugin(Star):
             return
         if not self.client.configured:
             yield event.plain_result(
-                "尚未配置和风天气 API Key，请先在插件配置中填写 api_key。"
+                self._config_missing_text() or "尚未配置和风天气接口凭据。"
             )
             return
 
@@ -720,7 +767,9 @@ class QWeatherPlugin(Star):
         force: bool = False,
     ):
         if not self.client.configured:
-            yield event.plain_result("尚未配置和风天气 API Key。")
+            yield event.plain_result(
+                self._config_missing_text() or "尚未配置和风天气接口凭据。"
+            )
             return
 
         targets = self._collect_push_targets(settings)
@@ -795,10 +844,14 @@ class QWeatherPlugin(Star):
         default_region = (
             f"{settings.province} {settings.city}".strip() or "未配置"
         )
+        host_text = settings.api_host or "未配置"
+        if settings.api_host and is_legacy_public_host(settings.api_host):
+            host_text = f"{settings.api_host}（旧版公共域名已停服，请更换专属 API Host）"
         lines = [
             "和风天气插件状态",
             f"• API Key：{'已配置' if settings.api_key else '未配置'}",
-            f"• API Host：{self.client.weather_host}（Geo: {self.client.geo_host}）",
+            f"• API Host：{host_text}",
+            f"• 接口版本：GeoAPI v2 城市搜索 + Weather v1 实时/预报 + Weather Alert v1 预警",
             f"• 默认地区：{default_region}",
             f"• 每日推送：{'开启' if settings.daily_push_enabled else '关闭'}（{settings.daily_push_time_text} {settings.timezone_name}）",
             f"• 通勤过滤：{'开启（晴/阴/多云跳过，雨雪雹雾等提醒）' if settings.commute_filter_enabled else '关闭（每日必推）'}",
@@ -1120,7 +1173,7 @@ class QWeatherPlugin(Star):
                             target.province, target.city
                         )
                         daily_list = await self.client.get_weather_3d(
-                            location.id
+                            location
                         )
                         cached = (location, daily_list)
                         forecast_cache[region_key] = cached

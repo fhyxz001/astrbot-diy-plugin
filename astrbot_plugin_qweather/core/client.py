@@ -1,9 +1,28 @@
-"""和风天气异步 API 客户端。"""
+"""和风天气异步 API 客户端。
+
+对接和风天气 2026 版开发文档（https://dev.qweather.com/docs/api/）中的现行接口：
+
+- 城市搜索：``GET {api_host}/geo/v2/city/lookup``
+- 实时天气：``GET {api_host}/weather/v1/current/{latitude}/{longitude}``
+- 每日预报：``GET {api_host}/weather/v1/daily/{latitude}/{longitude}``
+- 实时预警：``GET {api_host}/weatheralert/v1/current/{latitude}/{longitude}``
+
+说明：
+
+- 自 2026 年起，旧版公共域名（``api.qweather.com`` / ``devapi.qweather.com`` /
+  ``geoapi.qweather.com``）已陆续停止服务，请求必须使用控制台分配的专属 API Host；
+  该 Host 同时承载 GeoAPI 与 Weather API。
+- 旧版 WebAPI v7 中的 ``/v7/warning/now`` 已于 2026-10-01 停服，
+  ``/v7/weather/now``、``/v7/weather/{days}`` 也已进入弃用周期（2027-06-01 停服），
+  因此本客户端统一改用 v1 接口。
+"""
 
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -14,16 +33,48 @@ from .models import (
     WeatherNow,
     WeatherReport,
 )
-from .utils import DEFAULT_API_HOST, DEFAULT_GEO_HOST, normalize_api_host
+from .utils import normalize_api_host
+
+GEO_LOOKUP_PATH = "/geo/v2/city/lookup"
+WEATHER_CURRENT_PATH = "/weather/v1/current"
+WEATHER_DAILY_PATH = "/weather/v1/daily"
+WEATHER_ALERT_PATH = "/weatheralert/v1/current"
+
+# 文档中简体中文的 API 代码为 zh-hans 或 zh，统一使用 zh。
+DEFAULT_LANG = "zh"
 
 _GEO_CACHE_TTL_SECONDS = 24 * 60 * 60
 _STATUS_ERROR_HINTS: dict[str, str] = {
     "400": "请求参数有误，请检查省市地区或配置格式。",
     "401": "API Key 认证失败，请检查和风天气 api_key 是否正确。",
     "402": "和风天气账户余额不足或已超过免费额度限制。",
-    "403": "无访问权限，请确认专属 api_host 与 API Key 所属项目匹配，或该接口在当前套餐内可用。",
-    "404": "未找到匹配的地区或天气数据，请核对省市名称。",
+    "403": "无访问权限：请确认 api_host 与 API Key 属于同一项目且额度有效，"
+    "旧版公共域名（api/devapi/geoapi.qweather.com）已停止服务，必须填写专属 API Host。",
+    "404": "接口路径或地区不存在，请检查 API Host 与省市名称。",
     "429": "和风天气请求频率超限（QPM），请稍后再试。",
+    "500": "和风天气服务端异常，请稍后重试。",
+}
+
+# 16 方位代码 -> 中文风向（v1 接口返回英文 compass 代码）。
+_COMPASS_LABELS: dict[str, str] = {
+    "n": "北风",
+    "nne": "东北风",
+    "ne": "东北风",
+    "ene": "东北风",
+    "e": "东风",
+    "ese": "东南风",
+    "se": "东南风",
+    "sse": "东南风",
+    "s": "南风",
+    "ssw": "西南风",
+    "sw": "西南风",
+    "wsw": "西南风",
+    "w": "西风",
+    "wnw": "西北风",
+    "nw": "西北风",
+    "nnw": "西北风",
+    "none": "无持续风向",
+    "vrb": "风向不定",
 }
 
 
@@ -41,6 +92,114 @@ class QWeatherError(Exception):
         self.message = message
         self.code = code
         self.status_code = status_code
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _fmt_num(value: Any, digits: int = 1) -> str:
+    """把接口返回的数值格式化为紧凑字符串（去掉无意义的尾随 0）。"""
+    if value is None or isinstance(value, bool):
+        return ""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value).strip()
+    text = f"{number:.{digits}f}"
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _fmt_percent(value: Any) -> str:
+    """v1 接口的湿度/云量为 0~1 小数，转换为百分比文本。"""
+    if value is None or isinstance(value, bool):
+        return ""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value).strip()
+    percent = number * 100 if 0.0 <= number <= 1.0 else number
+    return _fmt_num(percent, 0)
+
+
+def _fmt_km(value: Any) -> str:
+    """v1 接口能见度单位为米，统一转换为公里。"""
+    if value is None or isinstance(value, bool):
+        return ""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value).strip()
+    return _fmt_num(number / 1000.0, 1)
+
+
+def _to_local(raw: Any, tz_name: str) -> datetime | None:
+    """解析接口返回的 ISO 时间并转换为查询地点所在时区。"""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        try:
+            parsed = parsed.replace(tzinfo=ZoneInfo(tz_name))
+        except (ZoneInfoNotFoundError, ValueError):
+            return parsed
+    if tz_name:
+        try:
+            return parsed.astimezone(ZoneInfo(tz_name))
+        except (ZoneInfoNotFoundError, ValueError):
+            return parsed
+    return parsed.astimezone(timezone.utc)
+
+
+def _fmt_local_datetime(raw: Any, tz_name: str) -> str:
+    parsed = _to_local(raw, tz_name)
+    if parsed is None:
+        return str(raw or "").strip()
+    return parsed.strftime("%Y-%m-%d %H:%M")
+
+
+def _fmt_local_hm(raw: Any, tz_name: str) -> str:
+    parsed = _to_local(raw, tz_name)
+    if parsed is None:
+        return str(raw or "").strip()
+    return parsed.strftime("%H:%M")
+
+
+def _fmt_local_date(raw: Any, tz_name: str) -> str:
+    parsed = _to_local(raw, tz_name)
+    if parsed is None:
+        return str(raw or "").strip()[:10]
+    return parsed.strftime("%Y-%m-%d")
+
+
+def _wind_dir(wind: dict[str, Any]) -> str:
+    direction = _as_dict(wind.get("direction"))
+    compass = str(direction.get("compass") or "").strip().lower()
+    if compass:
+        return _COMPASS_LABELS.get(compass, compass)
+    degree = direction.get("degree")
+    if degree is None:
+        return ""
+    try:
+        angle = float(degree) % 360
+    except (TypeError, ValueError):
+        return str(degree).strip()
+    labels = ("北风", "东北风", "东风", "东南风", "南风", "西南风", "西风", "西北风")
+    return labels[int((angle + 22.5) // 45) % 8]
+
+
+def _wind_scale(wind: dict[str, Any]) -> str:
+    return _fmt_num(wind.get("scale"), 0)
 
 
 class QWeatherClient:
@@ -64,33 +223,21 @@ class QWeatherClient:
         self._geo_cache: dict[tuple[str, str], tuple[float, LocationInfo]] = {}
         self._now_cache: dict[str, tuple[float, WeatherNow]] = {}
         self._daily_cache: dict[str, tuple[float, list[WeatherDaily]]] = {}
-        self._alert_cache: dict[tuple[str, str], tuple[float, list[WeatherAlert]]] = {}
+        self._alert_cache: dict[str, tuple[float, list[WeatherAlert]]] = {}
 
     @property
     def configured(self) -> bool:
-        return bool(self.api_key)
+        """仅当 API Key 与专属 API Host 均已配置时才可发起请求。"""
+        return bool(self.api_key and self.api_host)
 
     @property
     def weather_host(self) -> str:
-        return self.api_host or DEFAULT_API_HOST
+        return self.api_host
 
     @property
     def geo_host(self) -> str:
-        # 专属域名（*.qweatherapi.com）同时承载 GeoAPI 与 Weather API；
-        # 仅在未配置专属域名回退 devapi 时使用 geoapi.qweather.com。
-        if self.api_host and self.api_host not in {
-            "devapi.qweather.com",
-            "api.qweather.com",
-        }:
-            return self.api_host
-        return DEFAULT_GEO_HOST
-
-    @property
-    def geo_lookup_path(self) -> str:
-        # 专属域名使用 /geo/v2/city/lookup；旧版公共域名 geoapi.qweather.com 使用 /v2/city/lookup。
-        if self.geo_host == DEFAULT_GEO_HOST:
-            return "/v2/city/lookup"
-        return "/geo/v2/city/lookup"
+        # 专属 Host 同时承载 GeoAPI 与 Weather API。
+        return self.api_host
 
     async def _ensure_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -120,7 +267,12 @@ class QWeatherClient:
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not self.api_key:
-            raise QWeatherError("尚未配置和风天气 api_key。")
+            raise QWeatherError("尚未配置和风天气 API Key。")
+        if not host:
+            raise QWeatherError(
+                "尚未配置和风天气专属 API Host（形如 xxxxxx.qweatherapi.com），"
+                "旧版公共域名已停止服务，请在控制台-设置中获取并填写 api_host。"
+            )
 
         url = f"https://{host}{path}"
         headers = {
@@ -146,19 +298,33 @@ class QWeatherClient:
         if response.status_code >= 400:
             err_code = str(response.status_code)
             detail = ""
+            title = ""
             if payload:
                 error_obj = payload.get("error")
                 if isinstance(error_obj, dict):
+                    # v1 接口错误体：application/problem+json
                     detail = str(
                         error_obj.get("detail") or error_obj.get("title") or ""
                     ).strip()
+                    title = str(error_obj.get("title") or "").strip()
+                    if error_obj.get("status"):
+                        err_code = str(error_obj.get("status"))
                 elif payload.get("code"):
                     err_code = str(payload.get("code"))
-            hint = _STATUS_ERROR_HINTS.get(err_code, "")
-            message = hint or detail or f"HTTP {response.status_code}"
-            if detail and hint and detail not in hint:
-                message = f"{hint}（{detail}）"
-            message = f"{message} [接口: {host}{path}, code={err_code}]"
+            hint = _STATUS_ERROR_HINTS.get(err_code, "") or _STATUS_ERROR_HINTS.get(
+                str(response.status_code), ""
+            )
+            message = hint or detail or title or f"HTTP {response.status_code}"
+            extras = [
+                item
+                for item in (title, detail)
+                if item and item not in message
+            ]
+            if extras:
+                message = f"{message}（{'；'.join(dict.fromkeys(extras))}）"
+            message = (
+                f"{message} [接口: {host}{path}, status={response.status_code}]"
+            )
             raise QWeatherError(
                 message,
                 code=err_code,
@@ -168,7 +334,8 @@ class QWeatherClient:
         if payload is None:
             raise QWeatherError(f"和风天气返回了非 JSON 响应 [接口: {host}{path}]。")
 
-        # v7 / geo v2 返回 "code": "200"；weatheralert v1 不含顶层 code 字段而是 metadata/alerts。
+        # v1 接口以 HTTP 状态码 + metadata 表达结果，不含顶层 code；
+        # 旧接口返回 "code": "200"，此处保留兼容处理。
         if "code" in payload and str(payload["code"]) != "200":
             code = str(payload["code"])
             hint = _STATUS_ERROR_HINTS.get(code, f"和风天气返回错误码：{code}")
@@ -241,7 +408,7 @@ class QWeatherClient:
         for idx, (adm_arg, loc_arg) in enumerate(attempts):
             params: dict[str, Any] = {
                 "location": loc_arg,
-                "lang": "zh",
+                "lang": DEFAULT_LANG,
                 "number": 10 if not adm_arg and prov else 5,
             }
             if adm_arg:
@@ -251,7 +418,7 @@ class QWeatherClient:
 
             try:
                 data = await self._request_json(
-                    self.geo_host, self.geo_lookup_path, params=params
+                    self.geo_host, GEO_LOOKUP_PATH, params=params
                 )
                 raw_locs = data.get("location")
                 if isinstance(raw_locs, list) and raw_locs:
@@ -262,7 +429,8 @@ class QWeatherClient:
                         break
             except QWeatherError as exc:
                 last_error = exc
-                if exc.code != "404" or idx == len(attempts) - 1:
+                # adm/地区名称可能让接口返回 400 或 404，继续尝试其余写法。
+                if exc.code not in {"400", "404"} or idx == len(attempts) - 1:
                     raise
 
         if not locations:
@@ -319,141 +487,9 @@ class QWeatherClient:
                 best_score = score
         return best
 
-    async def get_weather_now(
-        self, location_id: str, *, use_cache: bool = True
-    ) -> WeatherNow:
-        """获取实时天气 (/v7/weather/now)，支持短期缓存。"""
-        now_ts = time.monotonic()
-        if use_cache and self.cache_ttl_seconds > 0:
-            cached = self._now_cache.get(location_id)
-            if cached and cached[0] > now_ts:
-                return cached[1]
-
-        data = await self._request_json(
-            self.weather_host,
-            "/v7/weather/now",
-            params={"location": location_id, "lang": "zh"},
-        )
-        now = data.get("now")
-        if not isinstance(now, dict):
-            raise QWeatherError("实况天气响应格式异常。")
-        result = WeatherNow(
-            obs_time=str(now.get("obsTime") or ""),
-            temp=str(now.get("temp") or ""),
-            feels_like=str(now.get("feelsLike") or ""),
-            icon=str(now.get("icon") or ""),
-            text=str(now.get("text") or ""),
-            wind_dir=str(now.get("windDir") or ""),
-            wind_scale=str(now.get("windScale") or ""),
-            wind_speed=str(now.get("windSpeed") or ""),
-            humidity=str(now.get("humidity") or ""),
-            precip=str(now.get("precip") or ""),
-            vis=str(now.get("vis") or ""),
-            cloud=str(now.get("cloud") or ""),
-        )
-        if self.cache_ttl_seconds > 0:
-            self._now_cache[location_id] = (
-                now_ts + self.cache_ttl_seconds,
-                result,
-            )
-        return result
-
-    async def get_weather_3d(
-        self, location_id: str, *, use_cache: bool = True
-    ) -> list[WeatherDaily]:
-        """获取未来 3 天逐日天气预报 (/v7/weather/3d)，支持短期缓存。"""
-        now_ts = time.monotonic()
-        if use_cache and self.cache_ttl_seconds > 0:
-            cached = self._daily_cache.get(location_id)
-            if cached and cached[0] > now_ts:
-                return list(cached[1])
-
-        data = await self._request_json(
-            self.weather_host,
-            "/v7/weather/3d",
-            params={"location": location_id, "lang": "zh"},
-        )
-        raw_daily = data.get("daily")
-        if not isinstance(raw_daily, list):
-            raise QWeatherError("逐日天气预报响应格式异常。")
-        items: list[WeatherDaily] = []
-        for entry in raw_daily:
-            if not isinstance(entry, dict):
-                continue
-            items.append(
-                WeatherDaily(
-                    fx_date=str(entry.get("fxDate") or ""),
-                    temp_max=str(entry.get("tempMax") or ""),
-                    temp_min=str(entry.get("tempMin") or ""),
-                    icon_day=str(entry.get("iconDay") or ""),
-                    text_day=str(entry.get("textDay") or ""),
-                    icon_night=str(entry.get("iconNight") or ""),
-                    text_night=str(entry.get("textNight") or ""),
-                    wind_dir_day=str(entry.get("windDirDay") or ""),
-                    wind_scale_day=str(entry.get("windScaleDay") or ""),
-                    wind_dir_night=str(entry.get("windDirNight") or ""),
-                    wind_scale_night=str(entry.get("windScaleNight") or ""),
-                    humidity=str(entry.get("humidity") or ""),
-                    precip=str(entry.get("precip") or ""),
-                    vis=str(entry.get("vis") or ""),
-                    uv_index=str(entry.get("uvIndex") or ""),
-                    sunrise=str(entry.get("sunrise") or ""),
-                    sunset=str(entry.get("sunset") or ""),
-                )
-            )
-        if self.cache_ttl_seconds > 0:
-            self._daily_cache[location_id] = (
-                now_ts + self.cache_ttl_seconds,
-                list(items),
-            )
-        return items
-
-    async def get_alerts(
-        self,
-        location: LocationInfo,
-        *,
-        mode: str = "auto",
-        use_cache: bool = True,
-    ) -> list[WeatherAlert]:
-        """获取官方天气预警。支持新版 Weather Alert v1 与经典 Warning v7。"""
-        normalized_mode = (mode or "auto").strip().lower()
-        cache_key = (location.id, normalized_mode)
-        now_ts = time.monotonic()
-        if use_cache and self.cache_ttl_seconds > 0:
-            cached = self._alert_cache.get(cache_key)
-            if cached and cached[0] > now_ts:
-                return list(cached[1])
-
-        if normalized_mode == "v7":
-            alerts = await self._get_alerts_v7(location.id)
-        elif normalized_mode == "v1":
-            alerts = await self._get_alerts_v1(location)
-        else:
-            # auto 模式：优先新版 v1（若具备经纬度），在 400/403/404 时回退 v7
-            alerts = None
-            if location.lat and location.lon:
-                try:
-                    alerts = await self._get_alerts_v1(location)
-                except QWeatherError as exc:
-                    if exc.code not in {"400", "403", "404"} and exc.status_code not in {
-                        400,
-                        403,
-                        404,
-                    }:
-                        raise
-            if alerts is None:
-                alerts = await self._get_alerts_v7(location.id)
-
-        if self.cache_ttl_seconds > 0:
-            self._alert_cache[cache_key] = (
-                now_ts + self.cache_ttl_seconds,
-                list(alerts),
-            )
-        return alerts
-
     @staticmethod
     def _format_coord(raw: str) -> str:
-        """新版 WeatherAlert v1 建议经纬度保留 2 位小数。"""
+        """v1 接口的经纬度路径参数最多支持 2 位小数。"""
         text = (raw or "").strip()
         if not text:
             return ""
@@ -462,40 +498,209 @@ class QWeatherClient:
         except ValueError:
             return text
 
-    async def _get_alerts_v1(self, location: LocationInfo) -> list[WeatherAlert]:
+    def _require_coords(self, location: LocationInfo) -> tuple[str, str]:
         lat = self._format_coord(location.lat)
         lon = self._format_coord(location.lon)
         if not lat or not lon:
-            raise QWeatherError("缺少地区经纬度，无法调用新版天气预警接口。")
-        path = f"/weatheralert/v1/current/{lat}/{lon}"
+            raise QWeatherError(
+                "和风天气地区信息缺少经纬度，无法调用 v1 天气接口，请重新查询该地区。"
+            )
+        return lat, lon
+
+    def _coords_path(self, base: str, location: LocationInfo) -> str:
+        lat, lon = self._require_coords(location)
+        return f"{base}/{lat}/{lon}"
+
+    async def get_weather_now(
+        self, location: LocationInfo, *, use_cache: bool = True
+    ) -> WeatherNow:
+        """获取实时天气（/weather/v1/current/{lat}/{lon}），支持短期缓存。"""
+        cache_key = location.id or f"{location.lat},{location.lon}"
+        now_ts = time.monotonic()
+        if use_cache and self.cache_ttl_seconds > 0:
+            cached = self._now_cache.get(cache_key)
+            if cached and cached[0] > now_ts:
+                return cached[1]
+
         data = await self._request_json(
             self.weather_host,
-            path,
-            params={"localTime": "true", "lang": "zh-Hans"},
+            self._coords_path(WEATHER_CURRENT_PATH, location),
+            params={"localTime": "true", "lang": DEFAULT_LANG},
         )
-        raw_alerts = data.get("alerts")
+        result = self._parse_current(data, location.tz)
+        if self.cache_ttl_seconds > 0:
+            self._now_cache[cache_key] = (
+                now_ts + self.cache_ttl_seconds,
+                result,
+            )
+        return result
+
+    async def get_weather_3d(
+        self, location: LocationInfo, *, use_cache: bool = True
+    ) -> list[WeatherDaily]:
+        """获取未来 3 天逐日天气预报（/weather/v1/daily/{lat}/{lon}），支持短期缓存。"""
+        cache_key = location.id or f"{location.lat},{location.lon}"
+        now_ts = time.monotonic()
+        if use_cache and self.cache_ttl_seconds > 0:
+            cached = self._daily_cache.get(cache_key)
+            if cached and cached[0] > now_ts:
+                return list(cached[1])
+
+        data = await self._request_json(
+            self.weather_host,
+            self._coords_path(WEATHER_DAILY_PATH, location),
+            params={
+                "days": 3,
+                "localTime": "true",
+                "lang": DEFAULT_LANG,
+            },
+        )
+        items = self._parse_daily(data, location.tz)
+        if self.cache_ttl_seconds > 0:
+            self._daily_cache[cache_key] = (
+                now_ts + self.cache_ttl_seconds,
+                list(items),
+            )
+        return items
+
+    @classmethod
+    def _parse_current(cls, payload: dict[str, Any], tz_name: str) -> WeatherNow:
+        if "temperature" not in payload and "condition" not in payload:
+            raise QWeatherError("实况天气响应格式异常。")
+        condition = _as_dict(payload.get("condition"))
+        temperature = _as_dict(payload.get("temperature"))
+        feels_like = _as_dict(payload.get("feelsLike"))
+        wind = _as_dict(payload.get("wind"))
+        speed = _as_dict(wind.get("speed"))
+        precipitation = _as_dict(payload.get("precipitation"))
+        amount = _as_dict(precipitation.get("amount"))
+        visibility = _as_dict(payload.get("visibility"))
+        return WeatherNow(
+            obs_time=_fmt_local_datetime(payload.get("validTime"), tz_name),
+            temp=_fmt_num(temperature.get("value")),
+            feels_like=_fmt_num(feels_like.get("value")),
+            icon=str(condition.get("code") or "").strip(),
+            text=str(condition.get("text") or "").strip(),
+            wind_dir=_wind_dir(wind),
+            wind_scale=_wind_scale(wind),
+            wind_speed=_fmt_num(speed.get("value")),
+            humidity=_fmt_percent(payload.get("humidity")),
+            precip=_fmt_num(amount.get("value")),
+            vis=_fmt_km(visibility.get("value")),
+            cloud=_fmt_percent(payload.get("cloudCover")),
+        )
+
+    @classmethod
+    def _parse_daily(
+        cls, payload: dict[str, Any], tz_name: str
+    ) -> list[WeatherDaily]:
+        raw_days = payload.get("days")
+        if not isinstance(raw_days, list):
+            raise QWeatherError("逐日天气预报响应格式异常。")
+        items: list[WeatherDaily] = []
+        for entry in raw_days:
+            if not isinstance(entry, dict):
+                continue
+            daytime = _as_dict(entry.get("daytime"))
+            nighttime = _as_dict(entry.get("nighttime"))
+            astro = _as_dict(entry.get("astro"))
+            day_condition = _as_dict(daytime.get("condition"))
+            night_condition = _as_dict(nighttime.get("condition"))
+            day_wind = _as_dict(daytime.get("wind"))
+            night_wind = _as_dict(nighttime.get("wind"))
+            day_precip = _as_dict(_as_dict(daytime.get("precipitation")).get("amount"))
+            temp_max = _as_dict(entry.get("temperatureMax")) or _as_dict(
+                daytime.get("temperatureMax")
+            )
+            temp_min = _as_dict(entry.get("temperatureMin")) or _as_dict(
+                daytime.get("temperatureMin")
+            )
+            items.append(
+                WeatherDaily(
+                    fx_date=_fmt_local_date(entry.get("forecastStartTime"), tz_name),
+                    temp_max=_fmt_num(temp_max.get("value")),
+                    temp_min=_fmt_num(temp_min.get("value")),
+                    icon_day=str(day_condition.get("code") or "").strip(),
+                    text_day=str(day_condition.get("text") or "").strip(),
+                    icon_night=str(night_condition.get("code") or "").strip(),
+                    text_night=str(night_condition.get("text") or "").strip(),
+                    wind_dir_day=_wind_dir(day_wind),
+                    wind_scale_day=_wind_scale(day_wind),
+                    wind_dir_night=_wind_dir(night_wind),
+                    wind_scale_night=_wind_scale(night_wind),
+                    humidity=_fmt_percent(daytime.get("humidity")),
+                    precip=_fmt_num(day_precip.get("value")),
+                    # v1 每日预报不再返回能见度，留空由格式化层跳过。
+                    vis="",
+                    uv_index=_fmt_num(entry.get("uvIndexMax"), 0),
+                    sunrise=_fmt_local_hm(astro.get("sunrise"), tz_name),
+                    sunset=_fmt_local_hm(astro.get("sunset"), tz_name),
+                )
+            )
+        return items
+
+    async def get_alerts(
+        self,
+        location: LocationInfo,
+        *,
+        mode: str = "v1",
+        use_cache: bool = True,
+    ) -> list[WeatherAlert]:
+        """获取官方天气预警（Weather Alert v1）。
+
+        ``mode`` 仅为兼容旧配置保留：旧版 ``/v7/warning/now`` 已于 2026-10-01 停服，
+        无论传入何种模式都只会调用 v1 接口。
+        """
+        cache_key = location.id or f"{location.lat},{location.lon}"
+        now_ts = time.monotonic()
+        if use_cache and self.cache_ttl_seconds > 0:
+            cached = self._alert_cache.get(cache_key)
+            if cached and cached[0] > now_ts:
+                return list(cached[1])
+
+        data = await self._request_json(
+            self.weather_host,
+            self._coords_path(WEATHER_ALERT_PATH, location),
+            params={"localTime": "true", "lang": DEFAULT_LANG},
+        )
+        alerts = self._parse_alerts(data)
+
+        if self.cache_ttl_seconds > 0:
+            self._alert_cache[cache_key] = (
+                now_ts + self.cache_ttl_seconds,
+                list(alerts),
+            )
+        return alerts
+
+    @classmethod
+    def _parse_alerts(cls, payload: dict[str, Any]) -> list[WeatherAlert]:
+        raw_alerts = payload.get("alerts")
         if not isinstance(raw_alerts, list):
             return []
         alerts: list[WeatherAlert] = []
+        seen_ids: set[str] = set()
         for entry in raw_alerts:
             if not isinstance(entry, dict):
                 continue
-            event_type_obj = entry.get("eventType")
-            event_type = ""
-            if isinstance(event_type_obj, dict):
-                event_type = str(event_type_obj.get("name") or "").strip()
-            color_obj = entry.get("color")
-            color = ""
-            if isinstance(color_obj, dict):
-                color = str(color_obj.get("code") or "").strip()
+            message_type = _as_dict(entry.get("messageType"))
+            # cancel 表示“取消此前预警”，不属于需要展示/推送的生效预警。
+            if str(message_type.get("code") or "").strip().lower() == "cancel":
+                continue
+            event_type_obj = _as_dict(entry.get("eventType"))
+            color_obj = _as_dict(entry.get("color"))
+            alert_id = str(entry.get("id") or "").strip()
+            if alert_id:
+                if alert_id in seen_ids:
+                    continue
+                seen_ids.add(alert_id)
             alerts.append(
                 WeatherAlert(
-                    alert_id=str(entry.get("id") or "").strip(),
+                    alert_id=alert_id,
                     title=str(entry.get("headline") or "").strip(),
                     sender=str(entry.get("senderName") or "").strip(),
-                    event_type=event_type,
+                    event_type=str(event_type_obj.get("name") or "").strip(),
                     severity=str(entry.get("severity") or "").strip(),
-                    color=color,
+                    color=str(color_obj.get("code") or "").strip(),
                     issued_time=str(entry.get("issuedTime") or "").strip(),
                     effective_time=str(entry.get("effectiveTime") or "").strip(),
                     expire_time=str(entry.get("expireTime") or "").strip(),
@@ -505,52 +710,20 @@ class QWeatherClient:
             )
         return alerts
 
-    async def _get_alerts_v7(self, location_id: str) -> list[WeatherAlert]:
-        data = await self._request_json(
-            self.weather_host,
-            "/v7/warning/now",
-            params={"location": location_id, "lang": "zh"},
-        )
-        raw_warnings = data.get("warning")
-        if not isinstance(raw_warnings, list):
-            return []
-        alerts: list[WeatherAlert] = []
-        for entry in raw_warnings:
-            if not isinstance(entry, dict):
-                continue
-            alerts.append(
-                WeatherAlert(
-                    alert_id=str(entry.get("id") or "").strip(),
-                    title=str(entry.get("title") or "").strip(),
-                    sender=str(entry.get("sender") or "").strip(),
-                    event_type=str(entry.get("typeName") or "").strip(),
-                    severity=str(entry.get("severity") or "").strip(),
-                    color=str(
-                        entry.get("level") or entry.get("severityColor") or ""
-                    ).strip(),
-                    issued_time=str(entry.get("pubTime") or "").strip(),
-                    effective_time=str(entry.get("startTime") or "").strip(),
-                    expire_time=str(entry.get("endTime") or "").strip(),
-                    description=str(entry.get("text") or "").strip(),
-                    instruction="",
-                )
-            )
-        return alerts
-
     async def fetch_weather_report(
         self,
         province: str = "",
         city: str = "",
         *,
-        alert_mode: str = "auto",
+        alert_mode: str = "v1",
         include_alerts: bool = True,
     ) -> WeatherReport:
         """获取指定地区的完整天气报告（位置解析 + 实时 + 3日预报 + 预警）。"""
         import asyncio
 
         location = await self.lookup_city(province, city)
-        now_task = self.get_weather_now(location.id)
-        daily_task = self.get_weather_3d(location.id)
+        now_task = self.get_weather_now(location)
+        daily_task = self.get_weather_3d(location)
 
         if include_alerts:
             now_res, daily_res, alert_res = await asyncio.gather(

@@ -151,6 +151,19 @@ def assess_commute_weather(
     )
 
 
+def _format_metrics(parts: list[str]) -> str:
+    """拼接非空的指标片段，避免 v1 接口缺少字段时出现 “km/级” 等残句。"""
+    return " | ".join(part for part in parts if part)
+
+
+def _format_wind(direction: str, scale: str) -> str:
+    direction = (direction or "").strip()
+    scale = (scale or "").strip()
+    if direction and scale:
+        return f"{direction} {scale}级"
+    return direction or (f"{scale}级" if scale else "")
+
+
 def _format_alert_badge(alert: WeatherAlert) -> str:
     color = _COLOR_LABELS.get(alert.color.lower(), alert.color)
     severity = _SEVERITY_LABELS.get(alert.severity.lower(), alert.severity)
@@ -163,10 +176,18 @@ def _format_day_weather(day: WeatherDaily) -> str:
         weather_desc = day.text_day or day.text_night or "未知"
     else:
         weather_desc = f"{day.text_day}转{day.text_night}"
-    return (
-        f"• {day.fx_date}：{weather_desc}，{day.temp_min}~{day.temp_max}°C，"
-        f"{day.wind_dir_day} {day.wind_scale_day}级"
+    temps = (
+        f"{day.temp_min}~{day.temp_max}°C"
+        if day.temp_min and day.temp_max
+        else ""
     )
+    details = [
+        part
+        for part in (temps, _format_wind(day.wind_dir_day, day.wind_scale_day))
+        if part
+    ]
+    suffix = f"，{'，'.join(details)}" if details else ""
+    return f"• {day.fx_date}：{weather_desc}{suffix}"
 
 
 def format_weather_query(report: WeatherReport) -> str:
@@ -178,10 +199,15 @@ def format_weather_query(report: WeatherReport) -> str:
         lines.append(
             f"当前实况：{now.text} {now.temp}°C（体感 {now.feels_like}°C）"
         )
-        lines.append(
-            f"风向风力：{now.wind_dir} {now.wind_scale}级 | "
-            f"湿度：{now.humidity}% | 能见度：{now.vis}km"
-        )
+        wind = _format_wind(now.wind_dir, now.wind_scale)
+        metrics = [
+            f"风向风力：{wind}" if wind else "",
+            f"湿度：{now.humidity}%" if now.humidity else "",
+            f"能见度：{now.vis}km" if now.vis else "",
+        ]
+        metrics_line = _format_metrics(metrics)
+        if metrics_line:
+            lines.append(metrics_line)
         if now.obs_time:
             lines.append(f"观测时间：{now.obs_time}")
 
@@ -263,19 +289,29 @@ def format_daily_commute_push(
             cond = today.text_day or today.text_night or "未知"
         else:
             cond = f"{today.text_day}转{today.text_night}"
-        lines.append(
-            f"今日预报：{cond}，气温 {today.temp_min}~{today.temp_max}°C"
+        temps = (
+            f"，气温 {today.temp_min}~{today.temp_max}°C"
+            if today.temp_min and today.temp_max
+            else ""
         )
-        lines.append(
-            f"风力湿度：{today.wind_dir_day} {today.wind_scale_day}级 | "
-            f"湿度 {today.humidity}% | 降水量 {today.precip}mm | 能见度 {today.vis}km"
-        )
+        lines.append(f"今日预报：{cond}{temps}")
+        wind = _format_wind(today.wind_dir_day, today.wind_scale_day)
+        metrics = [
+            f"风力湿度：{wind}" if wind else "",
+            f"湿度 {today.humidity}%" if today.humidity else "",
+            f"降水量 {today.precip}mm" if today.precip else "",
+            f"能见度 {today.vis}km" if today.vis else "",
+        ]
+        metrics_line = _format_metrics(metrics)
+        if metrics_line:
+            lines.append(metrics_line)
 
     if report.now is not None:
         now = report.now
+        wind = _format_wind(now.wind_dir, now.wind_scale)
+        extra = f"，{wind}" if wind else ""
         lines.append(
-            f"当前实况：{now.text} {now.temp}°C（体感 {now.feels_like}°C，"
-            f"{now.wind_dir} {now.wind_scale}级）"
+            f"当前实况：{now.text} {now.temp}°C（体感 {now.feels_like}°C{extra}）"
         )
 
     if report.alerts:
@@ -313,13 +349,22 @@ def format_evening_next_day_push(
     ]
     if reasons:
         lines.append(f"关注原因：{'、'.join(reasons)}")
-    lines.append(
-        f"明日预报：{cond}，气温 {target_day.temp_min}~{target_day.temp_max}°C"
+    temps = (
+        f"，气温 {target_day.temp_min}~{target_day.temp_max}°C"
+        if target_day.temp_min and target_day.temp_max
+        else ""
     )
-    lines.append(
-        f"风力湿度：{target_day.wind_dir_day} {target_day.wind_scale_day}级 | "
-        f"湿度 {target_day.humidity}% | 降水量 {target_day.precip}mm | 能见度 {target_day.vis}km"
-    )
+    lines.append(f"明日预报：{cond}{temps}")
+    wind = _format_wind(target_day.wind_dir_day, target_day.wind_scale_day)
+    metrics = [
+        f"风力湿度：{wind}" if wind else "",
+        f"湿度 {target_day.humidity}%" if target_day.humidity else "",
+        f"降水量 {target_day.precip}mm" if target_day.precip else "",
+        f"能见度 {target_day.vis}km" if target_day.vis else "",
+    ]
+    metrics_line = _format_metrics(metrics)
+    if metrics_line:
+        lines.append(metrics_line)
     if assessment.summary_tip:
         lines.append("")
         lines.append(f"💡 提前准备：{assessment.summary_tip}")
