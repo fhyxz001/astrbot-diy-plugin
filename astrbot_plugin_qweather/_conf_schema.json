@@ -1,17 +1,10 @@
 {
-  "api_key": {
-    "description": "和风天气 API Key",
+  "amap_key": {
+    "description": "高德 Web 服务 Key",
     "type": "string",
     "default": "",
     "obvious_hint": true,
-    "hint": "在和风天气控制台「项目管理 -> 凭据」创建 API KEY，将通过 X-QW-Api-Key 请求头发送。"
-  },
-  "api_host": {
-    "description": "和风天气专属 API Host",
-    "type": "string",
-    "default": "",
-    "obvious_hint": true,
-    "hint": "必填。填写和风天气控制台「设置」中分配的独立域名，例如 xxxxxx.qweatherapi.com（无需 https://）。旧版公共域名 devapi/api/geoapi.qweather.com 已停止服务，不可再使用。"
+    "hint": "在高德开放平台「应用管理 → 我的应用 → 添加 Key」创建，服务平台必须选择「Web服务」。插件通过 key 查询参数调用天气与地理编码接口。"
   },
   "province": {
     "description": "默认省份 / 直辖市",
@@ -25,7 +18,7 @@
     "type": "string",
     "default": "",
     "obvious_hint": true,
-    "hint": "例如：深圳市、杭州市、朝阳区。未在指令中指定地区时，查询天气、预警及每日自动推送均使用此地区。"
+    "hint": "例如：深圳市、杭州市、朝阳区。未在指令中指定地区时，查询天气及每日自动推送均使用此地区。"
   },
   "bind_umo": {
     "description": "接收私聊推送的 UMO",
@@ -57,7 +50,7 @@
     "description": "仅影响通勤天气时推送",
     "type": "bool",
     "default": true,
-    "hint": "开启后：晴天、多云、阴天等平稳天气不推送；仅在雨天、雪天、冰雹、雾天、霾、沙尘、强风或存在气象预警等影响通勤时主动私聊提醒。关闭后每天定时必推。"
+    "hint": "开启后：晴天、多云、阴天等平稳天气不推送；仅在雨天、雪天、冰雹、雾天、霾、沙尘、强风等影响通勤时主动私聊提醒。关闭后每天定时必推。"
   },
   "commute_weather_keywords": {
     "description": "影响通勤天气关键词",
@@ -78,7 +71,7 @@
       "冰粒",
       "冻"
     ],
-    "hint": "当日白天/夜间预报或实况天气描述命中任一关键词（或和风天气图标码属于雨雪雾霾沙尘范围 300~599）时触发通勤提醒。"
+    "hint": "当日白天/夜间预报或实况天气描述命中任一关键词时触发通勤提醒。"
   },
   "commute_wind_scale_threshold": {
     "description": "触发通勤提醒的风力阈值（级）",
@@ -91,45 +84,14 @@
     },
     "hint": "当日白天或夜间最大风力达到此级别及以上时视为影响通勤；设为 0 表示不按风力触发。"
   },
-  "alert_push_enabled": {
-    "description": "开启天气预警主动推送",
-    "type": "bool",
-    "default": true,
-    "hint": "定时轮询配置地区的官方气象灾害预警，发现新预警时立即私聊推送（同一预警自动去重，不重复刷屏）。"
-  },
-  "alert_poll_interval": {
-    "description": "天气预警轮询间隔（分钟）",
-    "type": "int",
-    "default": 30,
-    "slider": {
-      "min": 5,
-      "max": 360,
-      "step": 5
-    },
-    "hint": "每隔多少分钟检查一次天气预警，默认 30 分钟。"
-  },
-  "alert_api_mode": {
-    "description": "天气预警接口模式",
-    "type": "string",
-    "default": "v1",
-    "options": [
-      "v1",
-      "auto"
-    ],
-    "labels": [
-      "Weather Alert v1（推荐，/weatheralert/v1/current）",
-      "自动（始终使用 v1，兼容旧配置）"
-    ],
-    "hint": "和风天气旧版 /v7/warning/now 已于 2026-10-01 停止服务，插件仅使用新版 Weather Alert v1；历史配置中的 v7 会自动回退为 v1。"
-  },
   "evening_forecast_enabled": {
-    "description": "开启晚间次日天气预警",
+    "description": "开启晚间次日天气提醒",
     "type": "bool",
     "default": true,
     "hint": "晚上提前检测第二天是否存在雨、雪、冰雹、雾、强风等影响通勤天气，命中时提前发送一次私聊提醒（同一天绝不重复推送）。"
   },
   "evening_forecast_start_time": {
-    "description": "晚间次日预警开始时间",
+    "description": "晚间次日提醒开始时间",
     "type": "string",
     "default": "18:00",
     "hint": "24 小时制 HH:MM，默认 18:00。从该时间起至免打扰开始时间前检测次日天气。"
@@ -138,7 +100,7 @@
     "description": "开启凌晨免打扰（禁止主动推送）",
     "type": "bool",
     "default": true,
-    "hint": "开启后，在免打扰时段内（默认 02:00~07:00）严禁任何主动私聊推送（含定时播报、官方预警与次日预警）。"
+    "hint": "开启后，在免打扰时段内（默认 02:00~07:00）严禁任何主动私聊推送（含定时播报与次日提醒）。"
   },
   "quiet_start_time": {
     "description": "免打扰开始时间",
@@ -161,7 +123,7 @@
       "max": 60,
       "step": 1
     },
-    "hint": "同一地区在缓存有效期内复用已拉取的天气与预警数据，减少接口调用次数；0 表示不缓存。"
+    "hint": "同一地区在缓存有效期内复用已拉取的天气数据，减少接口调用次数；0 表示不缓存。"
   },
   "extra_targets": {
     "description": "额外推送目标（可选）",
@@ -171,7 +133,7 @@
     "templates": {
       "target": {
         "name": "地区推送目标",
-        "hint": "配置一个需要定时提醒与预警监控的地区及私聊 UMO。",
+        "hint": "配置一个需要定时提醒的地区及私聊 UMO。",
         "display_item": "city",
         "items": {
           "province": {
@@ -217,6 +179,6 @@
     "description": "允许大模型自动查询天气",
     "type": "bool",
     "default": true,
-    "hint": "开启后，在日常对话中询问某地天气或预警时，大模型可自动调用和风天气接口回答。"
+    "hint": "开启后，在日常对话中询问某地天气时，大模型可自动调用高德天气接口回答。"
   }
 }

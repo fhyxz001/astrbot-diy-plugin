@@ -16,7 +16,6 @@ from core.commute import (  # noqa: E402
 )
 from core.models import (  # noqa: E402
     LocationInfo,
-    WeatherAlert,
     WeatherDaily,
     WeatherNow,
     WeatherReport,
@@ -26,57 +25,42 @@ from core.models import (  # noqa: E402
 def _make_report(
     *,
     now_text: str = "晴",
-    now_icon: str = "100",
     now_wind: str = "2",
     day_text: str = "晴",
-    day_icon: str = "100",
     night_text: str = "多云",
-    night_icon: str = "101",
     day_wind: str = "3",
     night_wind: str = "2",
-    alerts: list[WeatherAlert] | None = None,
 ) -> WeatherReport:
     return WeatherReport(
         location=LocationInfo(
-            id="101210101",
-            name="杭州",
+            id="330100",
+            name="杭州市",
             adm1="浙江省",
-            adm2="杭州",
+            adm2="杭州市",
             lat="30.28",
             lon="120.15",
         ),
         now=WeatherNow(
-            obs_time="2026-12-09T07:00+08:00",
-            temp="10",
-            feels_like="9",
-            icon=now_icon,
+            obs_time="2026-12-09 07:00:00",
             text=now_text,
+            temp="10",
             wind_dir="北风",
             wind_scale=now_wind,
-            wind_speed="12",
             humidity="65",
-            precip="0.0",
-            vis="15",
         ),
         daily=[
             WeatherDaily(
                 fx_date="2026-12-09",
                 temp_max="15",
                 temp_min="7",
-                icon_day=day_icon,
                 text_day=day_text,
-                icon_night=night_icon,
                 text_night=night_text,
                 wind_dir_day="北风",
                 wind_scale_day=day_wind,
                 wind_dir_night="东北风",
                 wind_scale_night=night_wind,
-                humidity="60",
-                precip="0.0",
-                vis="15",
             )
         ],
-        alerts=alerts or [],
     )
 
 
@@ -134,37 +118,25 @@ class CommuteTests(unittest.TestCase):
             self.assertIn("今日通勤天气提醒", msg)
             self.assertIn("出行建议", msg)
 
-    def test_strong_wind_and_alert_trigger_push(self) -> None:
-        wind_report = _make_report(day_wind="5-7")
-        wind_res = assess_commute_weather(
-            wind_report,
+    def test_strong_wind_triggers_push(self) -> None:
+        report = _make_report(day_wind="5-7")
+        res = assess_commute_weather(
+            report,
             filter_enabled=True,
             keywords=DEFAULT_COMMUTE_KEYWORDS,
             wind_threshold=6,
         )
-        self.assertTrue(wind_res.should_push)
-        self.assertTrue(any("风力" in r for r in wind_res.reasons))
+        self.assertTrue(res.should_push)
+        self.assertTrue(any("风力" in r for r in res.reasons))
 
-        alert_report = _make_report(
-            alerts=[
-                WeatherAlert(
-                    alert_id="a1",
-                    title="杭州市气象台发布道路结冰黄色预警",
-                    event_type="道路结冰",
-                    severity="moderate",
-                    color="yellow",
-                )
-            ]
-        )
-        alert_res = assess_commute_weather(
-            alert_report,
-            filter_enabled=True,
-            keywords=DEFAULT_COMMUTE_KEYWORDS,
-            wind_threshold=6,
-        )
-        self.assertTrue(alert_res.should_push)
-        query_msg = format_weather_query(alert_report)
-        self.assertIn("道路结冰黄色预警", query_msg)
+    def test_query_text_has_no_alert_section(self) -> None:
+        report = _make_report(now_text="晴", day_text="晴", night_text="多云")
+        msg = format_weather_query(report)
+        self.assertIn("杭州市", msg)
+        self.assertIn("当前实况", msg)
+        self.assertIn("未来 3 天预报", msg)
+        self.assertNotIn("预警", msg)
+        self.assertNotIn("能见度：km", msg)
 
 
 if __name__ == "__main__":

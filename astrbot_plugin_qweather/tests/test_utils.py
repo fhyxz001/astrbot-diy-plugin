@@ -14,23 +14,19 @@ from core.utils import (  # noqa: E402
     is_valid_push_time,
     is_valid_umo,
     max_wind_scale,
-    normalize_api_host,
+    normalize_wind_dir,
     parse_push_time,
     parse_region_query,
 )
 
 
 class UtilsTests(unittest.TestCase):
-    def test_normalize_api_host(self) -> None:
-        self.assertEqual(
-            normalize_api_host("https://abc123.qweatherapi.com/v7"),
-            "abc123.qweatherapi.com",
-        )
-        self.assertEqual(
-            normalize_api_host("  http://devapi.qweather.com/  "),
-            "devapi.qweather.com",
-        )
-        self.assertEqual(normalize_api_host(""), "")
+    def test_normalize_wind_dir(self) -> None:
+        self.assertEqual(normalize_wind_dir("东南"), "东南风")
+        self.assertEqual(normalize_wind_dir("北风"), "北风")
+        self.assertEqual(normalize_wind_dir("无持续风向"), "无持续风向")
+        self.assertEqual(normalize_wind_dir("≤3"), "")
+        self.assertEqual(normalize_wind_dir(""), "")
 
     def test_parse_region_query(self) -> None:
         self.assertEqual(

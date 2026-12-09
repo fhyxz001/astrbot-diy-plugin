@@ -7,14 +7,8 @@ from datetime import timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-# 旧版公共域名自 2026 年起已陆续停止服务，仅用于提示用户更换为专属 API Host。
-LEGACY_PUBLIC_HOSTS: frozenset[str] = frozenset(
-    {
-        "api.qweather.com",
-        "devapi.qweather.com",
-        "geoapi.qweather.com",
-    }
-)
+# 高德 Web 服务固定域名（可被配置覆盖，便于自建代理）。
+DEFAULT_AMAP_HOST = "restapi.amap.com"
 
 # 常见省级行政区前缀，用于拆分如“广东省深圳市”“浙江杭州”“北京市朝阳区”等连写输入。
 PROVINCE_PREFIXES: tuple[str, ...] = (
@@ -148,19 +142,38 @@ def parse_keywords(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
     return cleaned
 
 
-def normalize_api_host(raw: str) -> str:
-    """规范化和风天气 API Host，去除协议头与路径。"""
-    text = (raw or "").strip()
+def normalize_wind_dir(raw: Any) -> str:
+    """把高德返回的风向（如“南”“东南”“无持续风向”）格式化为中文风向。"""
+    text = as_text(raw)
     if not text:
         return ""
-    text = re.sub(r"^https?://", "", text, flags=re.IGNORECASE)
-    text = text.split("/", 1)[0].strip()
+    # 高德个别城市会用风力值占位（如“≤3”），此时不展示风向。
+    if any(ch.isdigit() for ch in text):
+        return ""
+    if text in {"无持续风向", "无风", "微风", "静风"}:
+        return text
+    if text.endswith("风"):
+        return text
+    if text in {
+        "东",
+        "南",
+        "西",
+        "北",
+        "东南",
+        "东北",
+        "西南",
+        "西北",
+        "东偏南",
+        "东偏北",
+        "南偏东",
+        "南偏西",
+        "西偏南",
+        "西偏北",
+        "北偏东",
+        "北偏西",
+    }:
+        return f"{text}风"
     return text
-
-
-def is_legacy_public_host(host: str) -> bool:
-    """判断是否为已停止服务的旧版公共 API 域名。"""
-    return (host or "").strip().lower() in LEGACY_PUBLIC_HOSTS
 
 
 def is_valid_umo(umo: str) -> bool:

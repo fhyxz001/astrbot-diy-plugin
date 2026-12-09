@@ -1,10 +1,10 @@
-"""通勤天气判定与消息格式化。"""
+"""通勤天气判定与消息格式化（高德天气数据）。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .models import LocationInfo, WeatherAlert, WeatherDaily, WeatherReport
+from .models import LocationInfo, WeatherDaily, WeatherReport
 from .utils import max_wind_scale
 
 DEFAULT_COMMUTE_KEYWORDS: tuple[str, ...] = (
@@ -24,22 +24,6 @@ DEFAULT_COMMUTE_KEYWORDS: tuple[str, ...] = (
     "冻",
 )
 
-_SEVERITY_LABELS: dict[str, str] = {
-    "extreme": "极端",
-    "severe": "严重",
-    "moderate": "较重",
-    "minor": "一般",
-    "unknown": "未知",
-}
-
-_COLOR_LABELS: dict[str, str] = {
-    "red": "红色",
-    "orange": "橙色",
-    "yellow": "黄色",
-    "blue": "蓝色",
-    "white": "白色",
-}
-
 
 @dataclass(frozen=True)
 class CommuteAssessment:
@@ -58,7 +42,7 @@ def _matches_adverse_weather(
     if cleaned_text and keywords:
         if any(kw in cleaned_text for kw in keywords):
             return True
-    # 仅在缺少可读天气文本时回退和风图标码区间（300-499 雨雪、500-515 雾霾沙尘）。
+    # 仅在缺少可读天气文本时回退图标码区间（300-499 雨雪、500-515 雾霾沙尘）。
     if not cleaned_text and icon_code.isdigit():
         code = int(icon_code)
         if 300 <= code <= 515:
@@ -66,9 +50,7 @@ def _matches_adverse_weather(
     return False
 
 
-def _build_commute_tip(
-    reasons: list[str], *, has_adverse: bool
-) -> str:
+def _build_commute_tip(reasons: list[str], *, has_adverse: bool) -> str:
     """根据影响通勤的原因生成简短实用的出行建议。"""
     if not has_adverse:
         return "今日天气平稳，祝出行通勤顺利。"
@@ -85,8 +67,6 @@ def _build_commute_tip(
         tips.append("能见度或空气质量可能下降，请注意交通安全并做好防护")
     if "风力" in joined:
         tips.append("风力较大，注意防风并留意高空坠物")
-    if "预警" in joined:
-        tips.append("请留意最新气象预警信息并关注交通动态")
 
     if not tips:
         return "今日天气可能影响通勤，请注意出行安全并适当预留时间。"
@@ -104,8 +84,8 @@ def assess_commute_weather(
 
     当 ``filter_enabled`` 为 True 时：
     - 仅晴天、阴天、多云等平稳天气不触发推送；
-    - 当实况、今日白天/夜间预报命中雨/雪/雹/雾等关键词，或风力达到阈值，
-      或存在生效中的气象预警时，才判定为需要推送。
+    - 当实况、今日白天/夜间预报命中雨/雪/雹/雾等关键词，或风力达到阈值时，
+      才判定为需要推送。
     """
     reasons: list[str] = []
     today: WeatherDaily | None = report.daily[0] if report.daily else None
@@ -134,13 +114,6 @@ def assess_commute_weather(
         if peak_wind >= wind_threshold:
             reasons.append(f"风力较大（最高 {peak_wind} 级）")
 
-    if report.alerts:
-        alert_names = "、".join(
-            a.event_type or a.title for a in report.alerts[:2] if (a.event_type or a.title)
-        )
-        suffix = f"：{alert_names}" if alert_names else ""
-        reasons.append(f"生效气象预警 {len(report.alerts)} 条{suffix}")
-
     has_adverse = bool(reasons)
     should_push = True if not filter_enabled else has_adverse
     tip = _build_commute_tip(reasons, has_adverse=has_adverse)
@@ -152,7 +125,7 @@ def assess_commute_weather(
 
 
 def _format_metrics(parts: list[str]) -> str:
-    """拼接非空的指标片段，避免 v1 接口缺少字段时出现 “km/级” 等残句。"""
+    """拼接非空的指标片段，避免缺少字段时出现 “km/级” 等残句。"""
     return " | ".join(part for part in parts if part)
 
 
@@ -162,13 +135,6 @@ def _format_wind(direction: str, scale: str) -> str:
     if direction and scale:
         return f"{direction} {scale}级"
     return direction or (f"{scale}级" if scale else "")
-
-
-def _format_alert_badge(alert: WeatherAlert) -> str:
-    color = _COLOR_LABELS.get(alert.color.lower(), alert.color)
-    severity = _SEVERITY_LABELS.get(alert.severity.lower(), alert.severity)
-    tags = [part for part in (color, severity) if part]
-    return f"[{' / '.join(tags)}] " if tags else ""
 
 
 def _format_day_weather(day: WeatherDaily) -> str:
@@ -196,9 +162,8 @@ def format_weather_query(report: WeatherReport) -> str:
 
     if report.now is not None:
         now = report.now
-        lines.append(
-            f"当前实况：{now.text} {now.temp}°C（体感 {now.feels_like}°C）"
-        )
+        feels = f"（体感 {now.feels_like}°C）" if now.feels_like else ""
+        lines.append(f"当前实况：{now.text} {now.temp}°C{feels}")
         wind = _format_wind(now.wind_dir, now.wind_scale)
         metrics = [
             f"风向风力：{wind}" if wind else "",
@@ -209,66 +174,13 @@ def format_weather_query(report: WeatherReport) -> str:
         if metrics_line:
             lines.append(metrics_line)
         if now.obs_time:
-            lines.append(f"观测时间：{now.obs_time}")
+            lines.append(f"更新时间：{now.obs_time}")
 
     if report.daily:
         lines.append("")
         lines.append("📅 未来 3 天预报：")
         for day in report.daily[:3]:
             lines.append(_format_day_weather(day))
-
-    if report.alerts:
-        lines.append("")
-        lines.append(f"⚠️ 当前生效预警（{len(report.alerts)} 条）：")
-        for alert in report.alerts[:5]:
-            badge = _format_alert_badge(alert)
-            title = alert.title or alert.event_type or "气象预警"
-            lines.append(f"• {badge}{title}")
-            if alert.description:
-                desc = alert.description.strip()
-                if len(desc) > 140:
-                    desc = desc[:137].rstrip() + "..."
-                lines.append(f"  {desc}")
-    elif report.alert_error:
-        lines.append("")
-        lines.append(f"ℹ️ 预警查询暂不可用：{report.alert_error}")
-
-    return "\n".join(lines)
-
-
-def format_alerts_message(
-    location: LocationInfo,
-    alerts: list[WeatherAlert],
-    *,
-    is_push: bool = False,
-) -> str:
-    """格式化天气预警查询或主动预警推送文案。"""
-    if not alerts:
-        return f"✅ {location.display_name} 当前没有生效中的气象预警。"
-
-    header = (
-        f"⚠️ {location.display_name} 气象预警提醒（{len(alerts)} 条）"
-        if is_push
-        else f"⚠️ {location.display_name} 当前气象预警（{len(alerts)} 条）"
-    )
-    lines: list[str] = [header]
-    for idx, alert in enumerate(alerts[:5], start=1):
-        badge = _format_alert_badge(alert)
-        title = alert.title or alert.event_type or "气象预警"
-        lines.append(f"\n{idx}. {badge}{title}")
-        if alert.sender:
-            lines.append(f"发布机构：{alert.sender}")
-        if alert.issued_time:
-            lines.append(f"发布时间：{alert.issued_time}")
-        if alert.expire_time:
-            lines.append(f"预计结束：{alert.expire_time}")
-        if alert.description:
-            lines.append(f"预警详情：{alert.description.strip()}")
-        if alert.instruction:
-            lines.append(f"防御指引：{alert.instruction.strip()}")
-
-    if len(alerts) > 5:
-        lines.append(f"\n（其余 {len(alerts) - 5} 条预警未展开）")
 
     return "\n".join(lines)
 
@@ -297,7 +209,7 @@ def format_daily_commute_push(
         lines.append(f"今日预报：{cond}{temps}")
         wind = _format_wind(today.wind_dir_day, today.wind_scale_day)
         metrics = [
-            f"风力湿度：{wind}" if wind else "",
+            f"风力：{wind}" if wind else "",
             f"湿度 {today.humidity}%" if today.humidity else "",
             f"降水量 {today.precip}mm" if today.precip else "",
             f"能见度 {today.vis}km" if today.vis else "",
@@ -310,16 +222,8 @@ def format_daily_commute_push(
         now = report.now
         wind = _format_wind(now.wind_dir, now.wind_scale)
         extra = f"，{wind}" if wind else ""
-        lines.append(
-            f"当前实况：{now.text} {now.temp}°C（体感 {now.feels_like}°C{extra}）"
-        )
-
-    if report.alerts:
-        lines.append("")
-        lines.append(f"⚠️ 生效预警（{len(report.alerts)} 条）：")
-        for alert in report.alerts[:3]:
-            badge = _format_alert_badge(alert)
-            lines.append(f"• {badge}{alert.title or alert.event_type}")
+        feels = f"，体感 {now.feels_like}°C" if now.feels_like else ""
+        lines.append(f"当前实况：{now.text} {now.temp}°C{feels}{extra}")
 
     if assessment.summary_tip:
         lines.append("")
@@ -340,12 +244,10 @@ def format_evening_next_day_push(
         cond = f"{target_day.text_day}转{target_day.text_night}"
 
     # 把评估原因中的“今日”替换为“明日”，语义更贴合晚间提前预警。
-    reasons = [
-        r.replace("今日", "明日") for r in assessment.reasons
-    ]
+    reasons = [r.replace("今日", "明日") for r in assessment.reasons]
     lines: list[str] = [
-        f"🌙 明日通勤天气提前预警｜{location.display_name}",
-        f"预警日期：{target_day.fx_date}（明天）",
+        f"🌙 明日通勤天气提醒｜{location.display_name}",
+        f"提醒日期：{target_day.fx_date}（明天）",
     ]
     if reasons:
         lines.append(f"关注原因：{'、'.join(reasons)}")
@@ -357,7 +259,7 @@ def format_evening_next_day_push(
     lines.append(f"明日预报：{cond}{temps}")
     wind = _format_wind(target_day.wind_dir_day, target_day.wind_scale_day)
     metrics = [
-        f"风力湿度：{wind}" if wind else "",
+        f"风力：{wind}" if wind else "",
         f"湿度 {target_day.humidity}%" if target_day.humidity else "",
         f"降水量 {target_day.precip}mm" if target_day.precip else "",
         f"能见度 {target_day.vis}km" if target_day.vis else "",
