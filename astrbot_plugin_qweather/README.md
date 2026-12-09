@@ -67,6 +67,21 @@ astrbot_plugin_qweather/
 | `/天气 测试推送 [强制]` | 立即执行一次早间推送检查（加 `强制` 可跳过晴阴过滤预览推送样式） |
 | `/天气 帮助` | 查看帮助信息 |
 
+## 常见问题
+
+### 403 `SECURITY RESTRICTION`（Request is denied by security restriction settings）
+
+说明 API Key 与专用 Host 本身是有效的，但**凭据在控制台启用了「安全限制」**，当前请求不满足限制：
+
+- **应用限制-网址限制**：Python 后端请求不带 `Referer`，一旦为凭据配置网址白名单，插件的所有请求都会被拒绝。请留空该限制，或改用 **IP 限制** 并加入运行 AstrBot 的机器公网 IP（动态 IP 需同步更新）。
+- **API 限制**：确认已勾选 `GeoAPI`、`天气预报`、`天气预警`，或关闭该限制。
+
+设置路径：[控制台-项目管理](https://console.qweather.com/project) → 选择项目 → 选择凭据 → 向下滑动至「应用限制 / API 限制」。
+
+### 403 `Invalid Host`
+
+`api_host` 与控制台分配的专属 Host 不一致（多写/漏写子域、误用旧公共域名），请到 [控制台-设置](https://console.qweather.com/setting) 重新复制。
+
 ## 运行测试
 
 在仓库根目录执行：

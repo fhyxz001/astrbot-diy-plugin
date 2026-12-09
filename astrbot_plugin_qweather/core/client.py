@@ -48,11 +48,39 @@ _STATUS_ERROR_HINTS: dict[str, str] = {
     "400": "请求参数有误，请检查省市地区或配置格式。",
     "401": "API Key 认证失败，请检查和风天气 api_key 是否正确。",
     "402": "和风天气账户余额不足或已超过免费额度限制。",
-    "403": "无访问权限：请确认 api_host 与 API Key 属于同一项目且额度有效，"
-    "旧版公共域名（api/devapi/geoapi.qweather.com）已停止服务，必须填写专属 API Host。",
+    "403": "无访问权限，请检查凭据的安全限制、API 限制以及 api_host 是否与控制台一致。",
     "404": "接口路径或地区不存在，请检查 API Host 与省市名称。",
     "429": "和风天气请求频率超限（QPM），请稍后再试。",
     "500": "和风天气服务端异常，请稍后重试。",
+}
+
+# 新版接口在 error.type（https://dev.qweather.com/...#<anchor>）中给出精确错误类型，
+# 相比 HTTP 状态码能给出更可操作的排查建议。
+_SECURITY_RESTRICTION_HINT = (
+    "该凭据在控制台启用了安全限制，当前请求被拒绝（SECURITY RESTRICTION）。"
+    "请打开 https://console.qweather.com/project → 项目 → 凭据："
+    "① 在「应用限制」中清空「网址限制」，或改用「IP 限制」并加入运行 AstrBot 的机器公网 IP"
+    "（Python 后端请求不带 Referer，开启网址限制会全部被拒）；"
+    "② 在「API 限制」中确认已勾选 GeoAPI、天气预报、天气预警，或直接关闭该限制。"
+)
+_ERROR_TYPE_HINTS: dict[str, str] = {
+    "invalid-parameters": "请求参数有误，请检查省市地区或配置格式。",
+    "missing-parameter": "请求缺少必选参数，请检查和风天气接口版本与配置。",
+    "no-such-location": "未找到该地区，请检查省市名称是否正确。",
+    "data-not-available": "该地点暂无此数据，请更换地区后重试。",
+    "unauthorized": "API Key 认证失败，请检查和风天气 api_key 是否正确、是否与 api_host 属于同一项目。",
+    "no-credit": "和风天气账户额度不足，请前往控制台充值或购买额度。",
+    "overdue": "和风天气账户存在逾期账单，请先完成支付。",
+    "security-restriction": _SECURITY_RESTRICTION_HINT,
+    "invalid-host": "api_host 与控制台分配的专属 API Host 不一致，请到控制台-设置重新复制。",
+    "account-suspension": "和风天气账号已被冻结，请联系和风天气支持。",
+    "deprecated": "该接口已弃用，请升级插件到最新版本。",
+    "forbidden": "当前凭据无权请求该接口，请检查「API 限制」是否允许该 API。",
+    "not-found": "接口路径不存在，请检查插件版本与 api_host。",
+    "method-not-allowed": "请求方法不被允许（仅支持 GET）。",
+    "too-many-requests": "和风天气请求频率超限（QPM），请稍后再试。",
+    "over-monthly-limit": "本月请求量已超过套餐限额，请在下月重试或升级套餐。",
+    "unknown-error": "和风天气服务端异常，请稍后重试。",
 }
 
 # 16 方位代码 -> 中文风向（v1 接口返回英文 compass 代码）。
@@ -299,6 +327,7 @@ class QWeatherClient:
             err_code = str(response.status_code)
             detail = ""
             title = ""
+            error_type = ""
             if payload:
                 error_obj = payload.get("error")
                 if isinstance(error_obj, dict):
@@ -307,12 +336,21 @@ class QWeatherClient:
                         error_obj.get("detail") or error_obj.get("title") or ""
                     ).strip()
                     title = str(error_obj.get("title") or "").strip()
+                    error_type = str(error_obj.get("type") or "").strip()
                     if error_obj.get("status"):
                         err_code = str(error_obj.get("status"))
                 elif payload.get("code"):
                     err_code = str(payload.get("code"))
-            hint = _STATUS_ERROR_HINTS.get(err_code, "") or _STATUS_ERROR_HINTS.get(
-                str(response.status_code), ""
+            anchor = (
+                error_type.rsplit("#", 1)[-1].strip().lower()
+                if "#" in error_type
+                else ""
+            )
+            hint = (
+                _ERROR_TYPE_HINTS.get(anchor)
+                or _STATUS_ERROR_HINTS.get(err_code)
+                or _STATUS_ERROR_HINTS.get(str(response.status_code))
+                or ""
             )
             message = hint or detail or title or f"HTTP {response.status_code}"
             extras = [

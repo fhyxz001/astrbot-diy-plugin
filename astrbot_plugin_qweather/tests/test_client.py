@@ -282,6 +282,43 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_security_restriction_error_hint(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                403,
+                headers={"Content-Type": "application/problem+json"},
+                json={
+                    "error": {
+                        "status": 403,
+                        "type": (
+                            "https://dev.qweather.com/docs/resource/error-code/"
+                            "#security-restriction"
+                        ),
+                        "title": "Security Restriction",
+                        "detail": (
+                            "Request is denied by security restriction settings."
+                        ),
+                    }
+                },
+            )
+
+        client = QWeatherClient(
+            "secret-key",
+            "nd7jpm6bxd.re.qweatherapi.com",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            with self.assertRaises(QWeatherError) as ctx:
+                await client.lookup_city("广东省", "深圳市")
+            message = str(ctx.exception)
+            self.assertIn("SECURITY RESTRICTION", message)
+            self.assertIn("应用限制", message)
+            self.assertIn("IP 限制", message)
+            self.assertIn("API 限制", message)
+            self.assertEqual(ctx.exception.code, "403")
+        finally:
+            await client.close()
+
     async def test_missing_host_and_problem_json_errors(self) -> None:
         client = QWeatherClient("secret-key", "")
         try:

@@ -158,7 +158,7 @@ class RuntimeSettings:
     PLUGIN_NAME,
     "hexbkyoma",
     "和风天气查询、气象预警监控与每日早7点通勤恶劣天气私聊提醒",
-    "1.1.0",
+    "1.1.1",
 )
 class QWeatherPlugin(Star):
     """AstrBot 和风天气插件主类。"""

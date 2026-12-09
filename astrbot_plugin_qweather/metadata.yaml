@@ -2,7 +2,7 @@ name: astrbot_plugin_qweather
 display_name: 和风天气通勤与预警助手
 desc: 对接和风天气 API，支持省市天气查询、官方天气预警监控，以及每天早7点（可配置）仅在雨雪冰雹雾等影响通勤天气时主动私聊提醒。
 short_desc: 和风天气查询、预警及通勤恶劣天气定时私聊提醒。
-version: 1.1.0
+version: 1.1.1
 author: hexbkyoma
 repo: https://github.com/fhyxz001/astrbot-diy-plugin
 astrbot_version: ">=4.10.4"
