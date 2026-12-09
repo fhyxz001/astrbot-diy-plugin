@@ -120,6 +120,14 @@ class PolishHelperTests(unittest.TestCase):
         self.assertTrue(verify_polished_text(base, "最低1度最高5度"))
         self.assertFalse(verify_polished_text(base, "最低2度最高5度"))
 
+    def test_verify_polished_layout(self) -> None:
+        from core.polisher import verify_polished_layout
+
+        self.assertTrue(verify_polished_layout("第一行\n第二行"))
+        self.assertTrue(verify_polished_layout("第一行\n\n\n第二行\n第三行"))
+        self.assertFalse(verify_polished_layout("只有一整行长文本"))
+        self.assertFalse(verify_polished_layout(""))
+
     def test_clean_ai_text(self) -> None:
         self.assertEqual(clean_ai_text("```text\n正文\n```"), "正文")
         self.assertEqual(clean_ai_text("```\n正文\n```"), "正文")
@@ -156,11 +164,19 @@ class PolishFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_polish_success(self) -> None:
         base = "气温 16~23°C"
-        ctx = self._make_context("今天16到23度，天凉了喵")
+        ctx = self._make_context("今天16到23度，天凉了喵\n记得加衣喵")
         result = await polish_weather_text(
             ctx, umo="umo", base_text=base, scene="query"
         )
-        self.assertEqual(result, "今天16到23度，天凉了喵")
+        self.assertEqual(result, "今天16到23度，天凉了喵\n记得加衣喵")
+
+    async def test_polish_single_line_output_raises(self) -> None:
+        """模型输出单行长文本时视为格式不合格，回退原始文案。"""
+        ctx = self._make_context("今天16到23度，天凉了喵记得加衣喵")
+        with self.assertRaises(WeatherPolishError):
+            await polish_weather_text(
+                ctx, umo="umo", base_text="16~23°C", scene="query"
+            )
 
     async def test_polish_timeout_raises(self) -> None:
         ctx = self._make_context("今天16到23度", delay=0.5)

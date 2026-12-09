@@ -151,7 +151,7 @@ class RuntimeSettings:
     PLUGIN_NAME,
     "hexbkyoma",
     "高德天气查询与每日早7点通勤恶劣天气私聊提醒",
-    "2.1.0",
+    "2.1.1",
 )
 class AmapWeatherPlugin(Star):
     """AstrBot 高德天气插件主类。"""

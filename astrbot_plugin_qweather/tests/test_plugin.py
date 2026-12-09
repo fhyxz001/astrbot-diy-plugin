@@ -482,8 +482,9 @@ class PluginFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_weather_query_polished_with_persona(self) -> None:
         """开启 AI 润色后，/天气 查询回复应为人格化文案。"""
         polished = (
-            "广东省 深圳市 南山区当前中雨，实况19°C（东风2级，湿度70%），"
-            "未来三天16~23°C、东风3级，出门记得带伞喵～"
+            "主人，南山区当前中雨，实况19°C（东风2级，湿度70%）喵～\n"
+            "12月9日：中雨转阴，16~23°C，东风3级\n"
+            "出门记得带伞，通勤顺利喵！"
         )
         ctx = FakeAIContext(polished)
         client = FakeAmapClient()
@@ -560,11 +561,32 @@ class PluginFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(replies), 1)
         self.assertIn("当前实况：中雨", replies[0])
 
+    async def test_polish_fallback_on_single_line_output(self) -> None:
+        """润色输出为无换行的单行长文本时回退多行模板原文。"""
+        ctx = FakeAIContext(
+            "今天16到23度有雨，实况19度，湿度70%，东风3级，带伞喵～"
+        )
+        client = FakeAmapClient()
+        client.reports_by_city["深圳市"] = _sample_report("深圳市", "中雨", "阴")
+        plugin = AmapWeatherPlugin(
+            ctx,
+            {"amap_key": "test-key", "province": "广东省", "city": "深圳市"},
+            client=client,
+            state_store=PluginStateStore(self.state_file),
+        )
+        ev = AstrMessageEvent("/天气", umo="aiocqhttp:FriendMessage:10001")
+        replies = [r async for r in plugin.weather_command(ev)]
+        self.assertEqual(len(replies), 1)
+        self.assertIn("当前实况：中雨", replies[0])
+        self.assertIn("📅 未来 3 天预报", replies[0])
+
     async def test_daily_push_polished(self) -> None:
         """早间通勤推送同样经过 AI 润色后发送。"""
         polished = (
-            "广东省 深圳市 南山区今天中雨转阴，气温16到23度，东风3级，"
-            "湿度70%，实况19度东风2级，通勤记得带伞喵～"
+            "主人早上好，南山区今天中雨转阴喵～\n"
+            "气温16~23°C，东风3级，湿度70%\n"
+            "实况19°C，东风2级\n"
+            "通勤记得带伞哦喵！"
         )
         ctx = FakeAIContext(polished)
         client = FakeAmapClient()

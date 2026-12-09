@@ -2,7 +2,7 @@ name: astrbot_plugin_qweather
 display_name: 高德天气通勤助手
 desc: 对接高德天气 Web 服务 API，支持省市天气查询、每日早 7 点（可配置）通勤恶劣天气私聊提醒，以及晚间次日天气提前提醒。
 short_desc: 高德天气查询与通勤恶劣天气定时私聊提醒。
-version: 2.1.0
+version: 2.1.1
 author: hexbkyoma
 repo: https://github.com/fhyxz001/astrbot-diy-plugin
 astrbot_version: ">=4.10.4"
