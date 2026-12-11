@@ -1,4 +1,4 @@
-"""论坛热帖推送插件本地测试（不依赖真实 AstrBot / 图床）。
+"""论坛热帖推送插件本地测试（不依赖真实 AstrBot）。
 
 运行：python tests/test_forum_poster.py
 """
@@ -6,40 +6,18 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import importlib.util
+import os
 import sys
 import tempfile
 import types
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 
 
 def install_stubs() -> None:
-    aiohttp = types.ModuleType("aiohttp")
-
-    class ClientSession:  # pragma: no cover - 测试中不会真正建连
-        def __init__(self, *args, **kwargs):
-            self.closed = False
-
-        async def close(self):
-            self.closed = True
-
-    class CookieJar:
-        def __init__(self, *args, **kwargs):
-            pass
-
-    class ClientTimeout:
-        def __init__(self, *args, **kwargs):
-            pass
-
-    aiohttp.ClientSession = ClientSession
-    aiohttp.CookieJar = CookieJar
-    aiohttp.ClientTimeout = ClientTimeout
-    sys.modules["aiohttp"] = aiohttp
-
     astrbot = types.ModuleType("astrbot")
     api = types.ModuleType("astrbot.api")
     event_mod = types.ModuleType("astrbot.api.event")
@@ -104,36 +82,6 @@ def check(condition: bool, message: str) -> None:
     print(f"ok - {message}")
 
 
-def make_item(image_id: str, filename: str, created: datetime, data: bytes = b"img"):
-    return {
-        "id": image_id,
-        "filename": filename,
-        "original_name": filename,
-        "created_at": created.isoformat().replace("+00:00", "Z"),
-        "expires_at": (created + timedelta(hours=72))
-        .isoformat()
-        .replace("+00:00", "Z"),
-        "links": {"direct": f"/i/{image_id}"},
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "_data": data,
-    }
-
-
-class FakeClient:
-    def __init__(self, items):
-        self.items = items
-
-    async def list_images(self):
-        return [dict(item) for item in self.items]
-
-    async def download(self, url: str) -> bytes:
-        image_id = url.rsplit("/", 1)[-1]
-        for item in self.items:
-            if item["id"] == image_id:
-                return item["_data"]
-        raise main.ImageHostError("not found")
-
-
 class FakeContext:
     def __init__(self):
         self.sent = []
@@ -143,18 +91,13 @@ class FakeContext:
         return True
 
 
-CONFIG = {
-    "image_host_url": "http://127.0.0.1:17777",
-    "image_host_username": "admin",
-    "image_host_password": "secret",
-    "poll_interval_minutes": 5,
-    "batch_wait_minutes": 10,
-}
+def put(watch: Path, name: str, data: bytes = b"img") -> Path:
+    path = watch / name
+    path.write_bytes(data)
+    return path
 
 
 async def run() -> None:
-    now = datetime.now(timezone.utc)
-
     # 1. 文件名解析
     parsed = main.parse_filename("forum_nga_20261211_1351_01of02.jpg", "forum_")
     check(parsed is not None and parsed.source == "nga", "解析 NGA 批次文件名")
@@ -172,28 +115,40 @@ async def run() -> None:
     check(not main.in_quiet_hours(quiet, datetime(2026, 12, 11, 8, 0)), "08:00 不在安静时段")
 
     with tempfile.TemporaryDirectory() as tmp:
-        data_dir = Path(tmp)
+        root = Path(tmp)
+        watch = root / "muse"
+        watch.mkdir()
+        data_dir = root / "data"
+        config = {
+            "watch_dir": str(watch),
+            "poll_interval_seconds": 60,
+            "batch_wait_minutes": 10,
+        }
         context = FakeContext()
-        plugin = main.ForumPosterPlugin(context, dict(CONFIG), data_dir=data_dir)
+        plugin = main.ForumPosterPlugin(context, dict(config), data_dir=data_dir)
 
-        old = make_item("old1", "forum_nga_20261210_0900_01of01.jpg", now - timedelta(hours=2))
-        poster = make_item("rank1", "rank_day_p1.jpg", now)
-        plugin._client_override = FakeClient([poster, old])
-
-        # 3. 首次轮询只建基线
+        # 3. 首次扫描只建基线：已有图不推送、不移动
+        old = put(watch, "forum_nga_20261210_0900_01of01.jpg", b"old")
+        put(watch, "rank_day_p1.jpg", b"poster")
+        put(watch, ".tmp-forum_nga_20261211_1351_01of02.jpg", b"partial")
         result = await plugin.poll_once()
-        check("基线" in result, "首次轮询建基线")
+        check("基线" in result, "首次扫描建基线")
         check(not context.sent, "基线不推送已有图")
+        check(old.is_file(), "基线文件不移动")
 
-        # 4. 未绑定时新图攒着
-        nga1 = make_item("nga1", "forum_nga_20261211_1351_01of02.jpg", now, b"nga-1")
-        nga2 = make_item("nga2", "forum_nga_20261211_1351_02of02.jpg", now, b"nga-2")
-        xhh1 = make_item("xhh1", "forum_xhh_20261211_1351_01of01.jpg", now, b"xhh-1")
-        plugin._client_override = FakeClient([xhh1, nga2, nga1, poster, old])
+        # 4. 未绑定时新图攒着，不推送、不移动
+        nga1 = put(watch, "forum_nga_20261211_1351_01of02.jpg", b"nga-1")
+        nga2 = put(watch, "forum_nga_20261211_1351_02of02.jpg", b"nga-2")
+        xhh1 = put(watch, "forum_xhh_20261211_1351_01of01.jpg", b"xhh-1")
         result = await plugin.poll_once()
         check("绑定" in result and not context.sent, "未绑定时不推送")
+        check(nga1.is_file() and nga2.is_file() and xhh1.is_file(), "未绑定时不移动文件")
+        check(
+            plugin.state.data.get("last_pending_batches") == 2,
+            "待推送批次数为 2（NGA / 小黑盒分批）",
+        )
 
-        # 5. 绑定后按批推送，NGA 两组同批、小黑盒单独一批
+        # 5. 绑定后按批推送，NGA 两组同批、小黑盒单独一批，推完移入归档
         plugin.state.bound_umos.append("test:private:1")
         plugin.state.save()
         result = await plugin.poll_once()
@@ -204,38 +159,61 @@ async def run() -> None:
             [kind for kind, _ in nga_chain] == ["text", "image", "image"],
             "NGA 批含两张图",
         )
-        archived = list((data_dir / "archive").rglob("forum_*.jpg"))
-        check(len(archived) == 3, "三张图已归档到本地")
+        check(
+            not nga1.exists() and not nga2.exists() and not xhh1.exists(),
+            "推送后原文件移出监听目录",
+        )
+        archived = sorted((watch / "archive").rglob("forum_*.jpg"))
+        check(len(archived) == 3, "三张图已归档到 archive/<日期>/")
+        check(old.is_file(), "基线文件仍留在监听目录")
 
-        # 6. 重复轮询不重推
+        # 6. 重复扫描不重推；同名同内容文件再放回来也不重推
         result = await plugin.poll_once()
-        check("没有新的" in result and len(context.sent) == 2, "重复轮询不重推")
+        check("没有新的" in result and len(context.sent) == 2, "重复扫描不重推")
+        again = put(watch, "forum_xhh_20261211_1351_01of01.jpg", b"xhh-1")
+        # 还原成与已推送记录相同的修改时间，模拟同一文件被重新放回。
+        record = next(
+            r
+            for r in plugin.state.seen.values()
+            if r.get("filename") == again.name and r.get("status") == "pushed"
+        )
+        os.utime(again, (record["mtime"], record["mtime"]))
+        result = await plugin.poll_once()
+        check("没有新的" in result and len(context.sent) == 2, "同一文件放回不重推")
+        check(not again.exists(), "已推送文件放回后被移入归档清理")
 
-        # 7. 过期图跳过
-        expired = make_item("exp1", "forum_nga_20261211_1600_01of01.jpg", now)
-        expired["expires_at"] = (now - timedelta(hours=1)).isoformat()
-        plugin._client_override = FakeClient([expired, xhh1, nga2, nga1])
+        # 7. 过旧的图跳过
+        stale = put(watch, "forum_nga_20261211_1600_01of01.jpg", b"stale")
+        old_ts = (datetime.now() - timedelta(hours=100)).timestamp()
+        os.utime(stale, (old_ts, old_ts))
         result = await plugin.poll_once()
-        check("没有新的" in result, "过期图不推送")
+        check("没有新的" in result, "超过 max_age_hours 的图不推送")
 
         # 8. 批次未凑齐先等，超时后推已有的并注明缺组
-        part = make_item("part1", "forum_nga_20261211_1700_01of02.jpg", now, b"part")
-        plugin._client_override = FakeClient([part])
+        part = put(watch, "forum_nga_20261211_1700_01of02.jpg", b"part")
         result = await plugin.poll_once()
         check("还没凑齐" in result and len(context.sent) == 2, "未凑齐批次先等待")
-        record = plugin.state.seen["part1"]
-        record["first_seen_at"] = (now - timedelta(minutes=11)).isoformat()
+        check(part.is_file(), "等待中的文件不移动")
+        record = next(
+            r for r in plugin.state.seen.values() if r.get("filename") == part.name
+        )
+        record["first_seen_at"] = (
+            datetime.now().astimezone() - timedelta(minutes=11)
+        ).isoformat()
         plugin.state.save()
         result = await plugin.poll_once()
         check("已推送 1 批" in result, "等待超时后推送已有组")
         check("还没到" in context.sent[-1][1][0][1], "注明缺组")
+        check(not part.exists(), "超时推送后原文件移入归档")
 
         # 9. 状态持久化：新实例读回绑定与已推送记录
-        plugin2 = main.ForumPosterPlugin(FakeContext(), dict(CONFIG), data_dir=data_dir)
+        plugin2 = main.ForumPosterPlugin(FakeContext(), dict(config), data_dir=data_dir)
         check(plugin2.state.bound_umos == ["test:private:1"], "绑定会话持久化")
         check(
-            plugin2.state.seen["nga1"]["status"] == "pushed", "已推送状态持久化"
+            any(r.get("status") == "pushed" for r in plugin2.state.seen.values()),
+            "已推送状态持久化",
         )
+        check(plugin2.state.data.get("baseline_done"), "基线状态持久化")
 
     print("全部测试通过")
 
