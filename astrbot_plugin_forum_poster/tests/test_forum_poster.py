@@ -351,7 +351,7 @@ async def run_email_tests() -> None:
         )
         intro = context.sent[0][1][0][1]
         check(
-            intro.startswith("🖼️ NGA 晴风村")
+            intro.startswith("NGA 晴风村")
             and "热帖（共 2 张）" in intro
             and "帖子标题一" in intro
             and "帖子标题二" in intro
@@ -780,7 +780,7 @@ async def run_v122_tests() -> None:
     intro = main.build_intro_text(batch, old_body)
     lines = intro.splitlines()
     check(
-        lines[0] == "🖼️ NGA 晴风村 · 12-11 14:36 热帖（共 5 张）",
+        lines[0] == "NGA 晴风村 · 12-11 14:36 热帖（共 5 张）",
         f"合并文字标题行：{lines[0]}",
     )
     check(
@@ -799,7 +799,7 @@ async def run_v122_tests() -> None:
     )
     check(
         main.build_intro_text(single, "")
-        == "🖼️ 小黑盒情投一盒 · 12-11 14:36 热帖",
+        == "小黑盒情投一盒 · 12-11 14:36 热帖",
         "无正文时只发标题行",
     )
 

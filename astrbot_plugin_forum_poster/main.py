@@ -1204,10 +1204,10 @@ def clean_body_titles(body_text: str) -> list[str]:
 def build_intro_text(batch: Batch, body_text: str = "") -> str:
     """合并批次标题与标题清单为一条文字消息（v1.2.2 推送格式）。
 
-    第一行如「🖼️ NGA 晴风村 · 12-11 14:36 热帖（共 5 张）」，
+    第一行如「NGA 晴风村 · 12-11 14:36 热帖（共 5 张）」，
     缺张提示紧随其后，下面每行一个帖子标题；没有正文时只有标题行。
     """
-    header = f"🖼️ {batch.label} 热帖"
+    header = f"{batch.label} 热帖"
     if batch.total > 1:
         header += f"（共 {batch.total} 张）"
     lines = [header]
@@ -1354,7 +1354,7 @@ class ForumPosterPlugin(Star):
                 if isinstance(r, dict) and r.get("status") == "pending"
             )
             lines = [
-                "🖼️ 论坛热帖推送状态（邮件模式）",
+                "论坛热帖推送状态（邮件模式）",
                 f"邮箱：{settings.imap_username or '未配置'}"
                 f"（{settings.imap_host or '未配置'}:{settings.imap_port}"
                 f"{' SSL' if settings.imap_ssl else ''}，"
@@ -1382,7 +1382,7 @@ class ForumPosterPlugin(Star):
             ]
         else:
             lines = [
-                "🖼️ 论坛热帖推送状态（文件夹模式）",
+                "论坛热帖推送状态（文件夹模式）",
                 f"监听目录：{settings.watch_dir or '未配置'}",
                 f"归档目录：{settings.archive_path if settings.configured else '未配置'}",
                 f"扫描：每 {settings.poll_interval_seconds} 秒，"
