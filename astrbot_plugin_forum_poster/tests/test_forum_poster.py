@@ -63,7 +63,37 @@ def install_stubs() -> None:
     star_mod.Star = Star
     star_mod.register = lambda *a, **k: (lambda cls: cls)
 
+    comp_mod = types.ModuleType("astrbot.api.message_components")
+
+    class Plain:
+        def __init__(self, text):
+            self.text = text
+
+    class CompImage:
+        def __init__(self, file=None):
+            self.file = file
+
+        @classmethod
+        def fromFileSystem(cls, path):
+            return cls(file=path)
+
+    class Node:
+        def __init__(self, uin=None, name=None, content=None):
+            self.uin = uin
+            self.name = name
+            self.content = content or []
+
+    class Nodes:
+        def __init__(self, nodes=None):
+            self.nodes = nodes or []
+
+    comp_mod.Plain = Plain
+    comp_mod.Image = CompImage
+    comp_mod.Node = Node
+    comp_mod.Nodes = Nodes
+
     sys.modules["astrbot"] = astrbot
+    sys.modules["astrbot.api.message_components"] = comp_mod
     sys.modules["astrbot.api"] = api
     sys.modules["astrbot.api.event"] = event_mod
     sys.modules["astrbot.api.star"] = star_mod
@@ -766,6 +796,30 @@ async def run_v122_tests() -> None:
         f"小黑盒旧正文清洗保留编号顺序：{xhh_titles}",
     )
     check(main.clean_body_titles("") == [], "空正文清洗为空清单")
+    merged = main.build_merged_chain("清单文字", [Path("/tmp/a.jpg"), Path("/tmp/b.jpg")])
+    check(
+        merged is not None
+        and len(merged.chain) == 1
+        and len(merged.chain[0].nodes) == 3
+        and merged.chain[0].nodes[0].content[0].text == "清单文字"
+        and merged.chain[0].nodes[1].content[0].file == "/tmp/a.jpg",
+        "合并转发链：文字节点+图片节点装进一个 Nodes",
+    )
+    check(
+        main.Settings.from_config({"merged_forward": True}).merged_forward is True
+        and main.Settings.from_config({}).merged_forward is False,
+        "merged_forward 配置默认关、可开启",
+    )
+    live_titles = main.clean_body_titles(
+        "1. 就喜欢包臀裙\n"
+        "丛雨点评：线条感拉满。\n"
+        "实况图附带：OOT黑👋🏿 https://www.xiaohongshu.com/explore/abc123"
+    )
+    check(
+        live_titles[-1]
+        == "实况图附带：OOT黑👋🏿 https://www.xiaohongshu.com/explore/abc123",
+        f"实况图附带行保留链接：{live_titles}",
+    )
     check(
         main.MAX_SEGMENT_HEIGHT == 12000, "分段阈值放宽到12000px"
     )
@@ -952,6 +1006,295 @@ async def run_search_fallback_tests() -> None:
         )
 
 
+
+async def run_v140_tests() -> None:
+    """v1.4.0 图床链接模式：配置解析、直链提取、清单拼装、上传失败不发。"""
+    # Settings 解析新配置
+    default = main.Settings.from_config({})
+    check(
+        default.push_mode == "image"
+        and default.image_host_expires_hours == 72
+        and default.image_host_privacy == "public"
+        and not default.image_host_configured,
+        "push_mode 默认 image、expires_hours 默认72、图床默认未配置",
+    )
+    link_settings = main.Settings.from_config(
+        {
+            "push_mode": "link",
+            "image_host_base_url": "http://host.example:17777/",
+            "image_host_token": "tok",
+        }
+    )
+    check(
+        link_settings.is_link_mode
+        and link_settings.image_host_base_url == "http://host.example:17777"
+        and link_settings.image_host_configured,
+        "push_mode=link + Token 时图床视为已配置、地址去尾斜杠",
+    )
+    check(
+        main.Settings.from_config({"push_mode": "bogus"}).push_mode == "image",
+        "push_mode 非法值回退 image",
+    )
+
+    # 直链提取：多种字段，只认直链，页面链接不冒充
+    check(
+        main.extract_direct_url(
+            {"links": {"direct": "http://h.example/i/a.jpg", "page": "http://h.example/image/1"}}
+        )
+        == "http://h.example/i/a.jpg",
+        "优先 links.direct 直链",
+    )
+    check(
+        main.extract_direct_url({"data": {"links": {"direct": "http://h.example/x.png"}}})
+        == "http://h.example/x.png",
+        "data.links.direct 直链",
+    )
+    check(
+        main.extract_direct_url({"direct_url": "http://h.example/y.webp"})
+        == "http://h.example/y.webp",
+        "direct_url 直链",
+    )
+    check(
+        main.extract_direct_url({"url": "http://h.example/z.jpg?sig=1"})
+        == "http://h.example/z.jpg?sig=1",
+        "url 带图片扩展名视为直链",
+    )
+    check(
+        main.extract_direct_url({"url": "http://h.example/image/123"}) == ""
+        and main.extract_direct_url({"data": {"url": "http://h.example/i/abc"}}) == ""
+        and main.extract_direct_url({"links": {"page": "http://h.example/p/1"}}) == ""
+        and main.extract_direct_url(None) == "",
+        "页面链接不冒充直链、无直链返回空",
+    )
+
+    # 真实 RangPic 响应结构（v1.4.1 修复）：results[].image.links，
+    # bbcode 为相对路径直链，须用 base_url 拼成完整直链
+    real_payload = {
+        "results": [
+            {
+                "image": {
+                    "album_id": None,
+                    "content_type": "image/jpeg",
+                    "expires_at": "2026-12-14T13:06:01Z",
+                    "ext": "jpg",
+                    "filename": "forum_nga_20261211_2102_01of01.jpg",
+                    "height": 1114,
+                    "id": "0fca1a39-0000-4000-8000-000000000000",
+                    "links": {"bbcode": "[img]/i/0fca1a39.jpg[/img]"},
+                }
+            }
+        ]
+    }
+    check(
+        main.extract_direct_url(real_payload, "http://host.example:17777")
+        == "http://host.example:17777/i/0fca1a39.jpg",
+        "真实结构 results[].image.links.bbcode 相对路径拼完整直链",
+    )
+    check(
+        main.extract_direct_url(
+            {"results": [{"image": {"links": {"direct": "http://cdn.example/i/x.jpg"}}}]},
+            "http://host.example:17777",
+        )
+        == "http://cdn.example/i/x.jpg"
+        and main.extract_direct_url(
+            {"results": [{"image": {"links": {"direct": "/i/y.jpg"}}}]},
+            "http://host.example:17777",
+        )
+        == "http://host.example:17777/i/y.jpg"
+        and main.extract_direct_url(
+            {"results": [{"links": {"direct": "/i/z.png"}}]},
+            "http://host.example:17777/",
+        )
+        == "http://host.example:17777/i/z.png"
+        and main.extract_direct_url(
+            {"data": {"results": [{"image": {"links": {"direct": "/i/w.webp"}}}]}},
+            "http://host.example:17777",
+        )
+        == "http://host.example:17777/i/w.webp",
+        "results[].image.links.direct 绝对/相对及其变体嵌套",
+    )
+    check(
+        main.extract_direct_url(
+            {"image": {"links": {"markdown": "![x](/i/m.jpg)"}}},
+            "http://host.example:17777",
+        )
+        == "http://host.example:17777/i/m.jpg"
+        and main.extract_direct_url(
+            {"image": {"links": {"html": '<img src="/i/h.jpg">'}}},
+            "http://host.example:17777",
+        )
+        == "http://host.example:17777/i/h.jpg"
+        and main.extract_direct_url(
+            {"image": {"links": {"bbcode": "[img]/image/123[/img]"}}},
+            "http://host.example:17777",
+        )
+        == "",
+        "links.markdown/html 提取直链、bbcode 页面链接不冒充",
+    )
+
+    # RangPicClient 真实请求体：multipart 带 expires_hours=72 与 Bearer
+    with tempfile.TemporaryDirectory() as tmp:
+        img = Path(tmp) / "forum_nga_20261211_1951_01of01.jpg"
+        img.write_bytes(b"jpg-bytes")
+        client = main.RangPicClient(link_settings)
+        captured = {}
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"links": {"direct": "http://host.example/a.jpg"}}'
+
+        class FakeOpener:
+            def open(self, request, timeout=None):
+                captured["url"] = request.full_url
+                captured["data"] = request.data
+                captured["auth"] = request.headers.get("Authorization")
+                return FakeResponse()
+
+        client._opener = FakeOpener()
+        check(
+            client.upload(img) == "http://host.example/a.jpg"
+            and captured["url"].endswith("/api/upload")
+            and b'name="expires_hours"' in captured["data"]
+            and b"\r\n72\r\n" in captured["data"]
+            and b'name="privacy"' in captured["data"]
+            and captured["auth"] == "Bearer tok",
+            "上传请求带 expires_hours=72、privacy 与 Bearer Token",
+        )
+
+    # 清单拼装：标题+点评+链接顺序，实况图行保留
+    batch = main.Batch(
+        key="xhs_20261211_1951",
+        label="小红书 · 12-11 19:51",
+        total=2,
+        items={1: object(), 2: object()},
+    )
+    text = main.build_link_text(
+        batch,
+        "1. 标题一\n丛雨点评：点评一。\n2. 标题二\n丛雨点评：点评二。\n"
+        "实况图附带：实况标题 https://www.xiaohongshu.com/explore/abc",
+        {1: "http://h.example/1.jpg", 2: "http://h.example/2.jpg"},
+    )
+    check(
+        text.splitlines()
+        == [
+            "小红书 · 12-11 19:51 热帖（共 2 张）",
+            "1. 标题一",
+            "丛雨点评：点评一。",
+            "http://h.example/1.jpg",
+            "2. 标题二",
+            "丛雨点评：点评二。",
+            "http://h.example/2.jpg",
+            "实况图附带：实况标题 https://www.xiaohongshu.com/explore/abc",
+        ],
+        f"link 清单标题+点评+直链顺序、实况图行保留：{text!r}",
+    )
+    unnumbered = main.build_link_text(
+        batch, "标题甲\n标题乙", {1: "http://h.example/1.jpg", 2: "http://h.example/2.jpg"}
+    )
+    check(
+        unnumbered.splitlines()[1:]
+        == ["标题甲", "http://h.example/1.jpg", "标题乙", "http://h.example/2.jpg"],
+        "无编号标题按顺序配直链",
+    )
+
+    # link 模式集成：只发文字清单不发图；上传带 expires_hours=72
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = FakeIMAP(
+            {
+                "1": make_email(
+                    subject="[forum-poster] xhs 20261211_1951 01of02",
+                    body="1. 标题一\n丛雨点评：点评一。\n2. 标题二\n丛雨点评：点评二。",
+                    attachments=(
+                        ("forum_xhs_20261211_1951_01of02.jpg", b"jpg-1"),
+                        ("forum_xhs_20261211_1951_02of02.jpg", b"jpg-2"),
+                    ),
+                    message_id="<v140@example.com>",
+                )
+            }
+        )
+        context = FakeContext()
+        plugin = make_email_plugin(
+            Path(tmp),
+            fake,
+            context,
+            push_mode="link",
+            image_host_base_url="http://host.example:17777",
+            image_host_token="tok",
+        )
+        uploads = []
+
+        def fake_upload(settings, path):
+            uploads.append((settings.image_host_expires_hours, path.name))
+            return f"http://host.example/{path.name}"
+
+        plugin._image_host_uploader = fake_upload
+        result = await plugin.poll_once()
+        kinds = [k for _, chain in context.sent for k, _ in chain]
+        sent_text = context.sent[0][1][0][1] if context.sent else ""
+        check(
+            "已推送 1 批" in result and kinds == ["text"],
+            f"link 模式只发一条文字清单、不发图：{kinds}",
+        )
+        check(
+            "http://host.example/forum_xhs_20261211_1951_01of02.jpg" in sent_text
+            and "丛雨点评：点评一。" in sent_text,
+            "link 清单含直链与点评",
+        )
+        check(
+            uploads
+            == [
+                (72, "forum_xhs_20261211_1951_01of02.jpg"),
+                (72, "forum_xhs_20261211_1951_02of02.jpg"),
+            ],
+            f"上传带 expires_hours=72：{uploads}",
+        )
+        check(
+            all(
+                r.get("image_host_url")
+                for r in plugin.state.seen.values()
+                if r.get("status") == "pushed"
+            ),
+            "直链记入 state 防重复上传",
+        )
+
+    # 上传失败：不发清单、邮件不标已读
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = FakeIMAP(
+            {
+                "1": make_email(
+                    subject="[forum-poster] nga 20261211_1951 01of01",
+                    body="1. 标题一",
+                    attachments=(("forum_nga_20261211_1951_01of01.jpg", b"jpg-1"),),
+                    message_id="<v140-fail@example.com>",
+                )
+            }
+        )
+        context = FakeContext()
+        plugin = make_email_plugin(
+            Path(tmp),
+            fake,
+            context,
+            push_mode="link",
+            image_host_base_url="http://host.example:17777",
+            image_host_token="tok",
+        )
+
+        def failing_upload(settings, path):
+            raise main.ImageHostError("图床上传响应里没有直链")
+
+        plugin._image_host_uploader = failing_upload
+        result = await plugin.poll_once()
+        check(
+            not context.sent and "1" not in fake.seen,
+            f"上传失败不发清单、邮件不标已读：{result}",
+        )
+
 async def run() -> None:
     # 1. 文件名解析
     parsed = main.parse_filename("forum_nga_20261211_1351_01of02.jpg", "forum_")
@@ -1092,6 +1435,7 @@ async def run() -> None:
     await run_v121_tests()
     await run_v122_tests()
     await run_search_fallback_tests()
+    await run_v140_tests()
     print("全部测试通过")
 
 

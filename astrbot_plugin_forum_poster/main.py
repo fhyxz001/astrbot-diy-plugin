@@ -7,7 +7,7 @@
 已绑定的会话。推送成功后才把邮件标记已读（可配置推送后删除）。
 
 邮件协议约定（发送方遵守）：
-    主题：[forum-poster] nga 20261211_1451 01of05   （小黑盒写 xhh）
+    主题：[forum-poster] nga 20261211_1451 01of05   （小黑盒写 xhh，小红书写 xhs，Instagram 写 ins）
     附件：forum_nga_20261211_1451_01of05.png … 05of05.png
           （一帖一张图，附件数 = 帖子数；也兼容 .jpg 等图片扩展名）
     正文：纯文本，只列帖子标题（每行一个，可带编号），不要回复数和
@@ -23,7 +23,7 @@
     forum_<来源>_<YYYYMMDD>_<HHMM>_<序号>of<总张数>.png|.jpg
     例如 forum_nga_20261211_1451_01of05.png、forum_xhh_20261211_1451_01of01.png
 
-- 来源 nga = NGA 晴风村，xhh = 小黑盒情投一盒，其他来源原样显示；
+- 来源 nga = NGA 晴风村，xhh = 小黑盒情投一盒，xhs = 小红书，ins = Instagram，其他来源原样显示；
 - 同一批次（来源 + 日期 + 时间相同）的图凑齐总张数后一起推送，
   超过 batch_wait_minutes 还没凑齐就先推已有的，并注明缺哪张；
 - 不符合命名约定的图只要带配置的前缀，也会作为单图批次推送
@@ -52,11 +52,17 @@ import email.header
 import email.policy
 import email.utils
 import hashlib
+import http.cookiejar
 import imaplib
 import json
+import mimetypes
 import os
 import re
 import shutil
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -67,6 +73,12 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, register
 
 try:
+    from astrbot.api.message_components import Image as CompImage
+    from astrbot.api.message_components import Node, Nodes, Plain
+except Exception:  # pragma: no cover - 旧版/测试环境无此模块时合并转发不可用
+    CompImage = Node = Nodes = Plain = None  # type: ignore
+
+try:
     from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 except Exception:  # pragma: no cover - 兼容测试或旧版 AstrBot
 
@@ -75,7 +87,7 @@ except Exception:  # pragma: no cover - 兼容测试或旧版 AstrBot
 
 
 PLUGIN_NAME = "astrbot_plugin_forum_poster"
-PLUGIN_VERSION = "1.2.2"
+PLUGIN_VERSION = "1.4.2"
 # 邮件正文单条文字消息上限（字符）；更长的清单按行拆成多条顺序发送。
 MAX_BODY_CHARS = 1500
 # 同一批次多封邮件正文合并后的总上限，防止异常正文无限膨胀。
@@ -92,6 +104,10 @@ SOURCE_LABELS = {
     "nga": "NGA 晴风村",
     "xhh": "小黑盒情投一盒",
     "xiaoheihe": "小黑盒情投一盒",
+    "xhs": "小红书",
+    "xiaohongshu": "小红书",
+    "ins": "Instagram",
+    "instagram": "Instagram",
 }
 
 # forum_nga_20261211_1351_01of02.jpg
@@ -237,6 +253,20 @@ class Settings:
     # 附件下载目录；留空用插件数据目录下的 inbox 子目录。
     download_dir: str = ""
     max_attachment_mb: int = 20
+    # 合并转发推送（实验）：整批装进一个合并转发框发送，失败回退逐条。
+    merged_forward: bool = False
+    # ---- 推送模式与图床（v1.4.0）----
+    # image = 直接发图片（默认，旧行为）；link = 上传自建 RangPic 图床后只发直链文字。
+    push_mode: str = "image"
+    # 图床地址，如 http://1.2.3.4:17777（占位示例，不要硬编码真实地址）。
+    image_host_base_url: str = ""
+    # API Token（优先）；无 Token 时用账号密码登录换会话 Cookie。
+    image_host_token: str = ""
+    image_host_username: str = ""
+    image_host_password: str = ""
+    # 上传过期小时数，默认 72 小时；0 = 不过期（原样传给图床）。
+    image_host_expires_hours: int = 72
+    image_host_privacy: str = "public"
     # 内部字段：插件数据目录，用于解析 download_dir 默认值，不来自配置。
     data_dir: Path | None = None
 
@@ -277,12 +307,40 @@ class Settings:
             delete_after_push=_as_bool(data.get("delete_after_push"), False),
             download_dir=_as_str(data.get("download_dir")),
             max_attachment_mb=_as_int(data.get("max_attachment_mb"), 20, 1, 200),
+            merged_forward=_as_bool(data.get("merged_forward"), False),
+            push_mode=(
+                "link"
+                if _as_str(data.get("push_mode"), "image").lower() == "link"
+                else "image"
+            ),
+            image_host_base_url=_as_str(data.get("image_host_base_url")).rstrip("/"),
+            image_host_token=_as_str(data.get("image_host_token")),
+            image_host_username=_as_str(data.get("image_host_username")),
+            image_host_password=_as_str(data.get("image_host_password")),
+            image_host_expires_hours=_as_int(
+                data.get("image_host_expires_hours"), 72, 0, 87600
+            ),
+            image_host_privacy=_as_str(data.get("image_host_privacy")) or "public",
             data_dir=data_dir,
         )
 
     @property
     def is_email(self) -> bool:
         return self.source_mode == "email"
+
+    @property
+    def is_link_mode(self) -> bool:
+        return self.push_mode == "link"
+
+    @property
+    def image_host_configured(self) -> bool:
+        return bool(
+            self.image_host_base_url
+            and (
+                self.image_host_token
+                or (self.image_host_username and self.image_host_password)
+            )
+        )
 
     @property
     def configured(self) -> bool:
@@ -1190,6 +1248,12 @@ def clean_body_titles(body_text: str) -> list[str]:
     """
     titles: list[str] = []
     for raw_line in (body_text or "").splitlines():
+        # 小红书 LIVE 实况图 / Instagram 原帖附带行保留原帖链接（图片拿不到，靠链接看）。
+        if ("实况图" in raw_line or "原帖附带" in raw_line) and "http" in raw_line:
+            line = re.sub(r"\s+", " ", raw_line).strip(" \t-—·")
+            if line:
+                titles.append(line)
+            continue
         line = _BODY_URL_RE.sub("", raw_line)
         line = _BODY_COUNT_RE.sub("", line)
         line = re.sub(r"\s+", " ", line).strip(" \t-—·")
@@ -1220,6 +1284,353 @@ def build_intro_text(batch: Batch, body_text: str = "") -> str:
     return "\n".join(lines)
 
 
+
+# ------------------------------------------------------------ image host
+class ImageHostError(RuntimeError):
+    """图床上传失败（配置缺失/登录失败/无直链等），整批退避重试。"""
+
+
+# 只认直链（点开直接是图片本身），页面链接不冒充。
+_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif")
+# links 字典里除 direct 外可提取直链的键（值可能是 bbcode/markdown/html）。
+_LINKS_EMBED_KEYS = ("markdown", "html", "bbcode")
+_EMBED_URL_RES = (
+    re.compile(r"\[img\]\s*([^\[\s]+?)\s*\[/img\]", re.IGNORECASE),
+    re.compile(r"!\[[^\]]*\]\(\s*([^)\s]+)"),
+    re.compile(r"""src\s*=\s*["']([^"']+)["']""", re.IGNORECASE),
+)
+
+
+def _iter_dicts(node: Any):
+    """深度优先遍历响应里的所有 dict（兼容 results[].image.links 等嵌套）。"""
+    if isinstance(node, dict):
+        yield node
+        for value in node.values():
+            yield from _iter_dicts(value)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            yield from _iter_dicts(item)
+
+
+def _unwrap_embed_url(value: str) -> str:
+    """从 bbcode [img]..[/img] / markdown ![](..) / html src=".." 提取 URL。"""
+    text = value.strip()
+    for pattern in _EMBED_URL_RES:
+        match = pattern.search(text)
+        if match:
+            return match.group(1).strip()
+    return text
+
+
+def _validate_direct_url(candidate: str, base_url: str, *, strict_ext: bool) -> str:
+    """校验并补全直链候选；不合规返回空串。
+
+    相对路径（如 /i/xxxx.jpg）用图床 base_url 拼成完整直链。
+    直链判定：路径含 /i/ 或带图片扩展名；strict_ext 时（泛型
+    url/image_url 字段）只认图片扩展名，页面链接（如 /image/<id>）
+    不冒充直链。
+    """
+    url = _unwrap_embed_url(candidate)
+    if not url or any(ch.isspace() for ch in url):
+        return ""
+    if url.startswith("//"):
+        scheme = urllib.parse.urlsplit(base_url).scheme or "http"
+        url = f"{scheme}:{url}"
+    elif not url.lower().startswith(("http://", "https://")):
+        if not base_url:
+            return ""
+        url = urllib.parse.urljoin(base_url.rstrip("/") + "/", url)
+    path_part = urllib.parse.urlsplit(url).path.lower()
+    if path_part.endswith(_IMAGE_EXTENSIONS):
+        return url
+    if not strict_ext and "/i/" in path_part:
+        return url
+    return ""
+
+
+def extract_direct_url(payload: Any, base_url: str = "") -> str:
+    """从图床上传响应里提取图片直链；找不到返回空串（视为失败）。
+
+    递归挖掘任意嵌套层级，兼容真实 RangPic 响应
+    ``{"results": [{"image": {"links": {"bbcode": "[img]/i/..[/img]"}}}]}``
+    以及 links.direct / data.links.direct / direct_url 等变体；
+    links 里的 markdown/html/bbcode 嵌入代码也提取其中 URL。
+    相对路径用 base_url（图床地址）拼成完整直链。只认直链：
+    路径含 /i/ 或带图片扩展名，页面链接（如 /image/<id>）不冒充；
+    泛型 url/image_url 字段更严，只认图片扩展名。
+    """
+    dicts = list(_iter_dicts(payload))
+    if not dicts:
+        return ""
+    # 1) direct / direct_url 字段（任意层级，含 results[].image.links.direct）
+    for node in dicts:
+        for key in ("direct", "direct_url"):
+            value = node.get(key)
+            if isinstance(value, str):
+                url = _validate_direct_url(value, base_url, strict_ext=False)
+                if url:
+                    return url
+    # 2) links 字典里的 markdown/html/bbcode/url
+    for node in dicts:
+        links = node.get("links")
+        if not isinstance(links, dict):
+            continue
+        for key in (*_LINKS_EMBED_KEYS, "url"):
+            value = links.get(key)
+            if isinstance(value, str):
+                url = _validate_direct_url(value, base_url, strict_ext=False)
+                if url:
+                    return url
+    # 3) 泛型 url / image_url 字段：只认图片扩展名
+    for node in dicts:
+        for key in ("url", "image_url"):
+            value = node.get(key)
+            if isinstance(value, str):
+                url = _validate_direct_url(value, base_url, strict_ext=True)
+                if url:
+                    return url
+    return ""
+
+
+def _response_summary(raw: bytes, secrets: tuple[str, ...] = ()) -> str:
+    """响应摘要（截断 + 抹掉凭据），只用于日志/错误记录。"""
+    text = raw.decode("utf-8", "replace").strip()
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
+    text = re.sub(
+        r'(?i)("(?:token|password|authorization)"\s*:\s*")[^"]*(")',
+        r"\1***\2",
+        text,
+    )
+    # 上限放宽到 2000：真实响应 results[].image.links 在靠后位置，
+    # 截太短日志里看不到 links 全貌、无法定位解析问题。
+    return text[:2000] if text else "（空响应）"
+
+
+class RangPicClient:
+    """自建 RangPic 图床客户端（仅标准库 urllib）。
+
+    一批图共用一个实例：Token 模式直接带 Authorization: Bearer；
+    账号密码模式先 POST /api/auth/login 拿会话 Cookie 并复用。
+    同步阻塞 IO，调用方放线程执行器。上传带 expires_hours
+    （默认 72 小时过期）与 privacy；只认直链，拿不到直链抛
+    ImageHostError，整批按失败退避，不发半截清单。
+    """
+
+    def __init__(self, settings: Settings, timeout: float = 30.0):
+        self.settings = settings
+        self.timeout = timeout
+        self._opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+        )
+        self._logged_in = False
+
+    def _secrets(self) -> tuple[str, ...]:
+        return (self.settings.image_host_token, self.settings.image_host_password)
+
+    def _request(self, request: urllib.request.Request) -> bytes:
+        try:
+            with self._opener.open(request, timeout=self.timeout) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            body = exc.read() if hasattr(exc, "read") else b""
+            raise ImageHostError(
+                f"图床请求失败 HTTP {exc.code}："
+                f"{_response_summary(body, self._secrets())}"
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - 网络层失败统一转 ImageHostError
+            raise ImageHostError(f"图床请求失败：{exc}") from exc
+
+    def _ensure_login(self) -> None:
+        settings = self.settings
+        if settings.image_host_token or self._logged_in:
+            return
+        payload = json.dumps(
+            {
+                "username": settings.image_host_username,
+                "password": settings.image_host_password,
+            }
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            f"{settings.image_host_base_url}/api/auth/login",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        raw = self._request(request)
+        # 登录响应若明确 success=false 视为失败；其余以 Cookie 是否生效为准，
+        # 上传时 401 会再报错退避。
+        try:
+            data = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and data.get("success") is False:
+            raise ImageHostError(
+                "图床登录失败："
+                + _response_summary(raw, self._secrets())
+            )
+        self._logged_in = True
+
+    def upload(self, path: Path) -> str:
+        """上传一张图，返回直链；失败抛 ImageHostError。"""
+        settings = self.settings
+        if not settings.image_host_configured:
+            raise ImageHostError(
+                "图床未配置：请填 image_host_base_url，并填 "
+                "image_host_token 或 image_host_username/image_host_password"
+            )
+        self._ensure_login()
+        boundary = f"----forum-poster-{uuid.uuid4().hex}"
+        content_type = (
+            mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        )
+        chunks: list[bytes] = []
+
+        def add_field(name: str, value: str) -> None:
+            chunks.append(
+                (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                    f"{value}\r\n"
+                ).encode("utf-8")
+            )
+
+        add_field("privacy", settings.image_host_privacy or "public")
+        # 72 小时过期（默认）；0=不过期，原样传给图床。
+        add_field("expires_hours", str(settings.image_host_expires_hours))
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="file"; '
+                f'filename="{path.name}"\r\n'
+                f"Content-Type: {content_type}\r\n\r\n"
+            ).encode("utf-8")
+        )
+        chunks.append(path.read_bytes())
+        chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+        headers = {
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        }
+        if settings.image_host_token:
+            headers["Authorization"] = f"Bearer {settings.image_host_token}"
+        request = urllib.request.Request(
+            f"{settings.image_host_base_url}/api/upload",
+            data=b"".join(chunks),
+            headers=headers,
+            method="POST",
+        )
+        raw = self._request(request)
+        try:
+            payload = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            payload = None
+        url = extract_direct_url(payload, settings.image_host_base_url)
+        if not url:
+            raise ImageHostError(
+                "图床上传响应里没有直链（links.direct 等），按失败处理："
+                + _response_summary(raw, self._secrets())
+            )
+        return url
+
+
+_NUMBERED_TITLE_RE = re.compile(r"^(\d{1,2})\s*[.、)]\s*(.+)$")
+
+
+def build_link_text(
+    batch: Batch, body_text: str, urls: dict[int, str]
+) -> str:
+    """link 模式清单：批次标题 + 每条标题/点评后跟图床直链。
+
+    编号标题按编号配直链；无编号标题按顺序配；点评等续行跟在
+    所属条目下、直链之前；实况图/原帖附带行保留原样放末尾；
+    正文没提到的图在末尾按序号补直链，保证每张直链恰好出现一次。
+    """
+    header = f"{batch.label} 热帖"
+    if batch.total > 1:
+        header += f"（共 {batch.total} 张）"
+    lines = [header]
+    if batch.missing:
+        lines.append(
+            f"⚠️ 第 {'、'.join(str(i) for i in batch.missing)} 张"
+            "还没到，先推已有的。"
+        )
+    appendix: list[str] = []
+    # 条目缓冲：[index|None, [行...]]，flush 时在末尾补直链。
+    current: list[Any] | None = None
+    used: set[int] = set()
+    sequential = sorted(urls)
+
+    def flush() -> None:
+        nonlocal current
+        if current is None:
+            return
+        index, item_lines = current
+        lines.extend(item_lines)
+        if index is not None and index in urls and index not in used:
+            lines.append(urls[index])
+            used.add(index)
+        current = None
+
+    for line in clean_body_titles(body_text):
+        if ("实况图" in line or "原帖附带" in line) and "http" in line:
+            appendix.append(line)
+            continue
+        match = _NUMBERED_TITLE_RE.match(line)
+        if match:
+            flush()
+            current = [int(match.group(1)), [line]]
+            continue
+        if current is not None and (
+            "点评" in line[:12] or current[1][-1].endswith(("：", ":"))
+        ):
+            current[1].append(line)
+            continue
+        # 无编号标题：按顺序配下一张未用直链。
+        flush()
+        nxt = next((i for i in sequential if i not in used), None)
+        current = [nxt, [line]]
+        if nxt is not None:
+            # 先占位，避免后续无编号标题重复配同一张；flush 时才记 used，
+            # 这里用 used 占位并在 flush 前保持一致。
+            used.add(nxt)
+            current[0] = nxt
+            # flush 里会因已 used 而跳过补链，改为直接在此后处理：
+            lines.extend(current[1])
+            lines.append(urls[nxt])
+            current = None
+    flush()
+    for index in sequential:
+        if index not in used:
+            lines.append(f"{index}. {urls[index]}")
+            used.add(index)
+    lines.extend(appendix)
+    return "\n".join(lines)
+
+
+def build_merged_chain(
+    intro_text: str, image_paths: list[Path], sender_name: str = "丛雨"
+) -> MessageChain | None:
+    """把清单文字+图片装成一个合并转发（Nodes）消息链。
+
+    AstrBot 的 Nodes 原本面向 QQ/OneBot；微信适配器是否支持取决于
+    适配器实现，不支持时发送会失败或被拆开，调用方需回退逐条发送。
+    组件不可用（旧版 AstrBot）时返回 None。
+    """
+    if Node is None or Nodes is None or Plain is None or CompImage is None:
+        return None
+    nodes = [Node(uin=10000, name=sender_name, content=[Plain(intro_text)])]
+    for path in image_paths:
+        try:
+            image = CompImage.fromFileSystem(str(path))
+        except Exception:
+            image = CompImage(file=str(path))
+        nodes.append(Node(uin=10000, name=sender_name, content=[image]))
+    chain = MessageChain()
+    chain.chain = [Nodes(nodes=nodes)]
+    return chain
+
+
 # --------------------------------------------------------------------- plugin
 @register(
     PLUGIN_NAME,
@@ -1245,6 +1656,8 @@ class ForumPosterPlugin(Star):
         self.state = StateStore(self._data_dir / "state.json")
         # 测试注入点：可替换为假 IMAP 工厂；生产环境为 None 用 imaplib。
         self._imap_factory: Callable | None = None
+        # 测试注入点：可替换图床上传（settings, path) -> 直链；生产为 None。
+        self._image_host_uploader: Callable | None = None
         self._poll_task: asyncio.Task[None] | None = None
         self._poll_lock = asyncio.Lock()
         self._closing = False
@@ -1408,6 +1821,56 @@ class ForumPosterPlugin(Star):
         force = "强制" in text or "force" in text.lower()
         result = await self.poll_once(force=force)
         yield event.plain_result(result)
+
+    @filter.command("测试合并转发", alias={"forum_test_merged"})
+    async def test_merged(self, event: AstrMessageEvent):
+        """发一条合并转发测试消息，验证当前平台适配器是否支持。"""
+        event.stop_event()
+        settings = self._settings()
+        # 找一张最近归档的图当测试图片，没有就只发文字节点。
+        image_paths: list[Path] = []
+        archive = settings.archive_path
+        if archive.is_dir():
+            candidates = sorted(
+                (
+                    f
+                    for f in archive.rglob("*")
+                    if f.is_file() and f.suffix.lower() in IMAGE_SUFFIXES
+                ),
+                key=lambda f: f.stat().st_mtime,
+                reverse=True,
+            )
+            if candidates:
+                image_paths = [candidates[0]]
+        chain = build_merged_chain(
+            "合并转发测试 · 这是第一条（清单文字）\n"
+            "如果你看到的是一个可点开的聊天记录框，说明适配器支持合并转发；"
+            "如果看到逐条消息或没收到，说明不支持，请保持 merged_forward 关闭。",
+            image_paths,
+        )
+        if chain is None:
+            yield event.plain_result(
+                "当前 AstrBot 版本没有合并转发组件（Nodes），无法测试。"
+            )
+            return
+        try:
+            sent = await self.context.send_message(
+                event.unified_msg_origin, chain
+            )
+        except Exception as exc:  # noqa: BLE001
+            yield event.plain_result(
+                f"合并转发发送失败（适配器大概率不支持）：{exc}"
+            )
+            return
+        if sent is False:
+            yield event.plain_result(
+                "合并转发未发送：没找到本会话对应的平台实例。"
+            )
+            return
+        yield event.plain_result(
+            "已发送合并转发测试。看到聊天记录框=支持，可在插件配置开启 "
+            "merged_forward；看到逐条/乱码/没收到=不支持，保持关闭即可。"
+        )
 
     # ---------------------------------------------------------------- polling
     async def _poll_loop(self) -> None:
@@ -1855,9 +2318,14 @@ class ForumPosterPlugin(Star):
 
     def _push_status_lines(self, settings: Settings) -> list[str]:
         """状态命令附加行：待推送、最近推送结果、退避批次。"""
+        mode_text = "图床链接" if settings.is_link_mode else "图片"
+        host_text = (
+            "图床已配置" if settings.image_host_configured else "图床未配置"
+        )
         lines = [
+            f"推送模式：{mode_text}（{host_text}）",
             f"待推送：{self.state.data.get('last_pending_batches', 0)} 批 / "
-            f"{self.state.data.get('last_pending', 0)} 张"
+            f"{self.state.data.get('last_pending', 0)} 张",
         ]
         result = self.state.data.get("last_push_result") or {}
         if isinstance(result, dict) and result.get("at"):
@@ -2047,6 +2515,182 @@ class ForumPosterPlugin(Star):
             return False
         return True
 
+    async def _push_batch_link(
+        self,
+        batch: Batch,
+        settings: Settings,
+        body_text: str,
+        paths: dict[int, Path],
+    ) -> tuple[bool, int]:
+        """link 模式：逐张上传图床拿直链，再发文字清单（标题+点评+直链）。
+
+        上传全部成功才发清单，任一失败整批返回失败走现有退避
+        （邮件不标已读、下一轮重试），不发半截链接清单；已上传
+        成功的直链记进 state（image_host_url），重试不重复上传。
+        逐会话送达沿用 intro 分片记录，防重复发送。
+        """
+        loop = asyncio.get_running_loop()
+        client = RangPicClient(settings)
+        urls: dict[int, str] = {}
+        for index in sorted(paths):
+            local = batch.items[index]
+            record = self.state.seen.setdefault(local.key, {})
+            cached = _as_str(record.get("image_host_url"))
+            if cached:
+                urls[index] = cached
+                continue
+            try:
+                if self._image_host_uploader is not None:
+                    url = await loop.run_in_executor(
+                        None, self._image_host_uploader, settings, paths[index]
+                    )
+                else:
+                    url = await loop.run_in_executor(
+                        None, client.upload, paths[index]
+                    )
+            except Exception as exc:  # noqa: BLE001 - 上传失败整批退避
+                logger.warning(
+                    "论坛图 %s 上传图床失败，整批下一轮重试：%s",
+                    local.name,
+                    exc,
+                )
+                self._record_push_result(
+                    ok=False,
+                    label=batch.label,
+                    error=f"图床上传失败（{local.name}）：{exc}",
+                )
+                self.state.data["last_error"] = (
+                    f"图床上传失败（{local.name}）：{exc}"
+                )
+                self.state.save()
+                return False, 0
+            if not _as_str(url):
+                self._record_push_result(
+                    ok=False,
+                    label=batch.label,
+                    error=f"图床上传未返回直链（{local.name}）",
+                )
+                self.state.save()
+                return False, 0
+            urls[index] = _as_str(url)
+            record["image_host_url"] = urls[index]
+            self.state.save()
+            logger.info(
+                "论坛图 %s 已上传图床（直链，%d 小时过期）。",
+                local.name,
+                settings.image_host_expires_hours,
+            )
+
+        chunks = split_body_chunks(build_link_text(batch, body_text, urls))
+
+        def recorded_umos(field_name: str) -> set[str]:
+            result: set[str] | None = None
+            for local in batch.items.values():
+                record = self.state.seen.get(local.key, {})
+                sent_umos = set(record.get(field_name) or [])
+                result = sent_umos if result is None else result & sent_umos
+            return result or set()
+
+        def mark_recorded(field_name: str, umo: str) -> None:
+            for local in batch.items.values():
+                record = self.state.seen.get(local.key)
+                if record is not None:
+                    umos = record.setdefault(field_name, [])
+                    if umo not in umos:
+                        umos.append(umo)
+            self.state.save()
+
+        already_sent = recorded_umos("pushed_umos")
+        for umo in list(self.state.bound_umos):
+            if umo in already_sent:
+                continue
+            intro_done = (
+                umo in recorded_umos("intro_sent_umos")
+                or umo in recorded_umos("body_sent_umos")
+                or umo in recorded_umos("header_sent_umos")
+            )
+            if not intro_done:
+                for chunk_index, chunk in enumerate(chunks):
+                    done_chunks: set[int] | None = None
+                    for local in batch.items.values():
+                        record = self.state.seen.get(local.key, {})
+                        sent_parts = record.get("intro_sent_parts") or {}
+                        done = set(sent_parts.get(umo) or [])
+                        done_chunks = (
+                            done if done_chunks is None else done_chunks & done
+                        )
+                    if done_chunks and chunk_index in done_chunks:
+                        continue
+                    try:
+                        sent = await self.context.send_message(
+                            umo, MessageChain().message(chunk)
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.exception(
+                            "向 %s 推送论坛图床链接清单失败：%s",
+                            umo,
+                            batch.label,
+                        )
+                        self._record_push_result(
+                            ok=False,
+                            label=batch.label,
+                            error=f"图床链接清单发送失败：{exc}",
+                        )
+                        self.state.save()
+                        return False, 0
+                    if sent is False:
+                        logger.warning(
+                            "未找到会话 %s 对应的平台实例，论坛图床链接"
+                            "清单未推送：%s。",
+                            umo,
+                            batch.label,
+                        )
+                        self._record_push_result(
+                            ok=False,
+                            label=batch.label,
+                            error=(
+                                "图床链接清单发送失败：平台实例未找到"
+                                f"（会话 {umo}）"
+                            ),
+                        )
+                        self.state.save()
+                        return False, 0
+                    for local in batch.items.values():
+                        record = self.state.seen.get(local.key)
+                        if record is not None:
+                            sent_parts = record.setdefault(
+                                "intro_sent_parts", {}
+                            )
+                            done = sent_parts.setdefault(umo, [])
+                            if chunk_index not in done:
+                                done.append(chunk_index)
+                    self.state.save()
+                mark_recorded("intro_sent_umos", umo)
+                mark_recorded("body_sent_umos", umo)
+                mark_recorded("header_sent_umos", umo)
+            mark_recorded("pushed_umos", umo)
+
+        now = datetime.now(timezone.utc).isoformat()
+        for local in batch.items.values():
+            record = self.state.seen.get(local.key)
+            if record is not None:
+                record["status"] = "pushed"
+                record["pushed_at"] = now
+                record.pop("next_retry_at", None)
+        self._record_push_result(
+            ok=True, label=batch.label, batches=1, images=len(paths)
+        )
+        self.state.save()
+        for local in batch.items.values():
+            self._move_to_archive(local, settings)
+        logger.info(
+            "已推送论坛图床链接：%s，%d 张到 %d 个会话。",
+            batch.label,
+            len(paths),
+            len(self.state.bound_umos),
+        )
+        return True, len(paths)
+
     async def _push_batch(
         self, batch: Batch, settings: Settings, body_text: str = ""
     ) -> tuple[bool, int]:
@@ -2089,6 +2733,11 @@ class ForumPosterPlugin(Star):
                 )
                 self.state.save()
                 return False, 0
+
+        # link 模式：上传图床只发直链文字，不分段/不发图，
+        # merged_forward 在 link 模式下忽略。
+        if settings.is_link_mode:
+            return await self._push_batch_link(batch, settings, body_text, paths)
 
         # 图片分段/压缩是 CPU+IO，放线程执行器，不阻塞事件循环。
         segments_dir = settings.archive_path / "segments"
@@ -2155,6 +2804,55 @@ class ForumPosterPlugin(Star):
         for umo in list(self.state.bound_umos):
             if umo in already_sent:
                 continue
+            # 0) 合并转发模式（实验，配置 merged_forward 开启时）：
+            #    整批装进一个合并转发框一次发送；失败回退下面的逐条发送。
+            #    只在该会话还没收到任何一部分时尝试，避免重复。
+            if settings.merged_forward:
+                intro_already = (
+                    umo in recorded_umos("intro_sent_umos")
+                    or umo in recorded_umos("body_sent_umos")
+                    or umo in recorded_umos("header_sent_umos")
+                )
+                any_part_done = any(
+                    (self.state.seen.get(local.key, {}).get("delivered_parts") or {}).get(umo)
+                    for local in batch.items.values()
+                )
+                if not intro_already and not any_part_done:
+                    merged_chain = build_merged_chain(
+                        "\n".join(intro_chunks),
+                        [part.path for part in all_parts],
+                    )
+                    merged_sent = False
+                    if merged_chain is not None:
+                        try:
+                            result = await self.context.send_message(
+                                umo, merged_chain
+                            )
+                            merged_sent = result is not False
+                        except Exception:  # noqa: BLE001
+                            logger.exception(
+                                "合并转发推送失败，回退逐条发送：%s", batch.label
+                            )
+                    if merged_sent:
+                        mark_recorded("intro_sent_umos", umo)
+                        mark_recorded("body_sent_umos", umo)
+                        mark_recorded("header_sent_umos", umo)
+                        for part in all_parts:
+                            local = batch.items[part.index]
+                            record = self.state.seen.setdefault(local.key, {})
+                            delivered = record.setdefault("delivered_parts", {})
+                            done = set(delivered.get(umo) or [])
+                            delivered[umo] = sorted(done | {part.key})
+                        self.state.save()
+                        mark_recorded("pushed_umos", umo)
+                        logger.info(
+                            "已合并转发推送：%s 到 %s。", batch.label, umo
+                        )
+                        continue
+                    logger.warning(
+                        "合并转发未成功（适配器可能不支持），逐条发送：%s",
+                        batch.label,
+                    )
             # 1) 批次标题 + 标题清单合并一条文字（过长拆条，逐条记录；
             #    兼容旧版 body/header 送达记录，升级前已发过的不重发）
             intro_done = (

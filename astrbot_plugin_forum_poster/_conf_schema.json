@@ -9,7 +9,13 @@
     "type": "string",
     "default": "email",
     "description": "来源模式",
-    "hint": "email=IMAP轮询邮箱附件（默认，推荐）；folder=监听NAS本地文件夹（旧版方式，需填watch_dir）。"
+    "hint": "默认邮件模式（推荐）；选本地文件夹监听时需填 watch_dir。",
+    "options": ["email", "folder"],
+    "labels": ["邮件（IMAP轮询）", "本地文件夹监听"],
+    "subtitles": [
+      "IMAP轮询邮箱附件，默认推荐",
+      "监听NAS本地文件夹（旧版方式，需填watch_dir）"
+    ]
   },
   "imap_host": {
     "type": "string",
@@ -43,6 +49,7 @@
   "imap_password": {
     "type": "string",
     "default": "",
+    "secret": true,
     "description": "邮箱授权码（必填）",
     "hint": "填邮箱授权码/应用专用密码，不是邮箱或QQ登录密码。QQ邮箱：网页版 设置→账户→POP3/IMAP/SMTP服务 开启IMAP后生成授权码。"
   },
@@ -149,5 +156,66 @@
     "default": "",
     "description": "安静时段",
     "hint": "例如 23-8 表示23点到次日8点不推送、新图先攒着；留空表示全天推送。「立即检查论坛图 强制」可绕过。"
+  },
+  "merged_forward": {
+    "type": "bool",
+    "default": false,
+    "description": "合并转发推送（实验）",
+    "hint": "开启后整批装进一个合并转发框发送，失败自动回退逐条。微信适配器多半不支持，先发「测试合并转发」确认看到聊天记录框再开启。"
+  },
+  "push_mode": {
+    "type": "string",
+    "default": "image",
+    "description": "推送模式",
+    "hint": "默认直接发图片；选图床链接时需填下方图床配置。",
+    "options": ["image", "link"],
+    "labels": ["图片", "图床链接"],
+    "subtitles": [
+      "清单文字后逐张发送图片",
+      "上传自建RangPic图床，只发直链清单（点开直接是图片本身）"
+    ]
+  },
+  "image_host_base_url": {
+    "type": "string",
+    "default": "",
+    "description": "图床地址（link模式必填）",
+    "hint": "自建RangPic图床地址，如 http://1.2.3.4:17777（占位示例，换成你自己的地址，不要带末尾斜杠）。"
+  },
+  "image_host_token": {
+    "type": "string",
+    "default": "",
+    "secret": true,
+    "description": "图床API Token（优先）",
+    "hint": "在图床设置里签发API Token后填这里，上传时带 Authorization: Bearer。填了Token就不用填账号密码。"
+  },
+  "image_host_username": {
+    "type": "string",
+    "default": "",
+    "description": "图床账号（无Token时填）",
+    "hint": "无Token时填图床管理员账号，插件登录换会话Cookie上传。"
+  },
+  "image_host_password": {
+    "type": "string",
+    "default": "",
+    "secret": true,
+    "description": "图床密码（无Token时填）",
+    "hint": "图床账号密码，只填在插件配置里，不要发到聊天里。"
+  },
+  "image_host_expires_hours": {
+    "type": "int",
+    "default": 72,
+    "description": "图床图片过期（小时）",
+    "hint": "上传时带 expires_hours，默认72小时过期；0=不过期。链接过期后图片打不开。",
+    "slider": {
+      "min": 0,
+      "max": 8760,
+      "step": 1
+    }
+  },
+  "image_host_privacy": {
+    "type": "string",
+    "default": "public",
+    "description": "图床图片隐私",
+    "hint": "上传时带 privacy，默认 public（拿到直链即可看）；按你的图床约定改。"
   }
 }
