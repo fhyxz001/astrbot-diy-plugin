@@ -1,8 +1,8 @@
 name: astrbot_plugin_forum_poster
 display_name: 论坛热帖推送
-desc: 监听 NAS 本地文件夹，把按约定命名的论坛热帖截图归档并主动推送到绑定会话。
-short_desc: 本地文件夹新图自动推送（NGA / 小黑盒热帖截图）
-version: 1.1.0
+desc: IMAP 轮询邮箱附件（默认，QQ 邮箱开箱即用）或监听本地文件夹，把论坛热帖截图归档并主动推送到绑定会话，推送成功才标记邮件已读。
+short_desc: 邮件附件/本地文件夹新图自动推送（NGA / 小黑盒热帖截图）
+version: 1.2.0
 author: hexbkyoma
 astrbot_version: ">=4.0.0"
 support_platforms:

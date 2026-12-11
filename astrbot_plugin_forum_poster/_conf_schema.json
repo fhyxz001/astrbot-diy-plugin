@@ -1,1 +1,153 @@
-{"archive_dir":{"default":"","description":"归档目录","hint":"留空使用监听目录下的 archive 子目录，按日期分子目录；也可以填容器内的绝对路径。推送成功后原文件会移入归档。","type":"string"},"batch_wait_minutes":{"default":10,"description":"批次等待（分钟）","hint":"同一批图没凑齐总组数时最多等多久，超时先推已有的并注明缺组。0 表示不等。","slider":{"max":60,"min":0,"step":1},"type":"int"},"enabled":{"default":true,"description":"启用插件","hint":"关闭后停止扫描监听目录，也不再推送。","type":"bool"},"max_age_hours":{"default":72,"description":"图片最大年龄（小时）","hint":"文件修改时间超过这个时长的图永不推送，防止把旧图补推一遍。","slider":{"max":168,"min":1,"step":1},"type":"int"},"poll_interval_seconds":{"default":60,"description":"扫描间隔（秒）","hint":"每隔多少秒扫描一次监听目录。","slider":{"max":600,"min":5,"step":5},"type":"int"},"prefix":{"default":"forum_","description":"论坛图文件名前缀","hint":"只推送文件名以此前缀开头的图。命名约定：forum_nga_20261211_1351_01of02.jpg；.tmp- 开头和隐藏文件会被忽略。","type":"string"},"quiet_hours":{"default":"","description":"安静时段","hint":"例如 23-8 表示 23 点到次日 8 点不推送、新图先攒着；留空表示全天推送。「立即检查论坛图 强制」可绕过。","type":"string"},"watch_dir":{"default":"","description":"监听文件夹路径（必填）","hint":"NAS 上 WebDAV 共享的 muse 文件夹在 AstrBot 容器/宿主机上的实际路径，例如 /volume1/Photos/muse 或容器内挂载路径。助手上传的新图会落到这里，插件扫描此目录推送。","type":"string"}}
+{
+  "enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "启用插件",
+    "hint": "关闭后停止轮询邮箱/扫描监听目录，也不再推送。"
+  },
+  "source_mode": {
+    "type": "string",
+    "default": "email",
+    "description": "来源模式",
+    "hint": "email=IMAP轮询邮箱附件（默认，推荐）；folder=监听NAS本地文件夹（旧版方式，需填watch_dir）。"
+  },
+  "imap_host": {
+    "type": "string",
+    "default": "imap.qq.com",
+    "description": "IMAP服务器",
+    "hint": "QQ邮箱默认 imap.qq.com；其他邮箱填其IMAP服务器地址。"
+  },
+  "imap_port": {
+    "type": "int",
+    "default": 993,
+    "description": "IMAP端口",
+    "hint": "SSL一般993，明文/STARTTLS一般143。",
+    "slider": {
+      "min": 1,
+      "max": 65535,
+      "step": 1
+    }
+  },
+  "imap_ssl": {
+    "type": "bool",
+    "default": true,
+    "description": "IMAP使用SSL",
+    "hint": "QQ邮箱保持开启（993端口）。关闭时走明文并尽量STARTTLS。"
+  },
+  "imap_username": {
+    "type": "string",
+    "default": "",
+    "description": "邮箱地址（必填）",
+    "hint": "收件邮箱的完整地址，例如你的QQ邮箱地址。"
+  },
+  "imap_password": {
+    "type": "string",
+    "default": "",
+    "description": "邮箱授权码（必填）",
+    "hint": "填邮箱授权码/应用专用密码，不是邮箱或QQ登录密码。QQ邮箱：网页版 设置→账户→POP3/IMAP/SMTP服务 开启IMAP后生成授权码。"
+  },
+  "imap_folder": {
+    "type": "string",
+    "default": "INBOX",
+    "description": "IMAP文件夹",
+    "hint": "一般保持 INBOX。"
+  },
+  "sender_filter": {
+    "type": "string",
+    "default": "",
+    "description": "发件人过滤（强烈建议填）",
+    "hint": "只处理这个发件人发来的邮件，填发送方（助手）邮箱地址。留空表示不限制发件人，不推荐。"
+  },
+  "subject_prefix": {
+    "type": "string",
+    "default": "[forum-poster]",
+    "description": "主题前缀",
+    "hint": "只处理主题包含此前缀的未读邮件，发送方主题约定：[forum-poster] nga 20261211_1451 01of02。"
+  },
+  "mark_seen_after_push": {
+    "type": "bool",
+    "default": true,
+    "description": "推送成功后标记已读",
+    "hint": "推送成功才把邮件标为已读；推送失败不标，下轮重试。"
+  },
+  "delete_after_push": {
+    "type": "bool",
+    "default": false,
+    "description": "推送成功后删除邮件",
+    "hint": "开启后推送成功会删除原邮件，谨慎开启。"
+  },
+  "download_dir": {
+    "type": "string",
+    "default": "",
+    "description": "附件下载目录",
+    "hint": "留空使用插件数据目录下的 inbox 子目录；也可填容器内绝对路径。"
+  },
+  "max_attachment_mb": {
+    "type": "int",
+    "default": 20,
+    "description": "附件大小上限（MB）",
+    "hint": "超过此大小的附件跳过不推送。",
+    "slider": {
+      "min": 1,
+      "max": 200,
+      "step": 1
+    }
+  },
+  "watch_dir": {
+    "type": "string",
+    "default": "",
+    "description": "监听文件夹路径（folder模式必填）",
+    "hint": "仅 source_mode=folder 时需要：NAS共享文件夹在AstrBot容器/宿主机上的实际路径。"
+  },
+  "archive_dir": {
+    "type": "string",
+    "default": "",
+    "description": "归档目录",
+    "hint": "留空：邮件模式用下载目录下archive，文件夹模式用监听目录下archive，按日期分子目录。推送成功后原文件移入归档。"
+  },
+  "poll_interval_seconds": {
+    "type": "int",
+    "default": 60,
+    "description": "轮询/扫描间隔（秒）",
+    "hint": "每隔多少秒检查一次邮箱或监听目录。",
+    "slider": {
+      "min": 5,
+      "max": 600,
+      "step": 5
+    }
+  },
+  "prefix": {
+    "type": "string",
+    "default": "forum_",
+    "description": "论坛图文件名前缀",
+    "hint": "只推送文件名以此前缀开头的图。命名约定：forum_nga_20261211_1451_01of02.png；.tmp-开头和隐藏文件忽略。"
+  },
+  "batch_wait_minutes": {
+    "type": "int",
+    "default": 10,
+    "description": "批次等待（分钟）",
+    "hint": "同一批图没凑齐总组数时最多等多久，超时先推已有的并注明缺组。0表示不等。",
+    "slider": {
+      "min": 0,
+      "max": 60,
+      "step": 1
+    }
+  },
+  "max_age_hours": {
+    "type": "int",
+    "default": 72,
+    "description": "最大年龄（小时）",
+    "hint": "邮件Date（文件夹模式为文件修改时间）超过这个时长的图永不推送，防止旧图补推。",
+    "slider": {
+      "min": 1,
+      "max": 168,
+      "step": 1
+    }
+  },
+  "quiet_hours": {
+    "type": "string",
+    "default": "",
+    "description": "安静时段",
+    "hint": "例如 23-8 表示23点到次日8点不推送、新图先攒着；留空表示全天推送。「立即检查论坛图 强制」可绕过。"
+  }
+}
