@@ -1,16 +1,18 @@
 """AstrBot 论坛热帖截图推送插件（邮件版，兼容本地文件夹监听）。
 
-默认链路（source_mode=email）：外部巡查任务把拼好的论坛帖子截图作为
+默认链路（source_mode=email）：外部巡查任务把论坛帖子截图（一帖一张）作为
 邮件附件发到指定邮箱；本插件用 IMAP（仅标准库 imaplib + email）定时
 轮询主题匹配且在年龄窗口内的邮件（已读未读都拉，靠 Message-ID
 去重），下载符合约定的附件，归档并通过 AstrBot 主动消息推送到
 已绑定的会话。推送成功后才把邮件标记已读（可配置推送后删除）。
 
 邮件协议约定（发送方遵守）：
-    主题：[forum-poster] nga 20261211_1451 01of02   （小黑盒写 xhh）
-    附件：forum_nga_20261211_1451_01of02.png（也兼容 .jpg 等图片扩展名）
-    正文：纯文本，可含帖子标题 + 链接清单，推送时会先作为文字消息发出
-          （过长截断）。一封邮件可带同批多张附件，也可一组一封。
+    主题：[forum-poster] nga 20261211_1451 01of05   （小黑盒写 xhh）
+    附件：forum_nga_20261211_1451_01of05.png … 05of05.png
+          （一帖一张图，附件数 = 帖子数；也兼容 .jpg 等图片扩展名）
+    正文：纯文本，只列帖子标题（每行一个，可带编号），不要回复数和
+          原帖链接。推送时与批次标题合并成一条文字消息，旧格式正文
+          里的链接/计数会被清洗掉。一封邮件可带同批全部附件，也可拆多封。
 
 兼容链路（source_mode=folder，v1.1.0 行为）：巡查任务把截图按约定命名
 放进 NAS 本地共享文件夹，本插件定时扫描该文件夹推送，推完移入归档。
@@ -18,12 +20,12 @@
 ``.tmp-`` 开头和隐藏文件，避免读到传一半的文件。
 
 约定文件名（两种模式相同）：
-    forum_<来源>_<YYYYMMDD>_<HHMM>_<序号>of<总组数>.png|.jpg
-    例如 forum_nga_20261211_1451_01of02.png、forum_xhh_20261211_1451_01of01.png
+    forum_<来源>_<YYYYMMDD>_<HHMM>_<序号>of<总张数>.png|.jpg
+    例如 forum_nga_20261211_1451_01of05.png、forum_xhh_20261211_1451_01of01.png
 
 - 来源 nga = NGA 晴风村，xhh = 小黑盒情投一盒，其他来源原样显示；
-- 同一批次（来源 + 日期 + 时间相同）的图凑齐总组数后一起推送，
-  超过 batch_wait_minutes 还没凑齐就先推已有的，并注明缺组；
+- 同一批次（来源 + 日期 + 时间相同）的图凑齐总张数后一起推送，
+  超过 batch_wait_minutes 还没凑齐就先推已有的，并注明缺哪张；
 - 不符合命名约定的图只要带配置的前缀，也会作为单图批次推送
   （邮件模式下附件同样按此规则过滤）。
 
@@ -73,13 +75,14 @@ except Exception:  # pragma: no cover - 兼容测试或旧版 AstrBot
 
 
 PLUGIN_NAME = "astrbot_plugin_forum_poster"
-PLUGIN_VERSION = "1.2.1"
+PLUGIN_VERSION = "1.2.2"
 # 邮件正文单条文字消息上限（字符）；更长的清单按行拆成多条顺序发送。
 MAX_BODY_CHARS = 1500
 # 同一批次多封邮件正文合并后的总上限，防止异常正文无限膨胀。
 MAX_BODY_TOTAL_CHARS = 12000
-# 图片发送分段上限：超高图纵向切段，避免平台静默丢弃超大/超高图。
-MAX_SEGMENT_HEIGHT = 4500
+# 图片发送分段上限：主人微信实测 1125x12486 整图可正常收到，阈值放宽
+# 到 12000px，单帖图通常不切段；更高才纵向切段防平台静默丢弃。
+MAX_SEGMENT_HEIGHT = 12000
 SEGMENT_JPEG_QUALITY = 85
 SINGLE_JPEG_QUALITY = 88
 # 单轮最多拉取的未读邮件数，防止邮箱积压时一轮拉爆。
@@ -1168,6 +1171,55 @@ def split_body_chunks(
     return chunks
 
 
+# 旧格式正文清洗：URL、（回复114）/（评论150）/（点赞3）计数、重复标题行。
+_BODY_URL_RE = re.compile(r"https?://\S+")
+_BODY_COUNT_RE = re.compile(r"[（(]\s*(?:回复|评论|点赞)\s*\d+\s*[)）]")
+_BODY_HEADER_RE = re.compile(
+    r"^(?:NGA\s*晴风村|小黑盒\s*情投一盒)\s*[·・\-—].*"
+    r"(?:热门新帖|热帖).*\d+\s*条$"
+)
+
+
+def clean_body_titles(body_text: str) -> list[str]:
+    """把邮件正文清洗成纯标题清单（防御旧格式）。
+
+    每行删掉 URL 和「（回复114）」类计数括号（标题本身的其他括号
+    保留），删掉形如「NGA 晴风村 · 2026-12-11 14:36 热门新帖 5 条」
+    的重复标题行（同批多封合并时每封首行都可能有），去掉空行，
+    保留原有编号与顺序。
+    """
+    titles: list[str] = []
+    for raw_line in (body_text or "").splitlines():
+        line = _BODY_URL_RE.sub("", raw_line)
+        line = _BODY_COUNT_RE.sub("", line)
+        line = re.sub(r"\s+", " ", line).strip(" \t-—·")
+        if not line:
+            continue
+        if _BODY_HEADER_RE.match(line):
+            continue
+        titles.append(line)
+    return titles
+
+
+def build_intro_text(batch: Batch, body_text: str = "") -> str:
+    """合并批次标题与标题清单为一条文字消息（v1.2.2 推送格式）。
+
+    第一行如「🖼️ NGA 晴风村 · 12-11 14:36 热帖（共 5 张）」，
+    缺张提示紧随其后，下面每行一个帖子标题；没有正文时只有标题行。
+    """
+    header = f"🖼️ {batch.label} 热帖"
+    if batch.total > 1:
+        header += f"（共 {batch.total} 张）"
+    lines = [header]
+    if batch.missing:
+        lines.append(
+            f"⚠️ 第 {'、'.join(str(i) for i in batch.missing)} 张"
+            "还没到，先推已有的。"
+        )
+    lines.extend(clean_body_titles(body_text))
+    return "\n".join(lines)
+
+
 # --------------------------------------------------------------------- plugin
 @register(
     PLUGIN_NAME,
@@ -2000,12 +2052,13 @@ class ForumPosterPlugin(Star):
     ) -> tuple[bool, int]:
         """归档一批图并逐条推送到所有绑定会话；全部成功后移走原文件。
 
-        发送顺序（v1.2.1）：正文清单文字（过长按行拆多条）→ 批次标题
-        单独一条 → 每张图单独一条顺序发送。超高图先切成 ≤4500px 的
-        JPEG 段、普通图转 JPEG 压缩（Pillow 缺失/解码失败回退原图），
-        避免整批塞一条消息或超大图被平台静默丢弃。
-        逐会话逐段记录送达（body/header/delivered_parts），中途失败
-        重试只补没发成功的，不重复发已成功的文字/图/段。
+        发送顺序（v1.2.2）：批次标题与标题清单合并成一条文字消息
+        （只列标题，旧正文里的链接/计数会被清洗；过长按行拆多条）→
+        每张图单独一条顺序发送（一帖一图）。高度 >12000px 才切成
+        ≤12000px 的 JPEG 段、普通图转 JPEG 压缩（Pillow 缺失/解码
+        失败回退原图），避免整批塞一条消息或超大图被平台静默丢弃。
+        逐会话逐段记录送达（intro/delivered_parts），中途失败重试
+        只补没发成功的，不重复发已成功的文字/图/段。
         """
         paths: dict[int, Path] = {}
         for index in sorted(batch.items):
@@ -2047,15 +2100,7 @@ class ForumPosterPlugin(Star):
             )
             all_parts.extend(parts)
 
-        header = f"🖼️ {batch.label} 热帖"
-        if batch.total > 1:
-            header += f"（共 {batch.total} 组）"
-        if batch.missing:
-            header += (
-                f"\n⚠️ 第 {'、'.join(str(i) for i in batch.missing)} 组"
-                "还没到，先推已有的。"
-            )
-        body_chunks = split_body_chunks((body_text or "").strip())
+        intro_chunks = split_body_chunks(build_intro_text(batch, body_text))
 
         def recorded_umos(field_name: str) -> set[str]:
             """批次内所有文件都记录过送达的会话（交集）。"""
@@ -2110,36 +2155,42 @@ class ForumPosterPlugin(Star):
         for umo in list(self.state.bound_umos):
             if umo in already_sent:
                 continue
-            # 1) 正文清单（拆条发送，逐条记录送达）
-            if body_chunks and umo not in recorded_umos("body_sent_umos"):
-                for chunk_index, chunk in enumerate(body_chunks):
+            # 1) 批次标题 + 标题清单合并一条文字（过长拆条，逐条记录；
+            #    兼容旧版 body/header 送达记录，升级前已发过的不重发）
+            intro_done = (
+                umo in recorded_umos("intro_sent_umos")
+                or umo in recorded_umos("body_sent_umos")
+                or umo in recorded_umos("header_sent_umos")
+            )
+            if not intro_done:
+                for chunk_index, chunk in enumerate(intro_chunks):
                     done_chunks: set[int] | None = None
                     for local in batch.items.values():
                         record = self.state.seen.get(local.key, {})
-                        sent_parts = record.get("body_sent_parts") or {}
+                        sent_parts = record.get("intro_sent_parts") or {}
                         done = set(sent_parts.get(umo) or [])
                         done_chunks = (
                             done if done_chunks is None else done_chunks & done
                         )
                     if done_chunks and chunk_index in done_chunks:
                         continue
-                    if not await send_text(umo, chunk, "帖清单文字"):
+                    if not await send_text(umo, chunk, "热帖清单文字"):
                         return False, 0
                     for local in batch.items.values():
                         record = self.state.seen.get(local.key)
                         if record is not None:
-                            sent_parts = record.setdefault("body_sent_parts", {})
+                            sent_parts = record.setdefault(
+                                "intro_sent_parts", {}
+                            )
                             done = sent_parts.setdefault(umo, [])
                             if chunk_index not in done:
                                 done.append(chunk_index)
                     self.state.save()
+                mark_recorded("intro_sent_umos", umo)
+                # 同步旧字段，降级回旧版也不会重发清单/标题。
                 mark_recorded("body_sent_umos", umo)
-            # 2) 批次标题单独一条（图被平台丢弃时至少能看到标题定位）
-            if umo not in recorded_umos("header_sent_umos"):
-                if not await send_text(umo, header, "批次标题"):
-                    return False, 0
                 mark_recorded("header_sent_umos", umo)
-            # 3) 每张图/每段单独一条顺序发送，逐段记录送达
+            # 2) 每张图/每段单独一条顺序发送，逐段记录送达
             for part in all_parts:
                 local = batch.items[part.index]
                 record = self.state.seen.get(local.key)
@@ -2160,7 +2211,7 @@ class ForumPosterPlugin(Star):
                     else "尺寸未知（原图）"
                 )
                 logger.info(
-                    "发送论坛图 %s（组 %d/%d，段 %d/%d，%s，%d 字节）-> %s",
+                    "发送论坛图 %s（张 %d/%d，段 %d/%d，%s，%d 字节）-> %s",
                     part.path.name,
                     part.index,
                     batch.total,

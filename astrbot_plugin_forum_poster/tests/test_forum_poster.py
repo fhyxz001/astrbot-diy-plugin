@@ -346,13 +346,17 @@ async def run_email_tests() -> None:
         result = await plugin.poll_once()
         check("已推送 1 批" in result, f"邮件凑批推送：{result}")
         check(
-            len(context.sent) == 4,
-            "正文、标题、两张图逐条发送（共4条）",
+            len(context.sent) == 3,
+            "合并文字一条 + 两张图逐条发送（共3条）",
         )
+        intro = context.sent[0][1][0][1]
         check(
-            "帖子标题一" in context.sent[0][1][0][1]
-            and "帖子标题二" in context.sent[0][1][0][1],
-            "两封邮件正文按组号拼成完整清单先发",
+            intro.startswith("🖼️ NGA 晴风村")
+            and "热帖（共 2 张）" in intro
+            and "帖子标题一" in intro
+            and "帖子标题二" in intro
+            and "http" not in intro,
+            f"标题与清单合并一条、链接已清洗：{intro!r}",
         )
         check(
             context.sent[0][1][0][1].index("帖子标题一")
@@ -360,14 +364,9 @@ async def run_email_tests() -> None:
             "正文清单顺序与组号一致",
         )
         check(
-            [k for k, _ in context.sent[1][1]] == ["text"]
-            and "NGA" in context.sent[1][1][0][1],
-            "批次标题单独一条",
-        )
-        check(
-            [k for k, _ in context.sent[2][1]] == ["image"]
-            and [k for k, _ in context.sent[3][1]] == ["image"],
-            "NGA 两组图逐张单独发送（png+jpg 兼容）",
+            [k for k, _ in context.sent[1][1]] == ["image"]
+            and [k for k, _ in context.sent[2][1]] == ["image"],
+            "NGA 两张图逐张单独发送（png+jpg 兼容）",
         )
         check(fake.seen == {"1", "2"}, "推送成功才标记已读，无关邮件不动")
         check(not fake.deleted and not fake.expunged, "默认不删除邮件")
@@ -382,7 +381,7 @@ async def run_email_tests() -> None:
         # 去重：已推邮件无论已读未读再被搜到，都不重推
         fake.seen.clear()
         result = await plugin.poll_once()
-        check("没有新的" in result and len(context.sent) == 4, "Message-ID 去重不重推")
+        check("没有新的" in result and len(context.sent) == 3, "Message-ID 去重不重推")
         check(
             all(
                 "UNSEEN" not in [str(a) for a in criteria if a is not None]
@@ -577,15 +576,15 @@ async def run_v121_tests() -> None:
         check("推送失败" in result and not fake.seen, "第二张图失败整批不标已读")
         kinds = [k for _, chain in context.sent for k, _ in chain]
         check(
-            kinds == ["text", "text", "image"],
-            f"失败前已发正文+标题+第一张图：{kinds}",
+            kinds == ["text", "image"],
+            f"失败前已发合并文字+第一张图：{kinds}",
         )
         result = await plugin.poll_once(force=True)
         check("已推送 1 批" in result and fake.seen == {"1", "2"}, "重试成功标已读")
         kinds = [k for _, chain in context.sent for k, _ in chain]
         check(
-            kinds == ["text", "text", "image", "image"],
-            f"重试只补第二张图，正文/标题/第一张不重发：{kinds}",
+            kinds == ["text", "image", "image"],
+            f"重试只补第二张图，合并文字/第一张不重发：{kinds}",
         )
         delivered = [
             r.get("delivered_parts") or {}
@@ -608,18 +607,25 @@ async def run_v121_tests() -> None:
             tall = root / "forum_xhh_20261211_1436_01of01.png"
             Image.new("RGB", (300, 9600), (200, 180, 160)).save(tall)
             parts = main.prepare_send_parts(tall, root / "segments", 1)
-            check(len(parts) == 3, f"9600px 超高图切成3段：{len(parts)}")
             check(
-                all(part.height <= 4500 for part in parts)
-                and [part.height for part in parts] == [4500, 4500, 600],
-                "每段高度不超过4500px",
+                len(parts) == 1 and parts[0].height == 9600,
+                f"9600px 单帖图不切段（阈值12000）：{len(parts)}",
+            )
+            huge = root / "forum_xhh_20261211_1436_02of02.png"
+            Image.new("RGB", (300, 13000), (200, 180, 160)).save(huge)
+            parts = main.prepare_send_parts(huge, root / "segments", 2)
+            check(len(parts) == 2, f"13000px 超高图切成2段：{len(parts)}")
+            check(
+                all(part.height <= 12000 for part in parts)
+                and [part.height for part in parts] == [12000, 1000],
+                "每段高度不超过12000px",
             )
             check(
                 all(part.path.suffix == ".jpg" and part.width == 300 for part in parts),
                 "段为 JPEG 且宽度不变",
             )
             with Image.open(parts[0].path) as seg:
-                check(seg.size == (300, 4500), "段文件实际尺寸正确")
+                check(seg.size == (300, 12000), "段文件实际尺寸正确")
             check(tall.is_file(), "分段不影响原图")
             normal = root / "forum_nga_20261211_1436_01of01.png"
             Image.new("RGB", (400, 1000), (10, 20, 30)).save(normal)
@@ -629,12 +635,12 @@ async def run_v121_tests() -> None:
                 "普通图转 JPEG 压缩单段发送",
             )
 
-        # 超高图整批集成：正文+标题+3段逐条
+        # 超高图整批集成：合并文字+2段逐条
         with tempfile.TemporaryDirectory() as tmp:
             import io
 
             buffer = io.BytesIO()
-            Image.new("RGB", (300, 9600), (180, 200, 220)).save(
+            Image.new("RGB", (300, 13000), (180, 200, 220)).save(
                 buffer, format="PNG"
             )
             fake = FakeIMAP(
@@ -658,8 +664,8 @@ async def run_v121_tests() -> None:
             kinds = [k for _, chain in context.sent for k, _ in chain]
             check(
                 "已推送 1 批" in result
-                and kinds == ["text", "text", "image", "image", "image"],
-                f"超高图分3段逐条发送：{kinds}",
+                and kinds == ["text", "image", "image"],
+                f"超高图分2段逐条发送：{kinds}",
             )
     else:
         print("skip - Pillow 不可用，跳过分段用例")
@@ -728,6 +734,109 @@ async def run_v121_tests() -> None:
         )
         check("上次轮询匹配邮件：4 封" in status_text, "状态文案为匹配邮件")
 
+
+
+async def run_v122_tests() -> None:
+    """v1.2.2：合并文字消息、正文清洗、一帖一图、阈值12000。"""
+    # 正文清洗：旧格式（重复首行 + 计数 + 链接）只剩标题
+    old_body = (
+        "NGA 晴风村 · 2026-12-11 14:36 热门新帖 5 条\n"
+        "谈了五年，被绿一年（回复114） https://bbs.nga.cn/read.php?tid=48082904\n"
+        "认识不久的女生要礼物 什么情况？（回复83） https://bbs.nga.cn/read.php?tid=48081119\n"
+        "\n"
+        "女票这个搭配（认真问）像精神小妹吗（回复46） https://bbs.nga.cn/read.php?tid=48082816\n"
+    )
+    titles = main.clean_body_titles(old_body)
+    check(
+        titles
+        == [
+            "谈了五年，被绿一年",
+            "认识不久的女生要礼物 什么情况？",
+            "女票这个搭配（认真问）像精神小妹吗",
+        ],
+        f"旧正文清洗去首行/计数/链接、标题括号保留：{titles}",
+    )
+    xhh_titles = main.clean_body_titles(
+        "小黑盒 情投一盒 · 2026-12-11 14:36 热门新帖 2 条\n"
+        "1. 兄弟们彩礼没有底怎么办啊？（评论150） https://www.xiaoheihe.cn/app/bbs/link/199061532\n"
+        "2. 自从有了女朋友（点赞17） https://www.xiaoheihe.cn/app/bbs/link/199087324"
+    )
+    check(
+        xhh_titles == ["1. 兄弟们彩礼没有底怎么办啊？", "2. 自从有了女朋友"],
+        f"小黑盒旧正文清洗保留编号顺序：{xhh_titles}",
+    )
+    check(main.clean_body_titles("") == [], "空正文清洗为空清单")
+    check(
+        main.MAX_SEGMENT_HEIGHT == 12000, "分段阈值放宽到12000px"
+    )
+
+    # 合并文字：标题行 + 缺张提示 + 标题清单；无正文只有标题行
+    batch = main.Batch(
+        key="nga_20261211_1436",
+        label="NGA 晴风村 · 12-11 14:36",
+        total=5,
+        items={1: object(), 2: object(), 4: object(), 5: object()},
+    )
+    intro = main.build_intro_text(batch, old_body)
+    lines = intro.splitlines()
+    check(
+        lines[0] == "🖼️ NGA 晴风村 · 12-11 14:36 热帖（共 5 张）",
+        f"合并文字标题行：{lines[0]}",
+    )
+    check(
+        lines[1] == "⚠️ 第 3 张还没到，先推已有的。",
+        f"缺张提示在标题行下：{lines[1]}",
+    )
+    check(
+        lines[2:] == titles and "http" not in intro and "回复" not in intro,
+        "合并文字只列标题",
+    )
+    single = main.Batch(
+        key="xhh_20261211_1436",
+        label="小黑盒情投一盒 · 12-11 14:36",
+        total=1,
+        items={1: object()},
+    )
+    check(
+        main.build_intro_text(single, "")
+        == "🖼️ 小黑盒情投一盒 · 12-11 14:36 热帖",
+        "无正文时只发标题行",
+    )
+
+    # 一帖一图集成：5个附件一封邮件，正文只列标题，1条文字+5张图
+    with tempfile.TemporaryDirectory() as tmp:
+        attachments = tuple(
+            (f"forum_nga_20261211_1451_{i:02d}of05.png", f"png-{i}".encode())
+            for i in range(1, 6)
+        )
+        fake = FakeIMAP(
+            {
+                "1": make_email(
+                    subject="[forum-poster] nga 20261211_1451 01of05",
+                    body=old_body,
+                    attachments=attachments,
+                    message_id="<v122@example.com>",
+                )
+            }
+        )
+        context = FakeContext()
+        plugin = make_email_plugin(Path(tmp), fake, context)
+        result = await plugin.poll_once()
+        kinds = [k for _, chain in context.sent for k, _ in chain]
+        check(
+            "已推送 1 批" in result
+            and kinds == ["text"] + ["image"] * 5,
+            f"一帖一图：合并文字1条+图片5条：{kinds}",
+        )
+        intro_sent = context.sent[0][1][0][1]
+        check(
+            "共 5 张" in intro_sent
+            and "谈了五年，被绿一年" in intro_sent
+            and "http" not in intro_sent
+            and "回复114" not in intro_sent
+            and intro_sent.count("热门新帖") == 0,
+            f"集成推送文字只展示标题：{intro_sent!r}",
+        )
 
 
 async def run_search_fallback_tests() -> None:
@@ -966,7 +1075,7 @@ async def run() -> None:
         check("已推送 1 批" in result, "等待超时后推送已有组")
         check(
             any("还没到" in v for _, chain in context.sent for k, v in chain if k == "text"),
-            "标题注明缺组",
+            "标题注明缺哪张",
         )
         check(not part.exists(), "超时推送后原文件移入归档")
 
@@ -981,6 +1090,7 @@ async def run() -> None:
 
     await run_email_tests()
     await run_v121_tests()
+    await run_v122_tests()
     await run_search_fallback_tests()
     print("全部测试通过")
 
