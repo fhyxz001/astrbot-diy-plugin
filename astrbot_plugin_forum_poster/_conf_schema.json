@@ -62,7 +62,7 @@
     "type": "string",
     "default": "[forum-poster]",
     "description": "主题前缀",
-    "hint": "只处理主题包含此前缀的未读邮件，发送方主题约定：[forum-poster] nga 20261211_1451 01of02。"
+    "hint": "只处理主题包含此前缀、且在 max_age_hours 年龄窗口内的邮件（已读未读都拉，靠 Message-ID 去重），发送方主题约定：[forum-poster] nga 20261211_1451 01of02。"
   },
   "mark_seen_after_push": {
     "type": "bool",

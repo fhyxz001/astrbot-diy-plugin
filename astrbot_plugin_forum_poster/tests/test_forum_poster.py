@@ -88,10 +88,17 @@ class FakeContext:
     def __init__(self):
         self.sent = []
         self.fail = False
+        # 第几次图片发送返回 False（0=不失败），用于逐图防重发测试。
+        self.fail_image_at = 0
+        self.image_attempts = 0
 
     async def send_message(self, umo, chain):
         if self.fail:
             return False
+        if any(kind == "image" for kind, _ in chain.chain):
+            self.image_attempts += 1
+            if self.image_attempts == self.fail_image_at:
+                return False
         self.sent.append((umo, list(chain.chain)))
         return True
 
@@ -129,13 +136,25 @@ def make_email(
 class FakeIMAP:
     """假 IMAP：messages 为 uid(str) -> 原始邮件字节。"""
 
-    def __init__(self, messages=None, login_error=None):
+    def __init__(
+        self,
+        messages=None,
+        login_error=None,
+        subject_search_empty=False,
+        reject_since=False,
+    ):
         self.messages = dict(messages or {})
         self.seen = set()
         self.deleted = set()
         self.expunged = False
         self.login_error = login_error
         self.search_criteria = []
+        # 模拟 QQ：SUBJECT 搜索返回 OK 但空结果（方括号匹配问题）。
+        self.subject_search_empty = subject_search_empty
+        # 模拟服务器拒绝 SINCE 条件，触发 UNSEEN 兜底。
+        self.reject_since = reject_since
+        self.full_fetches = []
+        self.header_fetches = []
 
     def login(self, user, password):
         if self.login_error:
@@ -149,11 +168,41 @@ class FakeIMAP:
         command = command.lower()
         if command == "search":
             self.search_criteria.append(args)
-            uids = [u for u in self.messages if u not in self.seen]
+            criteria = [str(a) for a in args if a is not None]
+            if self.reject_since and "SINCE" in criteria:
+                return "NO", [b"SINCE not supported"]
+            if self.subject_search_empty and "SUBJECT" in criteria:
+                return "OK", [b""]
+            uids = list(self.messages)
+            if "UNSEEN" in criteria:
+                uids = [u for u in uids if u not in self.seen]
+            if "SUBJECT" in criteria:
+                needle = criteria[criteria.index("SUBJECT") + 1].strip('"').lower()
+                matched = []
+                for u in uids:
+                    msg = email.message_from_bytes(self.messages[u])
+                    if needle in str(msg.get("Subject", "")).lower():
+                        matched.append(u)
+                uids = matched
+            # SINCE 在假服务器里不做日期过滤（本地 Date 过滤兜底）。
             return "OK", [" ".join(uids).encode()]
         if command == "fetch":
             uid = str(args[0])
             raw = self.messages[uid]
+            spec = str(args[1]) if len(args) > 1 else ""
+            if "HEADER.FIELDS" in spec:
+                self.header_fetches.append(uid)
+                msg = email.message_from_bytes(raw)
+                header = "".join(
+                    f"{k}: {msg.get(k)}\r\n"
+                    for k in ("Message-ID", "From", "Subject", "Date")
+                    if msg.get(k)
+                ).encode() + b"\r\n"
+                return "OK", [
+                    (f"{uid} (UID {uid} BODY[HEADER] {{{len(header)}}})".encode(), header),
+                    b")",
+                ]
+            self.full_fetches.append(uid)
             return "OK", [(f"{uid} (UID {uid} BODY[] {{{len(raw)}}})".encode(), raw), b")"]
         if command == "store":
             uid, flags = str(args[0]), str(args[2])
@@ -296,11 +345,29 @@ async def run_email_tests() -> None:
         plugin = make_email_plugin(Path(tmp), fake, context)
         result = await plugin.poll_once()
         check("已推送 1 批" in result, f"邮件凑批推送：{result}")
-        check(len(context.sent) == 2, "先发正文文字、再发图片")
-        check("帖子标题一" in context.sent[0][1][0][1], "正文作为文字消息先发")
         check(
-            [k for k, _ in context.sent[1][1]] == ["text", "image", "image"],
-            "NGA 两组图同批推送（png+jpg 兼容）",
+            len(context.sent) == 4,
+            "正文、标题、两张图逐条发送（共4条）",
+        )
+        check(
+            "帖子标题一" in context.sent[0][1][0][1]
+            and "帖子标题二" in context.sent[0][1][0][1],
+            "两封邮件正文按组号拼成完整清单先发",
+        )
+        check(
+            context.sent[0][1][0][1].index("帖子标题一")
+            < context.sent[0][1][0][1].index("帖子标题二"),
+            "正文清单顺序与组号一致",
+        )
+        check(
+            [k for k, _ in context.sent[1][1]] == ["text"]
+            and "NGA" in context.sent[1][1][0][1],
+            "批次标题单独一条",
+        )
+        check(
+            [k for k, _ in context.sent[2][1]] == ["image"]
+            and [k for k, _ in context.sent[3][1]] == ["image"],
+            "NGA 两组图逐张单独发送（png+jpg 兼容）",
         )
         check(fake.seen == {"1", "2"}, "推送成功才标记已读，无关邮件不动")
         check(not fake.deleted and not fake.expunged, "默认不删除邮件")
@@ -312,11 +379,25 @@ async def run_email_tests() -> None:
             ),
             "email_seen 记录已推送",
         )
-        # 去重：把已推邮件改回未读再轮询，不重推，并终局标已读
+        # 去重：已推邮件无论已读未读再被搜到，都不重推
         fake.seen.clear()
         result = await plugin.poll_once()
-        check("没有新的" in result and len(context.sent) == 2, "Message-ID 去重不重推")
-        check({"1", "2"} <= fake.seen, "已处理邮件再次出现时标已读清理")
+        check("没有新的" in result and len(context.sent) == 4, "Message-ID 去重不重推")
+        check(
+            all(
+                "UNSEEN" not in [str(a) for a in criteria if a is not None]
+                for criteria in fake.search_criteria
+            ),
+            "搜索不再只搜未读（无 UNSEEN 条件）",
+        )
+        check(
+            any(
+                "SUBJECT" in [str(a) for a in criteria if a is not None]
+                and "SINCE" in [str(a) for a in criteria if a is not None]
+                for criteria in fake.search_criteria
+            ),
+            "搜索条件含 SUBJECT + SINCE",
+        )
 
     # 批次未凑齐：不推、不标已读；第二组到达后一起推
     with tempfile.TemporaryDirectory() as tmp:
@@ -395,6 +476,373 @@ async def run_email_tests() -> None:
         )
 
 
+
+async def run_v121_tests() -> None:
+    """v1.2.1：已读邮件拉取、分段压缩、逐图防重发、正文拼接、状态。"""
+    now = datetime.now(timezone.utc)
+
+    # SINCE 日期格式：英文月、留余量
+    settings = main.Settings.from_config({"max_age_hours": 72})
+    since = main.imap_since_date(
+        settings, datetime(2026, 12, 11, 14, 0, tzinfo=timezone.utc)
+    )
+    check(since == "07-Dec-2026", f"SINCE 日期格式与余量：{since}")
+
+    # 核心修复：主人自己读过的邮件（已读）照样拉取推送；已推送不重推
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = FakeIMAP(
+            {
+                "1": make_email(
+                    subject="[forum-poster] nga 20261211_1436 01of02",
+                    body="NGA清单一",
+                    attachments=(
+                        ("forum_nga_20261211_1436_01of02.png", b"png-1"),
+                    ),
+                    message_id="<read-1@example.com>",
+                ),
+                "2": make_email(
+                    subject="[forum-poster] nga 20261211_1436 02of02",
+                    body="NGA清单二",
+                    attachments=(
+                        ("forum_nga_20261211_1436_02of02.png", b"png-2"),
+                    ),
+                    message_id="<read-2@example.com>",
+                ),
+            }
+        )
+        fake.seen = {"1", "2"}  # 主人已在邮箱里读过
+        context = FakeContext()
+        plugin = make_email_plugin(Path(tmp), fake, context)
+        result = await plugin.poll_once()
+        check("已推送 1 批" in result, f"已读邮件照样拉取推送：{result}")
+        check(
+            any(
+                "NGA清单一" in v and "NGA清单二" in v
+                for _, chain in context.sent
+                for k, v in chain
+                if k == "text"
+            ),
+            "已读批次正文两封拼齐",
+        )
+        sent_count = len(context.sent)
+        result = await plugin.poll_once()
+        check(
+            "没有新的" in result and len(context.sent) == sent_count,
+            "已推送的已读邮件不重推（去重）",
+        )
+
+    # 正文拼接去重（纯函数）：乱序到达按组号排、同文不重复
+    with tempfile.TemporaryDirectory() as tmp:
+        state = main.StateStore(Path(tmp) / "state.json")
+        main.record_email_body(state, "nga_x", 2, "清单二", "<b2>", now)
+        main.record_email_body(state, "nga_x", 1, "清单一", "<b1>", now)
+        main.record_email_body(state, "nga_x", 1, "清单一", "<b1>", now)
+        merged = main.merged_email_body(state.email_bodies["nga_x"])
+        check(
+            merged == "清单一\n清单二",
+            f"正文多封拼接去重且按组号排序：{merged!r}",
+        )
+        chunks = main.split_body_chunks("行" * 10 + "\n" + "字" * 2000)
+        check(
+            len(chunks) >= 2 and all(len(c) <= main.MAX_BODY_CHARS for c in chunks),
+            "长正文按上限拆条",
+        )
+
+    # 逐图送达记录：第二张图失败，强制重试只补第二张
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = FakeIMAP(
+            {
+                "1": make_email(
+                    subject="[forum-poster] nga 20261211_1500 01of02",
+                    body="清单",
+                    attachments=(
+                        ("forum_nga_20261211_1500_01of02.png", b"png-1"),
+                    ),
+                    message_id="<part-1@example.com>",
+                ),
+                "2": make_email(
+                    subject="[forum-poster] nga 20261211_1500 02of02",
+                    body="清单二",
+                    attachments=(
+                        ("forum_nga_20261211_1500_02of02.png", b"png-2"),
+                    ),
+                    message_id="<part-2@example.com>",
+                ),
+            }
+        )
+        context = FakeContext()
+        context.fail_image_at = 2  # 第二张图发送返回 False
+        plugin = make_email_plugin(Path(tmp), fake, context)
+        result = await plugin.poll_once()
+        check("推送失败" in result and not fake.seen, "第二张图失败整批不标已读")
+        kinds = [k for _, chain in context.sent for k, _ in chain]
+        check(
+            kinds == ["text", "text", "image"],
+            f"失败前已发正文+标题+第一张图：{kinds}",
+        )
+        result = await plugin.poll_once(force=True)
+        check("已推送 1 批" in result and fake.seen == {"1", "2"}, "重试成功标已读")
+        kinds = [k for _, chain in context.sent for k, _ in chain]
+        check(
+            kinds == ["text", "text", "image", "image"],
+            f"重试只补第二张图，正文/标题/第一张不重发：{kinds}",
+        )
+        delivered = [
+            r.get("delivered_parts") or {}
+            for r in plugin.state.seen.values()
+            if r.get("status") == "pushed"
+        ]
+        check(
+            len(delivered) == 2 and all(delivered),
+            "逐图送达记录已落盘（delivered_parts）",
+        )
+
+    # 图片分段/压缩（Pillow 可用时）与缺失回退
+    try:
+        from PIL import Image
+    except Exception:
+        Image = None
+    if Image is not None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tall = root / "forum_xhh_20261211_1436_01of01.png"
+            Image.new("RGB", (300, 9600), (200, 180, 160)).save(tall)
+            parts = main.prepare_send_parts(tall, root / "segments", 1)
+            check(len(parts) == 3, f"9600px 超高图切成3段：{len(parts)}")
+            check(
+                all(part.height <= 4500 for part in parts)
+                and [part.height for part in parts] == [4500, 4500, 600],
+                "每段高度不超过4500px",
+            )
+            check(
+                all(part.path.suffix == ".jpg" and part.width == 300 for part in parts),
+                "段为 JPEG 且宽度不变",
+            )
+            with Image.open(parts[0].path) as seg:
+                check(seg.size == (300, 4500), "段文件实际尺寸正确")
+            check(tall.is_file(), "分段不影响原图")
+            normal = root / "forum_nga_20261211_1436_01of01.png"
+            Image.new("RGB", (400, 1000), (10, 20, 30)).save(normal)
+            parts = main.prepare_send_parts(normal, root / "segments", 1)
+            check(
+                len(parts) == 1 and parts[0].path.suffix == ".jpg",
+                "普通图转 JPEG 压缩单段发送",
+            )
+
+        # 超高图整批集成：正文+标题+3段逐条
+        with tempfile.TemporaryDirectory() as tmp:
+            import io
+
+            buffer = io.BytesIO()
+            Image.new("RGB", (300, 9600), (180, 200, 220)).save(
+                buffer, format="PNG"
+            )
+            fake = FakeIMAP(
+                {
+                    "1": make_email(
+                        subject="[forum-poster] xhh 20261211_1436 01of01",
+                        body="小黑盒清单",
+                        attachments=(
+                            (
+                                "forum_xhh_20261211_1436_01of01.png",
+                                buffer.getvalue(),
+                            ),
+                        ),
+                        message_id="<tall@example.com>",
+                    )
+                }
+            )
+            context = FakeContext()
+            plugin = make_email_plugin(Path(tmp), fake, context)
+            result = await plugin.poll_once()
+            kinds = [k for _, chain in context.sent for k, _ in chain]
+            check(
+                "已推送 1 批" in result
+                and kinds == ["text", "text", "image", "image", "image"],
+                f"超高图分3段逐条发送：{kinds}",
+            )
+    else:
+        print("skip - Pillow 不可用，跳过分段用例")
+
+    # Pillow 缺失回退原图，不崩
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source = root / "forum_nga_20261211_1436_01of01.png"
+        source.write_bytes(b"not-a-real-png")
+        original_loader = main._load_pillow
+        main._load_pillow = lambda: None
+        try:
+            parts = main.prepare_send_parts(source, root / "segments", 1)
+        finally:
+            main._load_pillow = original_loader
+        check(
+            len(parts) == 1 and parts[0].path == source,
+            "Pillow 缺失回退原图直发",
+        )
+        # 图片无法解码也回退原图
+        parts = main.prepare_send_parts(source, root / "segments", 1)
+        check(
+            len(parts) == 1 and parts[0].path == source,
+            "图片无法解码回退原图直发",
+        )
+
+    # 状态命令：待推送 / 最近推送 / 退避信息
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = FakeIMAP()
+        plugin = make_email_plugin(Path(tmp), fake)
+        plugin.state.data["last_pending_batches"] = 2
+        plugin.state.data["last_pending"] = 3
+        plugin.state.data["last_email_matched"] = 4
+        plugin._record_push_result(
+            ok=False,
+            label="NGA 晴风村 · 12-11 14:36",
+            error="图片发送失败：平台实例未找到",
+        )
+        plugin.state.seen["k1"] = {
+            "filename": "forum_nga_20261211_1436_01of02.png",
+            "status": "pending",
+            "first_seen_at": now.isoformat(),
+            "next_retry_at": (now + timedelta(minutes=30)).isoformat(),
+        }
+        plugin.state.save()
+
+        class FakeEvent:
+            unified_msg_origin = "test:private:1"
+
+            def stop_event(self):
+                pass
+
+            def plain_result(self, text):
+                return text
+
+        texts = [item async for item in plugin.status(FakeEvent())]
+        status_text = "\n".join(texts)
+        check("待推送：2 批 / 3 张" in status_text, "状态含待推送批/图数")
+        check(
+            "最近推送" in status_text and "失败" in status_text,
+            "状态含最近推送结果与失败原因",
+        )
+        check(
+            "退避中：1 批" in status_text and "下次重试" in status_text,
+            "状态含退避批次与下次重试时间",
+        )
+        check("上次轮询匹配邮件：4 封" in status_text, "状态文案为匹配邮件")
+
+
+
+async def run_search_fallback_tests() -> None:
+    """搜索兜底：SUBJECT 空结果→SINCE；SINCE 被拒→UNSEEN；本地过滤。"""
+    # SUBJECT 返回 OK 但 0 封时自动 SINCE 兜底，成功拉到已读邮件；
+    # SINCE 宽搜索下非论坛邮件被本地过滤：不下载全文、不标已读/删除。
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = FakeIMAP(
+            {
+                "1": make_email(
+                    subject="[forum-poster] nga 20261211_1436 01of01",
+                    body="NGA清单",
+                    attachments=(
+                        ("forum_nga_20261211_1436_01of01.png", b"png-1"),
+                    ),
+                    message_id="<fb-1@example.com>",
+                ),
+                "2": make_email(
+                    subject="普通邮件不要动",
+                    body="无关",
+                    attachments=(("photo.png", b"no"),),
+                    message_id="<fb-2@example.com>",
+                ),
+                "3": make_email(
+                    subject="[forum-poster] nga 20261211_1436 01of01",
+                    sender="stranger@example.com",
+                    body="冒充",
+                    attachments=(
+                        ("forum_nga_20261211_1436_01of01.png", b"evil"),
+                    ),
+                    message_id="<fb-3@example.com>",
+                ),
+            },
+            subject_search_empty=True,
+        )
+        fake.seen = {"1"}  # 主人已读过论坛邮件，兜底也要拉到
+        context = FakeContext()
+        plugin = make_email_plugin(Path(tmp), fake, context)
+        result = await plugin.poll_once()
+        check("已推送 1 批" in result, f"SUBJECT 空结果 SINCE 兜底推送已读邮件：{result}")
+        criteria_list = [
+            [str(a) for a in c if a is not None] for c in fake.search_criteria
+        ]
+        check(
+            any("SUBJECT" in c and "SINCE" in c for c in criteria_list)
+            and any(c[0] == "SINCE" for c in criteria_list if c),
+            "先 SUBJECT+SINCE、空结果后只 SINCE 兜底",
+        )
+        check(
+            "2" not in fake.full_fetches and "3" not in fake.full_fetches,
+            "SINCE 兜底时非论坛/冒充邮件只查邮件头不下载全文",
+        )
+        check(
+            "2" not in fake.seen
+            and "3" not in fake.seen
+            and not fake.deleted,
+            "本地过滤掉的邮件不动（不标已读不删除）",
+        )
+        summary = plugin.state.data.get("last_search_summary", "")
+        check(
+            "SUBJECT+SINCE 命中0封" in summary and "SINCE 命中3封" in summary,
+            f"搜索诊断摘要记录命中数：{summary}",
+        )
+
+        class FakeEvent:
+            unified_msg_origin = "test:private:1"
+
+            def stop_event(self):
+                pass
+
+            def plain_result(self, text):
+                return text
+
+        texts = [item async for item in plugin.status(FakeEvent())]
+        status_text = "\n".join(texts)
+        check(
+            "上次搜索方式/命中数：SUBJECT+SINCE 命中0封 → SINCE 命中3封"
+            in status_text,
+            "状态命令展示上次搜索方式/命中数",
+        )
+
+    # SINCE 也被拒绝时退回 UNSEEN 本地过滤（未读论坛邮件照样推）
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = FakeIMAP(
+            {
+                "1": make_email(
+                    subject="[forum-poster] xhh 20261211_1436 01of01",
+                    attachments=(
+                        ("forum_xhh_20261211_1436_01of01.png", b"xhh"),
+                    ),
+                    message_id="<fb-u1@example.com>",
+                ),
+                "2": make_email(
+                    subject="普通未读邮件",
+                    attachments=(("photo.png", b"no"),),
+                    message_id="<fb-u2@example.com>",
+                ),
+            },
+            reject_since=True,
+        )
+        context = FakeContext()
+        plugin = make_email_plugin(Path(tmp), fake, context)
+        result = await plugin.poll_once()
+        check("已推送 1 批" in result, f"SINCE 被拒退回 UNSEEN 推送：{result}")
+        summary = plugin.state.data.get("last_search_summary", "")
+        check(
+            "SINCE 被拒绝" in summary and "UNSEEN 命中2封" in summary,
+            f"UNSEEN 兜底诊断摘要：{summary}",
+        )
+        check(
+            "2" not in fake.full_fetches and "2" not in fake.seen,
+            "UNSEEN 兜底时非论坛邮件本地过滤不动",
+        )
+
+
 async def run() -> None:
     # 1. 文件名解析
     parsed = main.parse_filename("forum_nga_20261211_1351_01of02.jpg", "forum_")
@@ -452,11 +900,25 @@ async def run() -> None:
         plugin.state.save()
         result = await plugin.poll_once()
         check("已推送 2 批" in result, f"绑定后推送两批：{result}")
-        check(len(context.sent) == 2, "发出两条消息")
-        nga_chain = next(c for _, c in context.sent if "NGA" in c[0][1])
         check(
-            [kind for kind, _ in nga_chain] == ["text", "image", "image"],
-            "NGA 批含两张图",
+            len(context.sent) == 5,
+            "两批共5条消息（NGA标题+2图、小黑盒标题+1图，逐条发送）",
+        )
+        image_names = [
+            Path(v).name
+            for _, chain in context.sent
+            for kind, v in chain
+            if kind == "image"
+        ]
+        check(
+            len(image_names) == 3
+            and sum("nga" in n for n in image_names) == 2
+            and sum("xhh" in n for n in image_names) == 1,
+            "NGA 两张图与小黑盒一张图逐张发送",
+        )
+        check(
+            all(len(chain) == 1 for _, chain in context.sent),
+            "每条消息只含标题或一张图，不再整批塞一条",
         )
         check(
             not nga1.exists() and not nga2.exists() and not xhh1.exists(),
@@ -468,7 +930,7 @@ async def run() -> None:
 
         # 6. 重复扫描不重推；同名同内容文件再放回来也不重推
         result = await plugin.poll_once()
-        check("没有新的" in result and len(context.sent) == 2, "重复扫描不重推")
+        check("没有新的" in result and len(context.sent) == 5, "重复扫描不重推")
         again = put(watch, "forum_xhh_20261211_1351_01of01.jpg", b"xhh-1")
         # 还原成与已推送记录相同的修改时间，模拟同一文件被重新放回。
         record = next(
@@ -478,7 +940,7 @@ async def run() -> None:
         )
         os.utime(again, (record["mtime"], record["mtime"]))
         result = await plugin.poll_once()
-        check("没有新的" in result and len(context.sent) == 2, "同一文件放回不重推")
+        check("没有新的" in result and len(context.sent) == 5, "同一文件放回不重推")
         check(not again.exists(), "已推送文件放回后被移入归档清理")
 
         # 7. 过旧的图跳过
@@ -491,7 +953,7 @@ async def run() -> None:
         # 8. 批次未凑齐先等，超时后推已有的并注明缺组
         part = put(watch, "forum_nga_20261211_1700_01of02.jpg", b"part")
         result = await plugin.poll_once()
-        check("还没凑齐" in result and len(context.sent) == 2, "未凑齐批次先等待")
+        check("还没凑齐" in result and len(context.sent) == 5, "未凑齐批次先等待")
         check(part.is_file(), "等待中的文件不移动")
         record = next(
             r for r in plugin.state.seen.values() if r.get("filename") == part.name
@@ -502,7 +964,10 @@ async def run() -> None:
         plugin.state.save()
         result = await plugin.poll_once()
         check("已推送 1 批" in result, "等待超时后推送已有组")
-        check("还没到" in context.sent[-1][1][0][1], "注明缺组")
+        check(
+            any("还没到" in v for _, chain in context.sent for k, v in chain if k == "text"),
+            "标题注明缺组",
+        )
         check(not part.exists(), "超时推送后原文件移入归档")
 
         # 9. 状态持久化：新实例读回绑定与已推送记录
@@ -515,6 +980,8 @@ async def run() -> None:
         check(plugin2.state.data.get("baseline_done"), "基线状态持久化")
 
     await run_email_tests()
+    await run_v121_tests()
+    await run_search_fallback_tests()
     print("全部测试通过")
 
 

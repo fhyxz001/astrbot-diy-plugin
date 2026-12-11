@@ -2,7 +2,8 @@
 
 默认链路（source_mode=email）：外部巡查任务把拼好的论坛帖子截图作为
 邮件附件发到指定邮箱；本插件用 IMAP（仅标准库 imaplib + email）定时
-轮询未读邮件，下载符合约定的附件，归档并通过 AstrBot 主动消息推送到
+轮询主题匹配且在年龄窗口内的邮件（已读未读都拉，靠 Message-ID
+去重），下载符合约定的附件，归档并通过 AstrBot 主动消息推送到
 已绑定的会话。推送成功后才把邮件标记已读（可配置推送后删除）。
 
 邮件协议约定（发送方遵守）：
@@ -27,9 +28,10 @@
   （邮件模式下附件同样按此规则过滤）。
 
 防重复与防旧图：
-- 邮件模式只处理未读邮件，并以 Message-ID + 附件文件名在 state.json
-  去重；邮件 Date 超过 max_age_hours 的不推送。启用前请先把邮箱里旧的
-  同主题邮件标为已读（详见 README）。
+- 邮件模式搜索主题含前缀、日期在 max_age_hours 窗口内的邮件，
+  已读未读都拉（主人自己先读过邮件也不影响推送），以 Message-ID +
+  附件文件名在 state.json 去重，已推送/已终局跳过的不重推；
+  邮件 Date 超过 max_age_hours 的不推送。
 - 文件夹模式首次成功扫描只建立基线，已有的图只登记、不推送、不移动；
   文件以「文件名 + 大小 + 修改时间」标识防重复，修改时间超过
   max_age_hours 的图永不推送。
@@ -71,9 +73,15 @@ except Exception:  # pragma: no cover - 兼容测试或旧版 AstrBot
 
 
 PLUGIN_NAME = "astrbot_plugin_forum_poster"
-PLUGIN_VERSION = "1.2.0"
-# 邮件正文推送截断长度（字符），避免超平台单条消息上限。
+PLUGIN_VERSION = "1.2.1"
+# 邮件正文单条文字消息上限（字符）；更长的清单按行拆成多条顺序发送。
 MAX_BODY_CHARS = 1500
+# 同一批次多封邮件正文合并后的总上限，防止异常正文无限膨胀。
+MAX_BODY_TOTAL_CHARS = 12000
+# 图片发送分段上限：超高图纵向切段，避免平台静默丢弃超大/超高图。
+MAX_SEGMENT_HEIGHT = 4500
+SEGMENT_JPEG_QUALITY = 85
+SINGLE_JPEG_QUALITY = 88
 # 单轮最多拉取的未读邮件数，防止邮箱积压时一轮拉爆。
 MAX_EMAILS_PER_POLL = 50
 
@@ -323,6 +331,16 @@ class StateStore:
             "last_pending": 0,
             "last_pending_batches": 0,
             "last_email_unread": 0,
+            "last_email_matched": 0,
+            # 上次 IMAP 搜索诊断：[{method, status, hits}] 与一句话摘要，
+            # 状态命令展示，方便看出卡在 SUBJECT 空结果还是文件夹不对。
+            "last_search_diagnostics": [],
+            "last_search_summary": "",
+            # 已终局处理完的邮件 Message-ID（已推送/超龄/无可推附件），
+            # 轮询时只查邮件头即可跳过，不重复拉全文附件。
+            "email_settled_ids": {},
+            # 最近一次推送结果：{at, ok, label, batches, images, segments, error}
+            "last_push_result": {},
         }
         self.load()
 
@@ -350,6 +368,10 @@ class StateStore:
             self.data["email_seen"] = {}
         if not isinstance(self.data.get("email_bodies"), dict):
             self.data["email_bodies"] = {}
+        if not isinstance(self.data.get("last_push_result"), dict):
+            self.data["last_push_result"] = {}
+        if not isinstance(self.data.get("email_settled_ids"), dict):
+            self.data["email_settled_ids"] = {}
 
     def save(self) -> None:
         self._prune()
@@ -368,7 +390,12 @@ class StateStore:
         # 文件移走后记录保留一段时间（批次凑齐判断与防重复都要用），
         # 超过保留期再清理，避免 state.json 无限增长。
         cutoff = datetime.now(timezone.utc) - timedelta(days=STATE_RETENTION_DAYS)
-        for store_name in ("seen", "email_seen", "email_bodies"):
+        for store_name in (
+            "seen",
+            "email_seen",
+            "email_bodies",
+            "email_settled_ids",
+        ):
             store = self.data.get(store_name) or {}
             for key in list(store):
                 record = store[key] if isinstance(store[key], dict) else {}
@@ -611,32 +638,176 @@ def _imap_ok(typ: Any, what: str) -> None:
         raise RuntimeError(f"IMAP {what} 失败：{typ}")
 
 
-def fetch_unread_emails_sync(
-    settings: Settings, factory: Callable | None = None
+_IMAP_MONTHS = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+
+
+def imap_since_date(settings: Settings, now: datetime | None = None) -> str:
+    """SINCE 搜索日期：max_age_hours 窗口往前推并留 1 天余量。
+
+    IMAP 日期格式 dd-Mon-yyyy（英文月，如 11-Dec-2026）；本地再按
+    邮件 Date 精确过滤年龄，余量用来覆盖时区与服务器日期粒度差异。
+    """
+    moment = now or datetime.now(timezone.utc)
+    cutoff = moment - timedelta(hours=settings.max_age_hours, days=1)
+    return f"{cutoff.day:02d}-{_IMAP_MONTHS[cutoff.month - 1]}-{cutoff.year}"
+
+
+def _extract_message_id(header_bytes: bytes) -> str:
+    try:
+        msg = email.message_from_bytes(header_bytes)
+    except Exception:  # noqa: BLE001
+        return ""
+    # 与 ParsedEmail.dedup_id 一致去掉尖括号，settled 集合才能对上。
+    return _as_str(msg.get("Message-ID")).strip("<> ")
+
+
+def format_search_diagnostics(diagnostics: list[dict[str, Any]]) -> str:
+    """把搜索诊断拼成一句话，如 SUBJECT+SINCE 命中0封 → SINCE 命中5封。"""
+    parts: list[str] = []
+    for entry in diagnostics or []:
+        if not isinstance(entry, dict):
+            continue
+        method = _as_str(entry.get("method")) or "?"
+        if str(entry.get("status", "")).upper() == "OK":
+            parts.append(f"{method} 命中{int(entry.get('hits') or 0)}封")
+        else:
+            parts.append(f"{method} 被拒绝")
+    return " → ".join(parts)
+
+
+def _search_uids(
+    client: Any,
+    settings: Settings,
+    since: str,
+    diagnostics: list[dict[str, Any]],
+) -> tuple[list[str], str]:
+    """按兜底链搜索 UID，返回 (uids, 实际使用的方法标签)。
+
+    策略：先 SUBJECT+SINCE；返回 OK 但 0 封（疑似 QQ 对带方括号
+    主题的 SUBJECT 搜索匹配不到）或被拒绝时，自动再搜只 SINCE
+    （不带 SUBJECT、不带 UNSEEN，已读未读都算），本地按主题前缀+
+    发件人+Date 过滤；只 SINCE 也被拒绝时退回 UNSEEN 本地过滤。
+    每种搜索的方法/状态/命中数记入 diagnostics 并打日志。
+    """
+
+    def attempt(label: str, criteria: list[str]) -> tuple[bool, list[str]]:
+        typ, data = client.uid("search", None, *criteria)
+        ok = str(typ).upper() == "OK"
+        uids: list[str] = []
+        if ok and data and data[0]:
+            raw = data[0]
+            text = raw.decode() if isinstance(raw, bytes) else str(raw)
+            uids = text.split()
+        diagnostics.append(
+            {"method": label, "status": str(typ), "hits": len(uids)}
+        )
+        if ok:
+            logger.info("IMAP 搜索 %s：命中 %d 封。", label, len(uids))
+        else:
+            logger.warning(
+                "IMAP 搜索 %s 被服务器拒绝（%s），走兜底条件。", label, typ
+            )
+        return ok, uids
+
+    if settings.subject_prefix:
+        ok, uids = attempt(
+            "SUBJECT+SINCE",
+            ["SUBJECT", f'"{settings.subject_prefix}"', "SINCE", since],
+        )
+        if ok and uids:
+            return uids, "SUBJECT+SINCE"
+        if ok:
+            logger.info(
+                "IMAP SUBJECT+SINCE 返回 OK 但命中 0 封，"
+                "自动改搜只 SINCE 本地过滤（主题方括号匹配兜底）。"
+            )
+    ok, uids = attempt("SINCE", ["SINCE", since])
+    if ok:
+        return uids, "SINCE"
+    ok, uids = attempt("UNSEEN", ["UNSEEN"])
+    if ok:
+        return uids, "UNSEEN"
+    raise RuntimeError("IMAP 搜索论坛邮件失败：SUBJECT/SINCE/UNSEEN 均被拒绝")
+
+
+def fetch_matching_emails_sync(
+    settings: Settings,
+    factory: Callable | None = None,
+    *,
+    settled_message_ids: set[str] | None = None,
+    now: datetime | None = None,
+    search_diagnostics: list[dict[str, Any]] | None = None,
 ) -> list[ParsedEmail]:
-    """搜索未读且主题含前缀的邮件并拉取全文（BODY.PEEK 不标已读）。"""
+    """搜索主题匹配且在年龄窗口内的邮件并拉取全文（已读未读都拉）。
+
+    核心修复（v1.2.1）：不再只搜 UNSEEN——主人自己先读过邮件时插件
+    照样能拉到推送，防重复靠 Message-ID + 附件文件名去重。
+    搜索兜底链（_search_uids）：SUBJECT+SINCE 返回 OK 但 0 封或被
+    拒绝时自动改搜只 SINCE 本地过滤（QQ 对带方括号主题的 SUBJECT
+    搜索可能匹配不到）；SINCE 也被拒绝时退回 UNSEEN 本地过滤。
+    宽搜索（SINCE/UNSEEN）先只拉邮件头按主题/发件人/Date 本地
+    过滤，非论坛邮件不下载全文、不动它。已终局处理完的邮件
+    （settled_message_ids）只查邮件头就跳过，不重复下载大附件。
+    BODY.PEEK 不改变已读状态。search_diagnostics 若传入，会被填入
+    每种搜索的方法/状态/命中数，供状态命令展示。
+    """
+    settled = settled_message_ids or set()
+    diagnostics = search_diagnostics if search_diagnostics is not None else []
+    moment = now or datetime.now(timezone.utc)
     client = _connect_imap(settings, factory)
     try:
         typ, _ = client.select(settings.imap_folder)
         _imap_ok(typ, f"选择文件夹 {settings.imap_folder}")
-        criteria: list[str] = ["UNSEEN"]
-        if settings.subject_prefix:
-            criteria += ["SUBJECT", f'"{settings.subject_prefix}"']
-        typ, data = client.uid("search", None, *criteria)
-        if str(typ).upper() != "OK" and len(criteria) > 1:
-            # 个别服务器不接受带方括号的主题搜索，退回只搜未读，
-            # 主题过滤在本地做（email_filter_reason）。
-            typ, data = client.uid("search", None, "UNSEEN")
-        _imap_ok(typ, "搜索未读邮件")
-        uids: list[str] = []
-        if data and data[0]:
-            raw = data[0]
-            text = raw.decode() if isinstance(raw, bytes) else str(raw)
-            uids = text.split()
+        since = imap_since_date(settings, moment)
+        uids, method = _search_uids(client, settings, since, diagnostics)
         # 只拉最近的若干封，避免积压时一轮拉爆；旧的下一轮再处理。
         uids = uids[-MAX_EMAILS_PER_POLL:]
+        broad = method in {"SINCE", "UNSEEN"}
         parsed_list: list[ParsedEmail] = []
         for uid in uids:
+            if settled or broad:
+                # 先只拉邮件头：已终局的跳过全文（附件可能好几 MB）；
+                # 宽搜索时先本地过滤，非论坛邮件不下载全文、不动它。
+                try:
+                    htyp, hdata = client.uid(
+                        "fetch",
+                        uid,
+                        "(BODY.PEEK[HEADER.FIELDS "
+                        "(MESSAGE-ID FROM SUBJECT DATE)])",
+                    )
+                except Exception:  # noqa: BLE001 - 头拉取失败就走全文
+                    htyp, hdata = "NO", []
+                header_bytes = b""
+                if str(htyp).upper() == "OK" and hdata:
+                    for item in hdata:
+                        if isinstance(item, tuple) and len(item) >= 2:
+                            if isinstance(item[1], (bytes, bytearray)):
+                                header_bytes = bytes(item[1])
+                                break
+                if header_bytes:
+                    message_id = _extract_message_id(header_bytes)
+                    if message_id and message_id in settled:
+                        continue
+                    if broad:
+                        header_parsed = parse_email_bytes(
+                            header_bytes, uid=uid
+                        )
+                        reason = email_filter_reason(
+                            header_parsed, settings, moment
+                        )
+                        if reason in {
+                            "subject_mismatch",
+                            "sender_mismatch",
+                        }:
+                            continue  # 不是发给插件的邮件，不动它
+                        if reason == "too_old":
+                            # 交回无附件的存根，调用方终局标已读/settled，
+                            # 不必为超龄邮件下载大附件。
+                            parsed_list.append(header_parsed)
+                            continue
             typ, msg_data = client.uid("fetch", uid, "(BODY.PEEK[])")
             if str(typ).upper() != "OK" or not msg_data:
                 logger.warning("拉取邮件 UID=%s 失败：%s", uid, typ)
@@ -658,6 +829,9 @@ def fetch_unread_emails_sync(
         except Exception:  # noqa: BLE001
             pass
 
+
+# 兼容旧名（v1.2.0 及以前只搜未读，v1.2.1 起已读未读都拉）。
+fetch_unread_emails_sync = fetch_matching_emails_sync
 
 def mark_emails_sync(
     settings: Settings,
@@ -794,6 +968,204 @@ def select_batches(
             ready.append(batch)
     ready.sort(key=lambda b: (b.oldest_first_seen or now, b.key))
     return ready, pending_images, pending_batches
+
+
+
+# ------------------------------------------------------- image send parts
+@dataclass(frozen=True)
+class SendPart:
+    """一张待发送图片（原图，或超高图切出的一段 JPEG）。"""
+
+    path: Path
+    index: int  # 批次内组号
+    segment: int  # 段号（从 1 起）
+    segment_total: int
+    width: int = 0
+    height: int = 0
+
+    @property
+    def key(self) -> str:
+        return f"{self.index}:{self.segment}of{self.segment_total}:{self.path.name}"
+
+
+def _load_pillow() -> Any | None:
+    """懒加载 Pillow；缺失返回 None，调用方回退原图直发，绝不崩插件。"""
+    try:
+        from PIL import Image
+
+        return Image
+    except Exception:  # noqa: BLE001 - 可选依赖，任何导入问题都回退
+        return None
+
+
+def prepare_send_parts(
+    source: Path, segments_dir: Path, index: int
+) -> list[SendPart]:
+    """把一张图准备成可发送的段：超高切段、统一转 JPEG 压缩。
+
+    高度 > MAX_SEGMENT_HEIGHT 时纵向切成每段 ≤ 上限的 JPEG
+    （quality 85）；否则整图转 JPEG（quality 88）。宽度不变、不拉伸，
+    原图不动，段文件存 segments_dir，命名 <原名>_seg<段号>of<总段数>.jpg，
+    已生成且不旧于原图的段直接复用（重试不重复编码、段名稳定）。
+    Pillow 不可用或图片无法解码时回退原图直发并记日志。
+    """
+    image_mod = _load_pillow()
+    if image_mod is None:
+        logger.warning(
+            "Pillow 不可用，论坛图 %s 回退原图直发（超高图可能被平台丢弃，"
+            "建议安装 Pillow）。",
+            source.name,
+        )
+        return [SendPart(path=source, index=index, segment=1, segment_total=1)]
+    try:
+        with image_mod.open(source) as image:
+            image.load()
+            width, height = image.size
+            if width <= 0 or height <= 0:
+                raise ValueError(f"图片尺寸异常：{width}x{height}")
+            total = (height + MAX_SEGMENT_HEIGHT - 1) // MAX_SEGMENT_HEIGHT
+            quality = SEGMENT_JPEG_QUALITY if total > 1 else SINGLE_JPEG_QUALITY
+            segments_dir.mkdir(parents=True, exist_ok=True)
+            source_mtime = source.stat().st_mtime
+            parts: list[SendPart] = []
+            for segment in range(1, total + 1):
+                y0 = (segment - 1) * MAX_SEGMENT_HEIGHT
+                y1 = min(height, y0 + MAX_SEGMENT_HEIGHT)
+                target = (
+                    segments_dir
+                    / f"{source.stem}_seg{segment:02d}of{total:02d}.jpg"
+                )
+                reusable = (
+                    target.is_file()
+                    and target.stat().st_size > 0
+                    and target.stat().st_mtime >= source_mtime
+                )
+                if not reusable:
+                    crop = image.crop((0, y0, width, y1))
+                    if crop.mode in {"RGBA", "LA"} or (
+                        crop.mode == "P" and "transparency" in crop.info
+                    ):
+                        rgba = crop.convert("RGBA")
+                        background = image_mod.new(
+                            "RGB", rgba.size, (255, 255, 255)
+                        )
+                        background.paste(rgba, mask=rgba.split()[-1])
+                        crop = background
+                    elif crop.mode != "RGB":
+                        crop = crop.convert("RGB")
+                    tmp = target.with_suffix(".jpg.tmp")
+                    crop.save(tmp, format="JPEG", quality=quality, optimize=True)
+                    os.replace(tmp, target)
+                parts.append(
+                    SendPart(
+                        path=target,
+                        index=index,
+                        segment=segment,
+                        segment_total=total,
+                        width=width,
+                        height=y1 - y0,
+                    )
+                )
+            if total > 1:
+                logger.info(
+                    "论坛图 %s 为 %dx%d 超高图，已切成 %d 段 JPEG 发送。",
+                    source.name,
+                    width,
+                    height,
+                    total,
+                )
+            return parts
+    except Exception as exc:  # noqa: BLE001 - 解码/编码失败回退原图
+        logger.warning(
+            "论坛图 %s 分段/压缩失败（%s），回退原图直发。", source.name, exc
+        )
+        return [SendPart(path=source, index=index, segment=1, segment_total=1)]
+
+
+# ------------------------------------------------------------ email bodies
+def merged_email_body(record: Any) -> str:
+    """把同一批次多封邮件的正文按附件组号顺序拼成完整清单（去重）。"""
+    if not isinstance(record, dict):
+        return ""
+    parts = record.get("parts")
+    texts: list[str] = []
+    if isinstance(parts, list) and parts:
+        ordered = sorted(
+            (p for p in parts if isinstance(p, dict)),
+            key=lambda p: (int(p.get("index") or 0) or 999),
+        )
+        for part in ordered:
+            text = _as_str(part.get("text"))
+            if text and text not in texts:
+                texts.append(text)
+    elif _as_str(record.get("text")):
+        texts.append(_as_str(record.get("text")))
+    return "\n".join(texts)[:MAX_BODY_TOTAL_CHARS]
+
+
+def record_email_body(
+    state: StateStore,
+    batch_key: str,
+    index: int,
+    text: str,
+    message_id: str,
+    now: datetime,
+) -> None:
+    """暂存一封邮件的正文到批次记录；同批多封按组号拼接、同文去重。"""
+    text = (text or "").strip()
+    if not text:
+        return
+    record = state.email_bodies.get(batch_key)
+    if not isinstance(record, dict):
+        record = {"parts": [], "first_seen_at": now.isoformat()}
+        state.email_bodies[batch_key] = record
+    parts = record.setdefault("parts", [])
+    if not isinstance(parts, list):
+        parts = []
+        record["parts"] = parts
+    if not parts and _as_str(record.get("text")):
+        # 兼容 v1.2.0 只存 text 的旧记录。
+        parts.append(
+            {"index": 0, "text": _as_str(record.get("text")), "message_id": ""}
+        )
+    if any(
+        isinstance(p, dict) and _as_str(p.get("text")) == text for p in parts
+    ):
+        record["text"] = merged_email_body(record)
+        return
+    parts.append(
+        {
+            "index": int(index or 0),
+            "text": text[:MAX_BODY_TOTAL_CHARS],
+            "message_id": message_id or "",
+        }
+    )
+    record.setdefault("first_seen_at", now.isoformat())
+    record["text"] = merged_email_body(record)
+
+
+def split_body_chunks(
+    text: str, limit: int = MAX_BODY_CHARS
+) -> list[str]:
+    """把正文清单按行拆成不超过 limit 字符的文字消息（超长行硬拆）。"""
+    chunks: list[str] = []
+    current = ""
+    for line in (text or "").strip().splitlines():
+        while len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current.strip():
+        chunks.append(current)
+    return chunks
 
 
 # --------------------------------------------------------------------- plugin
@@ -944,7 +1316,16 @@ class ForumPosterPlugin(Star):
                 f"批次等待 {settings.batch_wait_minutes} 分钟",
                 bound_line,
                 pending_line + f"，未处理附件记录：{email_pending} 个",
-                f"上次轮询未读邮件：{self.state.data.get('last_email_unread', 0)} 封",
+                *self._push_status_lines(settings),
+                f"上次轮询匹配邮件：{self.state.data.get('last_email_matched', self.state.data.get('last_email_unread', 0))} 封（已读未读都拉，去重防重推）",
+                "上次搜索方式/命中数："
+                + (
+                    _as_str(self.state.data.get("last_search_summary"))
+                    or format_search_diagnostics(
+                        self.state.data.get("last_search_diagnostics") or []
+                    )
+                    or "尚未搜索"
+                ),
                 f"上次轮询：{self.state.data.get('last_poll_at') or '尚未轮询'}",
             ]
         else:
@@ -958,6 +1339,7 @@ class ForumPosterPlugin(Star):
                 bound_line,
                 f"基线：{'已建立' if self.state.data.get('baseline_done') else '未建立（首次扫描后建立）'}",
                 pending_line,
+                *self._push_status_lines(settings),
                 f"上次扫描：{self.state.data.get('last_poll_at') or '尚未扫描'}",
             ]
         if self.state.data.get("last_error"):
@@ -1063,11 +1445,30 @@ class ForumPosterPlugin(Star):
 
         pushed_batches = 0
         pushed_images = 0
+        failed_batches = 0
         for batch in batches:
             ok, count = await self._push_batch(batch, settings)
             if ok:
                 pushed_batches += 1
                 pushed_images += count
+            else:
+                failed_batches += 1
+        if batches:
+            self._record_push_result(
+                ok=failed_batches == 0,
+                label="本轮巡查",
+                batches=pushed_batches,
+                images=pushed_images,
+                error=(
+                    f"{failed_batches} 批推送失败，下一轮重试"
+                    if failed_batches
+                    else ""
+                ),
+            )
+            if failed_batches:
+                self.state.data["last_error"] = (
+                    f"{failed_batches} 批论坛图推送失败，下一轮重试"
+                )
         # 推送后刷新待推送数，避免状态里还显示已推的批次。
         remaining = max(0, pending - pushed_images)
         self.state.data["last_pending"] = remaining
@@ -1153,13 +1554,26 @@ class ForumPosterPlugin(Star):
                 "QQ 邮箱默认 imap.qq.com:993 SSL。"
             )
         now = datetime.now(timezone.utc)
+        search_diagnostics: list[dict[str, Any]] = []
         try:
             emails = await self._run_imap(
-                fetch_unread_emails_sync, settings, factory=self._imap_factory
+                fetch_matching_emails_sync,
+                settings,
+                factory=self._imap_factory,
+                settled_message_ids=self._settled_message_ids(),
+                now=now,
+                search_diagnostics=search_diagnostics,
             )
         except Exception as exc:  # noqa: BLE001 - 登录/连接失败不崩插件
             self.state.data["last_poll_at"] = now.isoformat()
             self.state.data["last_error"] = f"IMAP 拉取失败：{exc}"
+            if search_diagnostics:
+                self.state.data["last_search_diagnostics"] = (
+                    search_diagnostics
+                )
+                self.state.data["last_search_summary"] = (
+                    format_search_diagnostics(search_diagnostics)
+                )
             self.state.save()
             logger.warning("论坛热帖推送 IMAP 拉取失败：%s", exc)
             return f"❌ IMAP 拉取失败：{exc}（详情看「论坛推送状态」与日志）"
@@ -1167,6 +1581,11 @@ class ForumPosterPlugin(Star):
         self.state.data["last_poll_at"] = now.isoformat()
         self.state.data["last_error"] = ""
         self.state.data["last_email_unread"] = len(emails)
+        self.state.data["last_email_matched"] = len(emails)
+        self.state.data["last_search_diagnostics"] = search_diagnostics
+        self.state.data["last_search_summary"] = format_search_diagnostics(
+            search_diagnostics
+        )
 
         terminal_uids: list[str] = []  # 终局跳过/已处理完，可标已读
         downloaded = 0
@@ -1189,6 +1608,7 @@ class ForumPosterPlugin(Star):
                         "skip_reason": "too_old",
                     }
                 terminal_uids.append(parsed.uid)
+                self._mark_email_settled(parsed.dedup_id, now)
                 continue
 
             valid = 0
@@ -1237,7 +1657,8 @@ class ForumPosterPlugin(Star):
                         "status": "pending",
                         "attempts": 0,
                     }
-                # 正文按批次暂存，推送时先发文字（标题+链接清单）。
+                # 正文按批次暂存：同批多封邮件按组号拼接、去重，
+                # 推送时先发完整清单文字（标题+链接）。
                 if parsed.body:
                     parsed_name = parse_filename(att.filename, settings.prefix)
                     batch_key = (
@@ -1245,14 +1666,19 @@ class ForumPosterPlugin(Star):
                         if parsed_name is not None
                         else f"single_{att.filename}"
                     )
-                    if batch_key not in self.state.email_bodies:
-                        self.state.email_bodies[batch_key] = {
-                            "text": parsed.body[:MAX_BODY_CHARS],
-                            "first_seen_at": now.isoformat(),
-                        }
+                    record_email_body(
+                        self.state,
+                        batch_key,
+                        parsed_name.index if parsed_name is not None else 1,
+                        parsed.body,
+                        parsed.dedup_id,
+                        now,
+                    )
             if valid == 0 or settled == len(parsed.attachments):
-                # 没有可推附件，或全部已处理完：终局，标已读免得反复拉。
+                # 没有可推附件，或全部已处理完：终局，记 settled 后
+                # 下轮只查邮件头跳过，并标已读免得反复拉。
                 terminal_uids.append(parsed.uid)
+                self._mark_email_settled(parsed.dedup_id, now)
         self.state.save()
         await self._mark_emails(settings, terminal_uids)
 
@@ -1290,15 +1716,13 @@ class ForumPosterPlugin(Star):
 
         pushed_batches = 0
         pushed_images = 0
+        failed_batches = 0
         deferred = 0
         for batch in batches:
             if not force and self._batch_in_backoff(batch, now):
                 deferred += 1
                 continue
-            body = ""
-            body_record = self.state.email_bodies.get(batch.key)
-            if isinstance(body_record, dict):
-                body = _as_str(body_record.get("text"))
+            body = merged_email_body(self.state.email_bodies.get(batch.key))
             ok, count = await self._push_batch(batch, settings, body_text=body)
             if ok:
                 pushed_batches += 1
@@ -1306,7 +1730,20 @@ class ForumPosterPlugin(Star):
                 self.state.email_bodies.pop(batch.key, None)
                 await self._after_email_batch_pushed(settings, batch, now)
             else:
+                failed_batches += 1
                 self._record_email_push_failure(batch, settings, now)
+        if pushed_batches or failed_batches:
+            self._record_push_result(
+                ok=failed_batches == 0,
+                label="本轮巡查",
+                batches=pushed_batches,
+                images=pushed_images,
+                error=(
+                    f"{failed_batches} 批推送失败，邮件未标已读，退避重试"
+                    if failed_batches
+                    else ""
+                ),
+            )
         self.state.data["last_pending"] = max(0, pending - pushed_images)
         self.state.data["last_pending_batches"] = max(
             0, pending_batches - pushed_batches
@@ -1317,6 +1754,108 @@ class ForumPosterPlugin(Star):
         if deferred and deferred == len(batches):
             return "有新图但上次推送失败、还在退避等待中，稍后自动重试（「立即检查论坛图 强制」可立即重试）。"
         return "有新图但推送失败，邮件未标已读，退避后下一轮自动重试。"
+
+    def _settled_message_ids(self) -> set[str]:
+        """已终局处理完的邮件 Message-ID 集合（拉取时跳过全文）。"""
+        settled = set(self.state.data.get("email_settled_ids") or {})
+        by_message: dict[str, list[str]] = {}
+        for record in self.state.email_seen.values():
+            if not isinstance(record, dict):
+                continue
+            message_id = _as_str(record.get("message_id"))
+            if message_id:
+                by_message.setdefault(message_id, []).append(
+                    _as_str(record.get("status"))
+                )
+        for message_id, statuses in by_message.items():
+            if statuses and all(
+                status in {"pushed", "skipped"} for status in statuses
+            ):
+                settled.add(message_id)
+        return settled
+
+    def _mark_email_settled(self, message_id: str, now: datetime) -> None:
+        if not message_id:
+            return
+        store = self.state.data.setdefault("email_settled_ids", {})
+        if message_id not in store:
+            store[message_id] = {"first_seen_at": now.isoformat()}
+
+    def _record_push_result(
+        self,
+        *,
+        ok: bool,
+        label: str,
+        batches: int | None = None,
+        images: int = 0,
+        segments: int = 0,
+        error: str = "",
+    ) -> None:
+        self.state.data["last_push_result"] = {
+            "at": datetime.now(timezone.utc).isoformat(),
+            "ok": bool(ok),
+            "label": label,
+            "batches": batches,
+            "images": images,
+            "segments": segments,
+            "error": error,
+        }
+
+    def _push_status_lines(self, settings: Settings) -> list[str]:
+        """状态命令附加行：待推送、最近推送结果、退避批次。"""
+        lines = [
+            f"待推送：{self.state.data.get('last_pending_batches', 0)} 批 / "
+            f"{self.state.data.get('last_pending', 0)} 张"
+        ]
+        result = self.state.data.get("last_push_result") or {}
+        if isinstance(result, dict) and result.get("at"):
+            at = parse_iso_time(result.get("at"))
+            at_text = (
+                at.astimezone().strftime("%m-%d %H:%M") if at else "未知时间"
+            )
+            if result.get("ok"):
+                detail = f"成功 {result.get('batches') or 1} 批"
+                if result.get("images"):
+                    detail += f" / {result['images']} 张"
+                if result.get("segments"):
+                    detail += f"（{result['segments']} 段）"
+                lines.append(
+                    f"最近推送：{at_text} {detail}"
+                    f"（{result.get('label') or ''}）"
+                )
+            else:
+                lines.append(
+                    f"最近推送：{at_text} 失败"
+                    f"（{result.get('label') or ''}）"
+                    + (f"：{result['error']}" if result.get("error") else "")
+                )
+        else:
+            lines.append("最近推送：暂无记录")
+        now = datetime.now(timezone.utc)
+        backoff: dict[str, tuple[str, datetime]] = {}
+        for record in self.state.seen.values():
+            if not isinstance(record, dict) or record.get("status") != "pending":
+                continue
+            retry_at = parse_iso_time(record.get("next_retry_at"))
+            if retry_at is None or retry_at <= now:
+                continue
+            parsed = parse_filename(
+                _as_str(record.get("filename")), settings.prefix
+            )
+            key = parsed.batch_key if parsed else _as_str(record.get("filename"))
+            label = parsed.batch_label if parsed else key
+            if key not in backoff or retry_at < backoff[key][1]:
+                backoff[key] = (label, retry_at)
+        if backoff:
+            items = sorted(backoff.values(), key=lambda item: item[1])[:3]
+            desc = "；".join(
+                f"{label}，下次重试 {retry_at.astimezone().strftime('%m-%d %H:%M')}"
+                for label, retry_at in items
+            )
+            lines.append(f"退避中：{len(backoff)} 批（{desc}）")
+        else:
+            lines.append("退避中：无")
+        return lines
 
     def _batch_in_backoff(self, batch: Batch, now: datetime) -> bool:
         for local in batch.items.values():
@@ -1382,6 +1921,15 @@ class ForumPosterPlugin(Star):
             )
             if not still_pending:
                 ready_uids.append(uid)
+                for record in self.state.email_seen.values():
+                    if (
+                        isinstance(record, dict)
+                        and record.get("uid") == uid
+                        and record.get("message_id")
+                    ):
+                        self._mark_email_settled(
+                            _as_str(record.get("message_id")), now
+                        )
         self.state.save()
         await self._mark_emails(settings, ready_uids)
 
@@ -1450,10 +1998,14 @@ class ForumPosterPlugin(Star):
     async def _push_batch(
         self, batch: Batch, settings: Settings, body_text: str = ""
     ) -> tuple[bool, int]:
-        """归档一批图并推送到所有绑定会话；全部成功后移走原文件。
+        """归档一批图并逐条推送到所有绑定会话；全部成功后移走原文件。
 
-        body_text 为邮件正文（标题+链接清单），有则先发一条文字消息
-        再发图片（过长截断）；逐会话记录正文送达，失败重试不重复发。
+        发送顺序（v1.2.1）：正文清单文字（过长按行拆多条）→ 批次标题
+        单独一条 → 每张图单独一条顺序发送。超高图先切成 ≤4500px 的
+        JPEG 段、普通图转 JPEG 压缩（Pillow 缺失/解码失败回退原图），
+        避免整批塞一条消息或超大图被平台静默丢弃。
+        逐会话逐段记录送达（body/header/delivered_parts），中途失败
+        重试只补没发成功的，不重复发已成功的文字/图/段。
         """
         paths: dict[int, Path] = {}
         for index in sorted(batch.items):
@@ -1479,8 +2031,21 @@ class ForumPosterPlugin(Star):
                         attempts,
                         exc,
                     )
+                self._record_push_result(
+                    ok=False, label=batch.label, error=f"归档失败：{exc}"
+                )
                 self.state.save()
                 return False, 0
+
+        # 图片分段/压缩是 CPU+IO，放线程执行器，不阻塞事件循环。
+        segments_dir = settings.archive_path / "segments"
+        loop = asyncio.get_running_loop()
+        all_parts: list[SendPart] = []
+        for index in sorted(paths):
+            parts = await loop.run_in_executor(
+                None, prepare_send_parts, paths[index], segments_dir, index
+            )
+            all_parts.extend(parts)
 
         header = f"🖼️ {batch.label} 热帖"
         if batch.total > 1:
@@ -1490,80 +2055,169 @@ class ForumPosterPlugin(Star):
                 f"\n⚠️ 第 {'、'.join(str(i) for i in batch.missing)} 组"
                 "还没到，先推已有的。"
             )
-        chain = MessageChain().message(header)
-        for index in sorted(paths):
-            chain = chain.file_image(str(paths[index]))
+        body_chunks = split_body_chunks((body_text or "").strip())
 
-        # 多会话时逐个记录已送达的会话，中途失败重试不会重复推给已收到的。
-        already_sent: set[str] | None = None
-        for local in batch.items.values():
-            record = self.state.seen.get(local.key, {})
-            sent_umos = set(record.get("pushed_umos") or [])
-            already_sent = (
-                sent_umos if already_sent is None else already_sent & sent_umos
-            )
-        body_text = (body_text or "").strip()
-        if len(body_text) > MAX_BODY_CHARS:
-            body_text = body_text[:MAX_BODY_CHARS] + "\n…（正文过长，已截断）"
+        def recorded_umos(field_name: str) -> set[str]:
+            """批次内所有文件都记录过送达的会话（交集）。"""
+            result: set[str] | None = None
+            for local in batch.items.values():
+                record = self.state.seen.get(local.key, {})
+                sent_umos = set(record.get(field_name) or [])
+                result = sent_umos if result is None else result & sent_umos
+            return result or set()
+
+        def mark_recorded(field_name: str, umo: str) -> None:
+            for local in batch.items.values():
+                record = self.state.seen.get(local.key)
+                if record is not None:
+                    umos = record.setdefault(field_name, [])
+                    if umo not in umos:
+                        umos.append(umo)
+            self.state.save()
+
+        async def send_text(umo: str, text: str, what: str) -> bool:
+            try:
+                sent = await self.context.send_message(
+                    umo, MessageChain().message(text)
+                )
+            except Exception as exc:  # noqa: BLE001 - 推送失败下一轮重试
+                logger.exception(
+                    "向 %s 推送论坛%s失败：%s", umo, what, batch.label
+                )
+                self._record_push_result(
+                    ok=False, label=batch.label, error=f"{what}发送失败：{exc}"
+                )
+                self.state.save()
+                return False
+            if sent is False:
+                logger.warning(
+                    "未找到会话 %s 对应的平台实例，论坛%s未推送：%s。"
+                    "请检查绑定会话是否还有效。",
+                    umo,
+                    what,
+                    batch.label,
+                )
+                self._record_push_result(
+                    ok=False,
+                    label=batch.label,
+                    error=f"{what}发送失败：平台实例未找到（会话 {umo}）",
+                )
+                self.state.save()
+                return False
+            return True
+
+        already_sent = recorded_umos("pushed_umos")
         for umo in list(self.state.bound_umos):
-            if already_sent and umo in already_sent:
+            if umo in already_sent:
                 continue
-            if body_text:
-                body_sent: set[str] | None = None
-                for local in batch.items.values():
-                    record = self.state.seen.get(local.key, {})
-                    sent_umos = set(record.get("body_sent_umos") or [])
-                    body_sent = (
-                        sent_umos if body_sent is None else body_sent & sent_umos
-                    )
-                if not (body_sent and umo in body_sent):
-                    try:
-                        sent_body = await self.context.send_message(
-                            umo, MessageChain().message(body_text)
+            # 1) 正文清单（拆条发送，逐条记录送达）
+            if body_chunks and umo not in recorded_umos("body_sent_umos"):
+                for chunk_index, chunk in enumerate(body_chunks):
+                    done_chunks: set[int] | None = None
+                    for local in batch.items.values():
+                        record = self.state.seen.get(local.key, {})
+                        sent_parts = record.get("body_sent_parts") or {}
+                        done = set(sent_parts.get(umo) or [])
+                        done_chunks = (
+                            done if done_chunks is None else done_chunks & done
                         )
-                    except Exception:  # noqa: BLE001 - 推送失败下一轮重试
-                        logger.exception(
-                            "向 %s 推送论坛帖清单文字失败：%s", umo, batch.label
-                        )
-                        self.state.save()
-                        return False, 0
-                    if sent_body is False:
-                        logger.warning(
-                            "未找到会话 %s 对应的平台实例，清单文字未推送：%s。",
-                            umo,
-                            batch.label,
-                        )
-                        self.state.save()
+                    if done_chunks and chunk_index in done_chunks:
+                        continue
+                    if not await send_text(umo, chunk, "帖清单文字"):
                         return False, 0
                     for local in batch.items.values():
                         record = self.state.seen.get(local.key)
                         if record is not None:
-                            body_umos = record.setdefault("body_sent_umos", [])
-                            if umo not in body_umos:
-                                body_umos.append(umo)
+                            sent_parts = record.setdefault("body_sent_parts", {})
+                            done = sent_parts.setdefault(umo, [])
+                            if chunk_index not in done:
+                                done.append(chunk_index)
                     self.state.save()
-            try:
-                sent = await self.context.send_message(umo, chain)
-            except Exception:  # noqa: BLE001 - 推送失败下一轮重试
-                logger.exception("向 %s 推送论坛图失败：%s", umo, batch.label)
-                self.state.save()
-                return False, 0
-            if sent is False:
-                logger.warning(
-                    "未找到会话 %s 对应的平台实例，论坛图未推送：%s。"
-                    "请检查绑定会话是否还有效。",
-                    umo,
-                    batch.label,
-                )
-                self.state.save()
-                return False, 0
-            for local in batch.items.values():
+                mark_recorded("body_sent_umos", umo)
+            # 2) 批次标题单独一条（图被平台丢弃时至少能看到标题定位）
+            if umo not in recorded_umos("header_sent_umos"):
+                if not await send_text(umo, header, "批次标题"):
+                    return False, 0
+                mark_recorded("header_sent_umos", umo)
+            # 3) 每张图/每段单独一条顺序发送，逐段记录送达
+            for part in all_parts:
+                local = batch.items[part.index]
                 record = self.state.seen.get(local.key)
-                if record is not None:
-                    pushed_umos = record.setdefault("pushed_umos", [])
-                    if umo not in pushed_umos:
-                        pushed_umos.append(umo)
-            self.state.save()
+                if record is None:
+                    record = {}
+                    self.state.seen[local.key] = record
+                delivered = record.setdefault("delivered_parts", {})
+                done_parts = set(delivered.get(umo) or [])
+                if part.key in done_parts:
+                    continue
+                try:
+                    part_size = part.path.stat().st_size
+                except OSError:
+                    part_size = 0
+                dimensions = (
+                    f"{part.width}x{part.height}"
+                    if part.width and part.height
+                    else "尺寸未知（原图）"
+                )
+                logger.info(
+                    "发送论坛图 %s（组 %d/%d，段 %d/%d，%s，%d 字节）-> %s",
+                    part.path.name,
+                    part.index,
+                    batch.total,
+                    part.segment,
+                    part.segment_total,
+                    dimensions,
+                    part_size,
+                    umo,
+                )
+                try:
+                    sent = await self.context.send_message(
+                        umo, MessageChain().file_image(str(part.path))
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception(
+                        "向 %s 推送论坛图 %s（段 %d/%d）失败：%s",
+                        umo,
+                        part.path.name,
+                        part.segment,
+                        part.segment_total,
+                        batch.label,
+                    )
+                    self._record_push_result(
+                        ok=False,
+                        label=batch.label,
+                        error=f"图片 {part.path.name} 发送失败：{exc}",
+                    )
+                    self.state.save()
+                    return False, 0
+                if sent is False:
+                    logger.warning(
+                        "未找到会话 %s 对应的平台实例，论坛图 %s 未推送：%s。"
+                        "请检查绑定会话是否还有效。",
+                        umo,
+                        part.path.name,
+                        batch.label,
+                    )
+                    self._record_push_result(
+                        ok=False,
+                        label=batch.label,
+                        error=(
+                            f"图片 {part.path.name} 发送失败："
+                            f"平台实例未找到（会话 {umo}）"
+                        ),
+                    )
+                    self.state.save()
+                    return False, 0
+                delivered[umo] = sorted(done_parts | {part.key})
+                self.state.save()
+                logger.info(
+                    "已发送论坛图 %s（段 %d/%d）-> %s",
+                    part.path.name,
+                    part.segment,
+                    part.segment_total,
+                    umo,
+                )
+            mark_recorded("pushed_umos", umo)
 
         now = datetime.now(timezone.utc).isoformat()
         for local in batch.items.values():
@@ -1571,14 +2225,23 @@ class ForumPosterPlugin(Star):
             if record is not None:
                 record["status"] = "pushed"
                 record["pushed_at"] = now
+                record.pop("next_retry_at", None)
+        self._record_push_result(
+            ok=True,
+            label=batch.label,
+            batches=1,
+            images=len(paths),
+            segments=len(all_parts),
+        )
         self.state.save()
         # 全部绑定会话都推送成功后，把原文件移入归档覆盖副本。
         for local in batch.items.values():
             self._move_to_archive(local, settings)
         logger.info(
-            "已推送论坛图：%s，%d 张到 %d 个会话。",
+            "已推送论坛图：%s，%d 张（%d 段）到 %d 个会话。",
             batch.label,
             len(paths),
+            len(all_parts),
             len(self.state.bound_umos),
         )
         return True, len(paths)
