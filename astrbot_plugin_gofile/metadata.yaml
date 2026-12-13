@@ -1,0 +1,6 @@
+name: astrbot_plugin_gofile
+display_name: GoFile 自动转存
+desc: AI 聊天时识别 GoFile 分享链接和公开直链，后台下载到本地目录，支持 HTTP 和 SOCKS5 代理。
+version: v1.0.0
+author: hexbkyoma
+astrbot_version: ">=4.10.4"

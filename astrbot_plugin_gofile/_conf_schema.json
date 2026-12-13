@@ -1,0 +1,9 @@
+{
+  "download_dir": {"type":"string", "description":"下载目录", "default":"data/gofile", "hint":"建议填写绝对路径。Docker 请填写容器内已挂载且可写的路径。"},
+  "proxy": {"type":"string", "description":"代理地址", "default":"", "hint":"留空直连，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080。"},
+  "api_token": {"type":"string", "description":"GoFile API Token", "default":"", "hint":"普通 /d/ 分享解析需 Premium API Token；公开 /download/direct/ 直链可留空。请勿发送到聊天中。"},
+  "allowed_users": {"type":"list", "description":"额外允许的用户 ID", "default":[], "hint":"默认仅 AstrBot 管理员可触发。按字符串逐个添加可信用户 ID，跨平台同 ID 均生效。"},
+  "max_mb": {"type":"int", "description":"每条链接累计下载上限（MiB）", "default":2048},
+  "max_files": {"type":"int", "description":"每条链接文件数上限（含跳过）", "default":100},
+  "notify": {"type":"bool", "description":"向原会话发送完成或失败通知", "default":true}
+}
