@@ -1,0 +1,100 @@
+{
+  "allow_r18": {
+    "default": false,
+    "description": "允许成人向（R-18）作品",
+    "hint": "关闭时跳过 xrestrict>0 的成人向作品；开启后 R18 图不直发，先传 RangPic 图床、清单附直链（需配置下方 rangpic_*）。",
+    "type": "bool"
+  },
+  "allowed_user_ids": {
+    "default": "",
+    "description": "允许使用搜图的用户 ID（逗号分隔）",
+    "hint": "留空=所有人可用；填了则只有名单内用户能用，如 123456,789012。建议只填主人自己。",
+    "type": "string"
+  },
+  "default_count": {
+    "default": 5,
+    "description": "默认搜图张数",
+    "hint": "指令没写数量时找几张（1-20）。",
+    "slider": {
+      "max": 20,
+      "min": 1,
+      "step": 1
+    },
+    "type": "int"
+  },
+  "min_bookmarks": {
+    "default": 0,
+    "description": "最低收藏数门槛",
+    "hint": "只收收藏数不低于此值的作品，0=不限。冷门关键词设太高会搜不到。",
+    "slider": {
+      "max": 10000,
+      "min": 0,
+      "step": 100
+    },
+    "type": "int"
+  },
+  "sharemoe_token": {
+    "default": "",
+    "description": "虾萌 ShareMoe 登录 Token（必填）",
+    "hint": "浏览器登录 pixivic.com 后，按 F12 打开控制台执行 localStorage.getItem('sharemoe.auth.token')，复制返回值（去掉引号）填到这里。失效时重新取。不要外泄。",
+    "secret": true,
+    "type": "string"
+  },
+  "rangpic_base_url": {
+    "type": "string",
+    "default": "",
+    "description": "RangPic 图床地址（R18 直链用）",
+    "hint": "自建 RangPic 地址，如 http://1.2.3.4:17777（结尾不要带斜杠）。allow_r18 开启时必填，否则 R18 图只给原帖链接。"
+  },
+  "rangpic_token": {
+    "type": "string",
+    "default": "",
+    "description": "RangPic API Token（可空）",
+    "hint": "与图床 API Token 一致；填了就不用填账号密码。不要外泄。",
+    "secret": true
+  },
+  "rangpic_username": {
+    "type": "string",
+    "default": "",
+    "description": "RangPic 账号（可空）",
+    "hint": "没填 Token 时用账号密码登录图床上传。"
+  },
+  "rangpic_password": {
+    "type": "string",
+    "default": "",
+    "description": "RangPic 密码（可空）",
+    "hint": "与 rangpic_username 配套。不要外泄。",
+    "secret": true
+  },
+  "image_size": {
+    "type": "string",
+    "default": "large",
+    "description": "图片规格 large/original",
+    "hint": "large=master1200 大图，画质足够且下载快很多（默认）；original=原图，慢且容易超时。"
+  },
+  "proxy_url": {
+    "type": "string",
+    "default": "",
+    "description": "出站代理地址（可空=直连）",
+    "hint": "虾萌搜索与图片下载走此代理。支持 http://host:port、http://user:pass@host:port、socks5://host:port。如 NAS 上 Clash 的 http://192.168.1.10:7890。留空直连（不读环境变量代理）。含密码时不要外泄。",
+    "secret": true
+  },
+  "rangpic_use_proxy": {
+    "type": "bool",
+    "default": false,
+    "description": "RangPic 图床上传是否走代理",
+    "hint": "默认关：图床多半自建/内网，直连即可。图床在外网且需经代理访问时才打开（需同时配置 proxy_url）。"
+  },
+  "enable_ai_tag": {
+    "type": "bool",
+    "default": true,
+    "description": "启用 AI + 对照表智能转换 P站 Tag",
+    "hint": "开启后优先查本地 tag_aliases.json / 内置对照表，未命中则调用当前会话接入的 AstrBot AI 将中文词组转为适合 Pixiv 搜索的日/英文 Tag；搜不到时自动回退原关键词。"
+  },
+  "r18_use_danbooru": {
+    "type": "bool",
+    "default": true,
+    "description": "关键词带 R18 时切换 Danbooru 源（rating:e）",
+    "hint": "开启后，当搜图关键词包含 R18（如「搜图 芙宁娜 R18」）且 allow_r18 已开启时，自动切换到虾萌 Danbooru 源并附带 rating:e 搜索，结果仍强制走 RangPic 图床回直链。"
+  }
+}
