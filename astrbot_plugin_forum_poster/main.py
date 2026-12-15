@@ -29,6 +29,11 @@ watch_dir、绑定，再开始上传新图。
 推送模式：push_mode=image 直接发图片（默认）；push_mode=link 先把
 每张图上传到自建 RangPic 图床，再只发标题/tag + 直链的文字清单。
 
+纯文字清单（v1.9.0）：监听目录里形如 forum_<来源>_YYYYMMDD_HHMM.txt
+（兼容上传时间戳前缀）的文件按标题+链接清单推送纯文字消息，内容每条
+「序号. 标题」一行、下一行原帖链接；防重/基线/安静时段/退避/归档
+与图片批次一致，NGA/小黑盒不再截图时走这条。
+
 推送目标：在目标会话里发送「绑定论坛推送」，插件记下该会话的
 unified_msg_origin，之后用 context.send_message 主动推送。
 未绑定会话时新图只攒着，不推送。
@@ -74,7 +79,7 @@ except Exception:  # pragma: no cover - 兼容测试或旧版 AstrBot
 
 
 PLUGIN_NAME = "astrbot_plugin_forum_poster"
-PLUGIN_VERSION = "1.8.0"
+PLUGIN_VERSION = "1.9.0"
 # 清单文字单条消息上限（字符）；更长的清单按行拆成多条顺序发送。
 MAX_BODY_CHARS = 1500
 # 图片发送分段上限：主人微信实测 1125x12486 整图可正常收到，阈值放宽
@@ -101,6 +106,12 @@ FILENAME_RE = re.compile(
 )
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
+# 纯文字清单：forum_<来源>_YYYYMMDD_HHMM.txt（兼容上传时间戳前缀），
+# 内容每条「序号. 标题」一行、下一行原帖链接，插件只发纯文字推送。
+TEXT_FILENAME_RE = re.compile(
+    r"^(?P<prefix>.+?)_(?P<source>[a-z0-9]+)_(?P<date>\d{8})_(?P<time>\d{4})\.txt$",
+    re.IGNORECASE,
+)
 STATE_RETENTION_DAYS = 14
 MAX_ATTEMPTS = 5
 
@@ -228,6 +239,37 @@ def parse_filename(filename: str, prefix: str) -> ParsedName | None:
         date=date,
         index=index,
         total=total,
+    )
+
+
+@dataclass(frozen=True)
+class ParsedTextName:
+    source: str
+    batch_key: str
+    batch_label: str
+    date: str
+
+
+def parse_text_filename(filename: str, prefix: str) -> ParsedTextName | None:
+    """解析纯文字清单文件名 forum_<来源>_YYYYMMDD_HHMM.txt。
+
+    兼容上传接口保存名（时间戳前缀 + 约定名，如
+    20261215_130358_193_forum_xhh_20261215_1259.txt）。
+    """
+    candidate = strip_upload_timestamp_prefix(filename or "")
+    match = TEXT_FILENAME_RE.match(candidate)
+    if not match:
+        return None
+    if prefix and not candidate.lower().startswith(prefix.lower()):
+        return None
+    source = match.group("source").lower()
+    date, clock = match.group("date"), match.group("time")
+    label = SOURCE_LABELS.get(source, source.upper())
+    return ParsedTextName(
+        source=source,
+        batch_key=f"{source}_{date}_{clock}",
+        batch_label=f"{label} · {date[4:6]}-{date[6:8]} {clock[:2]}:{clock[2:]}",
+        date=date,
     )
 
 
@@ -462,6 +504,34 @@ def scan_image_dir(settings: Settings, watch: Path) -> list[LocalFile]:
     return files
 
 
+def scan_text_dir(settings: Settings, watch: Path | None = None) -> list[LocalFile]:
+    """扫描监听目录顶层的纯文字清单 txt（约定命名，含时间戳前缀保存名）。"""
+    watch = watch if watch is not None else settings.watch_path
+    if not watch.is_dir():
+        raise FileNotFoundError(f"目录不存在或不是文件夹：{watch}")
+    files: list[LocalFile] = []
+    for entry in sorted(watch.iterdir(), key=lambda p: p.name):
+        name = entry.name
+        if name.startswith(".") or name.lower().startswith(".tmp-"):
+            continue
+        if entry.suffix.lower() != ".txt":
+            continue
+        if parse_text_filename(name, settings.prefix) is None:
+            continue
+        try:
+            if not entry.is_file():
+                continue
+            stat = entry.stat()
+        except OSError:
+            continue
+        if stat.st_size <= 0:
+            continue
+        files.append(
+            LocalFile(path=entry, name=name, size=stat.st_size, mtime=stat.st_mtime)
+        )
+    return files
+
+
 # -------------------------------------------------------------------- batches
 @dataclass
 class Batch:
@@ -566,6 +636,122 @@ def select_batches(
     ready.sort(key=lambda b: (b.oldest_first_seen or now, b.key))
     return ready, pending_images, pending_batches
 
+
+
+# ------------------------------------------------------------ 纯文字清单
+@dataclass
+class TextList:
+    """一份待推送的纯文字清单（标题+链接，不带图）。"""
+
+    local: LocalFile
+    parsed: ParsedTextName
+    body_text: str
+    entry_count: int
+
+    @property
+    def label(self) -> str:
+        return self.parsed.batch_label
+
+    def as_batch(self) -> Batch:
+        """借 Batch 结构复用退避/失败记录（单文件批次）。"""
+        return Batch(
+            key=self.parsed.batch_key,
+            label=self.parsed.batch_label,
+            total=1,
+            items={1: self.local},
+        )
+
+
+def count_text_entries(body_text: str) -> int:
+    """按「序号. 标题」行数统计清单条目数。"""
+    return sum(
+        1
+        for line in clean_body_titles(body_text)
+        if _NUMBERED_LINE_RE.match(line)
+    )
+
+
+def build_text_list_text(parsed: ParsedTextName, body_text: str) -> str:
+    """拼纯文字清单推送文字：标题行 + 每条标题/链接各一行。"""
+    lines = clean_body_titles(body_text)
+    count = sum(1 for line in lines if _NUMBERED_LINE_RE.match(line))
+    header = f"{parsed.batch_label} 热帖（共 {count} 条）"
+    return "\n".join([header, *lines])
+
+
+def select_text_lists(
+    files: list[LocalFile],
+    state: StateStore,
+    settings: Settings,
+    now: datetime,
+) -> list[TextList]:
+    """从扫描到的 txt 里挑出待推送的纯文字清单；顺带更新已见记录。
+
+    基线/已推送/失败/跳过状态不推；超龄不推；同批次（来源+日期+时间）
+    已推送过的清单不重推（重复上传同一清单防重）；无有效条目的清单
+    标记跳过。调用方负责处理完后 state.save()。
+    """
+    max_age_seconds = settings.max_age_hours * 3600
+    now_ts = now.timestamp()
+    pushed_keys: set[str] = set()
+    for record in state.seen.values():
+        if not isinstance(record, dict) or record.get("status") != "pushed":
+            continue
+        parsed = parse_text_filename(
+            _as_str(record.get("filename")), settings.prefix
+        )
+        if parsed is not None:
+            pushed_keys.add(parsed.batch_key)
+
+    ready: list[TextList] = []
+    for local in files:
+        parsed = parse_text_filename(local.name, settings.prefix)
+        if parsed is None:
+            continue
+        record = state.seen.get(local.key)
+        if record is None:
+            record = {
+                "filename": local.name,
+                "size": local.size,
+                "mtime": local.mtime,
+                "first_seen_at": now.isoformat(),
+                "status": "pending",
+                "attempts": 0,
+            }
+            state.seen[local.key] = record
+        if record.get("status") in {"baseline", "failed", "skipped", "pushed"}:
+            continue
+        if parsed.batch_key in pushed_keys:
+            record["status"] = "skipped"
+            record["skip_reason"] = "text_list_already_pushed"
+            continue
+        if now_ts - local.mtime > max_age_seconds:
+            record["status"] = "skipped"
+            record["skip_reason"] = "too_old"
+            continue
+        try:
+            body_text = local.path.read_text(
+                encoding="utf-8-sig", errors="replace"
+            )
+        except OSError as exc:
+            logger.warning("纯文字清单读取失败，下一轮重试：%s（%s）", local.name, exc)
+            continue
+        entry_count = count_text_entries(body_text)
+        if entry_count == 0:
+            record["status"] = "skipped"
+            record["skip_reason"] = "empty_text_list"
+            logger.warning("纯文字清单无有效条目，跳过：%s", local.name)
+            continue
+        ready.append(
+            TextList(
+                local=local,
+                parsed=parsed,
+                body_text=body_text,
+                entry_count=entry_count,
+            )
+        )
+    ready.sort(key=lambda t: t.local.name)
+    return ready
 
 
 # ------------------------------------------------- JPEG COM 标题/tag 清单
@@ -1479,6 +1665,7 @@ class ForumPosterPlugin(Star):
         now = datetime.now(timezone.utc)
         try:
             files = scan_watch_dir(settings)
+            text_files = scan_text_dir(settings)
         except OSError as exc:
             self.state.data["last_poll_at"] = now.isoformat()
             self.state.data["last_error"] = str(exc)
@@ -1494,46 +1681,62 @@ class ForumPosterPlugin(Star):
             not self.state.data.get("baseline_done")
             or self.state.data.get("baseline_dir") != baseline_dir
         ):
-            count = self._build_baseline(files, now)
+            count = self._build_baseline(files + text_files, now)
             self.state.data["baseline_done"] = True
             self.state.data["baseline_dir"] = baseline_dir
             self.state.data["last_pending"] = 0
             self.state.data["last_pending_batches"] = 0
             self.state.save()
-            logger.info("论坛热帖推送基线已建立：已有 %d 张图不推送。", count)
+            logger.info("论坛热帖推送基线已建立：已有 %d 个文件不推送。", count)
             return (
-                f"基线已建立：监听目录里已有的 {count} 张论坛图不会推送，"
-                "之后的新图才会推。"
+                f"基线已建立：监听目录里已有的 {count} 个论坛文件不会推送，"
+                "之后的新图/新清单才会推。"
             )
 
-        self._cleanup_pushed_files(files, settings)
+        self._cleanup_pushed_files(files + text_files, settings)
         batches, pending, pending_batches = select_batches(
             files, self.state, settings, now
         )
-        self.state.data["last_pending"] = pending
-        self.state.data["last_pending_batches"] = pending_batches
+        text_lists = select_text_lists(text_files, self.state, settings, now)
+        pending_entries = sum(t.entry_count for t in text_lists)
+        pending_total = pending + pending_entries
+        pending_batches_total = pending_batches + len(text_lists)
+        self.state.data["last_pending"] = pending_total
+        self.state.data["last_pending_batches"] = pending_batches_total
         self.state.save()
 
-        if pending == 0:
+        if pending_total == 0:
             return "没有新的论坛图。"
         if not self.state.bound_umos:
             return (
-                f"有 {pending_batches} 批 / {pending} 张新图待推送，"
+                f"有 {pending_batches_total} 批 / {pending_total} 条新内容待推送，"
                 "但还没有绑定会话，先发「绑定论坛推送」。"
             )
         quiet = parse_quiet_hours(settings.quiet_hours)
         if not force and in_quiet_hours(quiet, datetime.now()):
             return (
-                f"有 {pending_batches} 批 / {pending} 张新图，"
+                f"有 {pending_batches_total} 批 / {pending_total} 条新内容，"
                 f"安静时段（{settings.quiet_hours}）内先攒着。"
             )
-        if not batches:
+        if not batches and not text_lists:
             return f"有 {pending} 张新图，批次还没凑齐，等下一轮再推。"
 
         pushed_batches = 0
         pushed_images = 0
         failed_batches = 0
         deferred = 0
+        for text_list in text_lists:
+            batch = text_list.as_batch()
+            if not force and self._batch_in_backoff(batch, now):
+                deferred += 1
+                continue
+            ok, count = await self._push_text_list(text_list, settings)
+            if ok:
+                pushed_batches += 1
+                pushed_images += count
+            else:
+                failed_batches += 1
+                self._record_push_failure(batch, settings, now)
         for batch in batches:
             if not force and self._batch_in_backoff(batch, now):
                 deferred += 1
@@ -1547,7 +1750,7 @@ class ForumPosterPlugin(Star):
             else:
                 failed_batches += 1
                 self._record_push_failure(batch, settings, now)
-        if batches:
+        if batches or text_lists:
             self._record_push_result(
                 ok=failed_batches == 0,
                 label="本轮巡查",
@@ -1564,15 +1767,15 @@ class ForumPosterPlugin(Star):
                     f"{failed_batches} 批论坛图推送失败，下一轮重试"
                 )
         # 推送后刷新待推送数，避免状态里还显示已推的批次。
-        remaining = max(0, pending - pushed_images)
+        remaining = max(0, pending_total - pushed_images)
         self.state.data["last_pending"] = remaining
         self.state.data["last_pending_batches"] = max(
-            0, pending_batches - pushed_batches
+            0, pending_batches_total - pushed_batches
         )
         self.state.save()
         if pushed_batches:
-            return f"✅ 已推送 {pushed_batches} 批、共 {pushed_images} 张论坛图。"
-        if deferred and deferred == len(batches):
+            return f"✅ 已推送 {pushed_batches} 批、共 {pushed_images} 条论坛热帖。"
+        if deferred and deferred == len(batches) + len(text_lists):
             return "有新图但上次推送失败、还在退避等待中，稍后自动重试（「立即检查论坛图 强制」可立即重试）。"
         return "有新图但推送失败，详情看 AstrBot 日志，退避后下一轮自动重试。"
 
@@ -1640,6 +1843,8 @@ class ForumPosterPlugin(Star):
             if retry_at is None or retry_at <= now:
                 continue
             parsed = parse_filename(
+                _as_str(record.get("filename")), settings.prefix
+            ) or parse_text_filename(
                 _as_str(record.get("filename")), settings.prefix
             )
             key = parsed.batch_key if parsed else _as_str(record.get("filename"))
@@ -1713,7 +1918,9 @@ class ForumPosterPlugin(Star):
 
     # ---------------------------------------------------------------- pushing
     def _archive_target(self, local: LocalFile, settings: Settings) -> Path:
-        parsed = parse_filename(local.name, settings.prefix)
+        parsed = parse_filename(local.name, settings.prefix) or parse_text_filename(
+            local.name, settings.prefix
+        )
         if parsed is not None:
             date = parsed.date
             day = f"{date[:4]}-{date[4:6]}-{date[6:8]}"
@@ -1924,6 +2131,84 @@ class ForumPosterPlugin(Star):
             len(self.state.bound_umos),
         )
         return True, len(paths)
+
+    async def _push_text_list(
+        self, text_list: TextList, settings: Settings
+    ) -> tuple[bool, int]:
+        """推送一份纯文字清单（标题+链接）到所有绑定会话。
+
+        逐会话逐段记录送达（intro_sent_parts/pushed_umos），中途失败
+        重试只补没发成功的；全部成功后标记 pushed 并移入归档，失败
+        不归档、文件留在监听目录等退避重试。
+        """
+        local = text_list.local
+        record = self.state.seen.setdefault(local.key, {})
+        chunks = split_body_chunks(
+            build_text_list_text(text_list.parsed, text_list.body_text)
+        )
+        already_sent = set(record.get("pushed_umos") or [])
+        for umo in list(self.state.bound_umos):
+            if umo in already_sent:
+                continue
+            sent_parts = record.setdefault("intro_sent_parts", {})
+            done = set(sent_parts.get(umo) or [])
+            for chunk_index, chunk in enumerate(chunks):
+                if chunk_index in done:
+                    continue
+                try:
+                    sent = await self.context.send_message(
+                        umo, MessageChain().message(chunk)
+                    )
+                except Exception as exc:  # noqa: BLE001 - 推送失败下一轮重试
+                    logger.exception(
+                        "向 %s 推送纯文字清单失败：%s", umo, text_list.label
+                    )
+                    self._record_push_result(
+                        ok=False,
+                        label=text_list.label,
+                        error=f"纯文字清单发送失败：{exc}",
+                    )
+                    self.state.save()
+                    return False, 0
+                if sent is False:
+                    logger.warning(
+                        "未找到会话 %s 对应的平台实例，纯文字清单未推送：%s。",
+                        umo,
+                        text_list.label,
+                    )
+                    self._record_push_result(
+                        ok=False,
+                        label=text_list.label,
+                        error=f"纯文字清单发送失败：平台实例未找到（会话 {umo}）",
+                    )
+                    self.state.save()
+                    return False, 0
+                done.add(chunk_index)
+                sent_parts[umo] = sorted(done)
+                self.state.save()
+            pushed_umos = record.setdefault("pushed_umos", [])
+            if umo not in pushed_umos:
+                pushed_umos.append(umo)
+            self.state.save()
+
+        record["status"] = "pushed"
+        record["pushed_at"] = datetime.now(timezone.utc).isoformat()
+        record.pop("next_retry_at", None)
+        self._record_push_result(
+            ok=True,
+            label=text_list.label,
+            batches=1,
+            images=text_list.entry_count,
+        )
+        self.state.save()
+        self._move_to_archive(local, settings)
+        logger.info(
+            "已推送纯文字清单：%s，共 %d 条到 %d 个会话。",
+            text_list.label,
+            text_list.entry_count,
+            len(self.state.bound_umos),
+        )
+        return True, text_list.entry_count
 
     async def _push_batch(
         self, batch: Batch, settings: Settings, body_text: str = ""

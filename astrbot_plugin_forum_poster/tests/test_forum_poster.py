@@ -835,6 +835,112 @@ async def run_v180_tests() -> None:
         )
 
 
+
+async def run_v190_tests() -> None:
+    """v1.9.0 纯文字清单：txt 解析、拼装格式、防重/归档/失败不归档。"""
+    parsed = main.parse_text_filename(
+        "20261215_130358_193_forum_xhh_20261215_1151.txt", "forum_"
+    )
+    plain = main.parse_text_filename("forum_xhh_20261215_1151.txt", "forum_")
+    check(
+        parsed is not None
+        and plain is not None
+        and parsed.batch_key == plain.batch_key == "xhh_20261215_1151"
+        and parsed.batch_label == "小黑盒 情投一盒 · 12-15 11:51",
+        "txt 清单名解析（含时间戳前缀）出来源/批次/标签",
+    )
+    check(
+        main.parse_text_filename("forum_xhh_20261215_1151_01of03.jpg", "forum_")
+        is None
+        and main.parse_text_filename("notes.txt", "forum_") is None,
+        "非清单 txt/图片名不按纯文字清单解析",
+    )
+    body = (
+        "1. 一个普通男生从毕业到当下，可能有点长\n"
+        "https://www.xiaoheihe.cn/app/bbs/link/199462524\n"
+        "2. 暗恋是一个人的兵荒马乱，还好结果是你和我。\n"
+        "https://www.xiaoheihe.cn/app/bbs/link/199473611\n"
+        "3. 鼓起勇气和暗恋的好朋友表白了\n"
+        "https://www.xiaoheihe.cn/app/bbs/link/199472732\n"
+    )
+    check(
+        main.build_text_list_text(parsed, body)
+        == "小黑盒 情投一盒 · 12-15 11:51 热帖（共 3 条）\n" + body.rstrip("\n"),
+        "纯文字清单拼装：标题行+序号标题/链接逐行",
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        watch = root / "photos"
+        watch.mkdir()
+        config = {"watch_dir": str(watch), "poll_interval_seconds": 60}
+        context = FakeContext()
+        plugin = main.ForumPosterPlugin(context, dict(config), data_dir=root / "data")
+        # 基线时已有的 txt 不推
+        baseline_txt = put(
+            watch, "forum_nga_20261215_1051.txt", "1. 旧帖\nhttps://example.com/1\n".encode()
+        )
+        result = await plugin.poll_once()
+        check("基线" in result and not context.sent, "基线已有 txt 不推送")
+        plugin.state.bound_umos.append("test:private:1")
+        plugin.state.save()
+        result = await plugin.poll_once()
+        check(not context.sent and baseline_txt.is_file(), "基线 txt 之后也不补推")
+
+        # 新 txt（带时间戳前缀）推送纯文字并归档
+        txt = put(
+            watch,
+            "20261215_130358_193_forum_xhh_20261215_1151.txt",
+            body.encode(),
+        )
+        result = await plugin.poll_once()
+        texts = [v for _, chain in context.sent for k, v in chain if k == "text"]
+        check(
+            "已推送 1 批" in result
+            and texts
+            and texts[0].startswith("小黑盒 情投一盒 · 12-15 11:51 热帖（共 3 条）")
+            and "https://www.xiaoheihe.cn/app/bbs/link/199462524" in texts[0],
+            f"txt 清单推送纯文字带链接：{result} / {texts}",
+        )
+        check(not txt.exists(), "txt 推送后移出监听目录")
+        archived = list((watch / "archive").rglob("*.txt"))
+        check(len(archived) == 1, "txt 已归档到 archive/<日期>/")
+
+        # 重复扫描/同清单再上传（新时间戳前缀）不重推
+        result = await plugin.poll_once()
+        check("没有新的" in result and len(context.sent) == 1, "txt 重复扫描不重推")
+        again = put(
+            watch,
+            "20261215_140000_999_forum_xhh_20261215_1151.txt",
+            body.encode(),
+        )
+        result = await plugin.poll_once()
+        check(
+            len(context.sent) == 1 and "没有新的" in result,
+            "同批次清单重复上传不重推",
+        )
+
+        # 推送失败不归档、文件留原地
+        context.fail = True
+        fail_txt = put(
+            watch,
+            "forum_nga_20261215_1451.txt",
+            "1. 新帖\nhttps://bbs.nga.cn/read.php?tid=1\n".encode(),
+        )
+        result = await plugin.poll_once()
+        check(
+            fail_txt.is_file() and "失败" in result,
+            f"txt 推送失败不归档、下一轮可重试：{result}",
+        )
+        context.fail = False
+        # 绕过退避强制重试成功
+        result = await plugin.poll_once(force=True)
+        check(
+            "已推送 1 批" in result and not fail_txt.exists(),
+            f"txt 退避后重试推送成功并归档：{result}",
+        )
+
+
 async def run() -> None:
     # 1. 文件名解析
     parsed = main.parse_filename("forum_nga_20261211_1351_01of02.jpg", "forum_")
@@ -974,6 +1080,7 @@ async def run() -> None:
     await run_v140_tests()
     await run_v170_tests()
     await run_v180_tests()
+    await run_v190_tests()
     print("全部测试通过")
 
 
