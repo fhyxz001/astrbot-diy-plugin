@@ -3,120 +3,25 @@
     "type": "bool",
     "default": true,
     "description": "启用插件",
-    "hint": "关闭后停止轮询邮箱/扫描监听目录，也不再推送。"
-  },
-  "source_mode": {
-    "type": "string",
-    "default": "email",
-    "description": "来源模式",
-    "hint": "默认邮件模式（推荐）；选本地文件夹监听时需填 watch_dir。",
-    "options": ["email", "folder"],
-    "labels": ["邮件（IMAP轮询）", "本地文件夹监听"],
-    "subtitles": [
-      "IMAP轮询邮箱附件，默认推荐",
-      "监听NAS本地文件夹（旧版方式，需填watch_dir）"
-    ]
-  },
-  "imap_host": {
-    "type": "string",
-    "default": "imap.qq.com",
-    "description": "IMAP服务器",
-    "hint": "QQ邮箱默认 imap.qq.com；其他邮箱填其IMAP服务器地址。"
-  },
-  "imap_port": {
-    "type": "int",
-    "default": 993,
-    "description": "IMAP端口",
-    "hint": "SSL一般993，明文/STARTTLS一般143。",
-    "slider": {
-      "min": 1,
-      "max": 65535,
-      "step": 1
-    }
-  },
-  "imap_ssl": {
-    "type": "bool",
-    "default": true,
-    "description": "IMAP使用SSL",
-    "hint": "QQ邮箱保持开启（993端口）。关闭时走明文并尽量STARTTLS。"
-  },
-  "imap_username": {
-    "type": "string",
-    "default": "",
-    "description": "邮箱地址（必填）",
-    "hint": "收件邮箱的完整地址，例如你的QQ邮箱地址。"
-  },
-  "imap_password": {
-    "type": "string",
-    "default": "",
-    "secret": true,
-    "description": "邮箱授权码（必填）",
-    "hint": "填邮箱授权码/应用专用密码，不是邮箱或QQ登录密码。QQ邮箱：网页版 设置→账户→POP3/IMAP/SMTP服务 开启IMAP后生成授权码。"
-  },
-  "imap_folder": {
-    "type": "string",
-    "default": "INBOX",
-    "description": "IMAP文件夹",
-    "hint": "一般保持 INBOX。"
-  },
-  "sender_filter": {
-    "type": "string",
-    "default": "",
-    "description": "发件人过滤（强烈建议填）",
-    "hint": "只处理这个发件人发来的邮件，填发送方（助手）邮箱地址。留空表示不限制发件人，不推荐。"
-  },
-  "subject_prefix": {
-    "type": "string",
-    "default": "[forum-poster]",
-    "description": "主题前缀",
-    "hint": "只处理主题包含此前缀、且在 max_age_hours 年龄窗口内的邮件（已读未读都拉，靠 Message-ID 去重），发送方主题约定：[forum-poster] nga 20261211_1451 01of02。"
-  },
-  "mark_seen_after_push": {
-    "type": "bool",
-    "default": true,
-    "description": "推送成功后标记已读",
-    "hint": "推送成功才把邮件标为已读；推送失败不标，下轮重试。"
-  },
-  "delete_after_push": {
-    "type": "bool",
-    "default": false,
-    "description": "推送成功后删除邮件",
-    "hint": "开启后推送成功会删除原邮件，谨慎开启。"
-  },
-  "download_dir": {
-    "type": "string",
-    "default": "",
-    "description": "附件下载目录",
-    "hint": "留空使用插件数据目录下的 inbox 子目录；也可填容器内绝对路径。"
-  },
-  "max_attachment_mb": {
-    "type": "int",
-    "default": 20,
-    "description": "附件大小上限（MB）",
-    "hint": "超过此大小的附件跳过不推送。",
-    "slider": {
-      "min": 1,
-      "max": 200,
-      "step": 1
-    }
+    "hint": "关闭后停止扫描监听目录，也不再推送。"
   },
   "watch_dir": {
     "type": "string",
     "default": "",
-    "description": "监听文件夹路径（folder模式必填）",
-    "hint": "仅 source_mode=folder 时需要：NAS共享文件夹在AstrBot容器/宿主机上的实际路径。"
+    "description": "监听文件夹路径（必填）",
+    "hint": "上传服务 /photos 在 NAS 上对应的实际目录（AstrBot 容器/宿主机路径）。首次扫描建基线，已有图不推送。"
   },
   "archive_dir": {
     "type": "string",
     "default": "",
     "description": "归档目录",
-    "hint": "留空：邮件模式用下载目录下archive，文件夹模式用监听目录下archive，按日期分子目录。推送成功后原文件移入归档。"
+    "hint": "留空用监听目录下 archive，按日期分子目录。推送成功后原文件移入归档。"
   },
   "poll_interval_seconds": {
     "type": "int",
     "default": 60,
-    "description": "轮询/扫描间隔（秒）",
-    "hint": "每隔多少秒检查一次邮箱或监听目录。",
+    "description": "扫描间隔（秒）",
+    "hint": "每隔多少秒扫描一次监听目录。",
     "slider": {
       "min": 5,
       "max": 600,
@@ -127,7 +32,7 @@
     "type": "string",
     "default": "forum_",
     "description": "论坛图文件名前缀",
-    "hint": "只推送文件名以此前缀开头的图。命名约定：forum_nga_20261211_1451_01of02.png；.tmp-开头和隐藏文件忽略。"
+    "hint": "只推送带此前缀的图（兼容上传接口的时间戳前缀保存名）。命名约定：forum_nga_20261211_1451_01of02.jpg；.tmp-开头和隐藏文件忽略。"
   },
   "batch_wait_minutes": {
     "type": "int",
@@ -144,7 +49,7 @@
     "type": "int",
     "default": 72,
     "description": "最大年龄（小时）",
-    "hint": "邮件Date（文件夹模式为文件修改时间）超过这个时长的图永不推送，防止旧图补推。",
+    "hint": "文件修改时间超过这个时长的图永不推送，防止旧图补推。",
     "slider": {
       "min": 1,
       "max": 168,
@@ -167,45 +72,51 @@
     "type": "string",
     "default": "image",
     "description": "推送模式",
-    "hint": "默认直接发图片；选图床链接时需填下方图床配置。",
-    "options": ["image", "link"],
-    "labels": ["图片", "图床链接"],
+    "hint": "默认直接发图片；选图床链接时上传到自建 RangPic 图床、只发直链清单（需填下方图床地址与凭据）。",
+    "options": [
+      "image",
+      "link"
+    ],
+    "labels": [
+      "图片",
+      "图床链接"
+    ],
     "subtitles": [
       "清单文字后逐张发送图片",
-      "上传自建RangPic图床，只发直链清单（点开直接是图片本身）"
+      "上传图床只发直链清单（点开直接是图片本身）"
     ]
   },
   "image_host_base_url": {
     "type": "string",
     "default": "",
-    "description": "图床地址（link模式必填）",
-    "hint": "自建RangPic图床地址，如 http://1.2.3.4:17777（占位示例，换成你自己的地址，不要带末尾斜杠）。"
+    "description": "自建图床地址（RangPic）",
+    "hint": "link 模式必填，如 http://1.2.3.4:17777（占位示例，换成你自己的地址，不要带末尾斜杠）。"
   },
   "image_host_token": {
     "type": "string",
     "default": "",
     "secret": true,
-    "description": "图床API Token（优先）",
+    "description": "自建图床API Token（RangPic）",
     "hint": "在图床设置里签发API Token后填这里，上传时带 Authorization: Bearer。填了Token就不用填账号密码。"
   },
   "image_host_username": {
     "type": "string",
     "default": "",
-    "description": "图床账号（无Token时填）",
+    "description": "自建图床账号（RangPic无Token时填）",
     "hint": "无Token时填图床管理员账号，插件登录换会话Cookie上传。"
   },
   "image_host_password": {
     "type": "string",
     "default": "",
     "secret": true,
-    "description": "图床密码（无Token时填）",
+    "description": "自建图床密码（RangPic无Token时填）",
     "hint": "图床账号密码，只填在插件配置里，不要发到聊天里。"
   },
   "image_host_expires_hours": {
     "type": "int",
     "default": 72,
     "description": "图床图片过期（小时）",
-    "hint": "上传时带 expires_hours，默认72小时过期；0=不过期。链接过期后图片打不开。",
+    "hint": "上传带 expires_hours，默认72小时过期，0=不设置过期。链接过期后图片打不开。",
     "slider": {
       "min": 0,
       "max": 8760,
@@ -215,7 +126,7 @@
   "image_host_privacy": {
     "type": "string",
     "default": "public",
-    "description": "图床图片隐私",
+    "description": "自建图床图片隐私（RangPic）",
     "hint": "上传时带 privacy，默认 public（拿到直链即可看）；按你的图床约定改。"
   }
 }
