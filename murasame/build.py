@@ -1,0 +1,148 @@
+"""Build one installable plugin without modifying the independent plugin sources."""
+import ast
+import json
+from pathlib import Path
+import zipfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+PLUGIN = 'astrbot_plugin_murasame'
+SOURCES = {
+    'nga': ('NGA 帖子', 'nga_preview'),
+    'forum': ('论坛推送', 'forum_poster'),
+    'gpt': ('绘图 · ChatGPT2API', 'chatgpt2api_image'),
+    'mengyu': ('绘图 · 梦羽', 'mengyu_ai'),
+    'sharemoe': ('搜图 · ShareMoe', 'sharemoe_search'),
+    'library': ('本地漫画库', 'mangalib'),
+    'copy': ('拷贝漫画', 'copymanga'),
+    'azusa': ('梓喵 PT', 'azusa_plugin'),
+    'pan': ('盘搜与 115', 'pansou115'),
+    'gofile': ('GoFile 下载', 'gofile'),
+    'rank': ('排行榜', 'astrbot-rank-poster/astrbot_plugin_rank_poster'),
+    'watch': ('文件监听', 'folder_watcher'),
+    'weather': ('天气提醒', 'qweather'),
+}
+
+
+def constant(tree, name):
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == name:
+            return ast.literal_eval(node.value)
+    raise ValueError(name)
+
+
+def wrapper(key, method, decorator, folder, tree):
+    """Use real class methods so AstrBot sees original argument types and tool docs."""
+    name = method.name
+    if decorator.startswith('filter.command_group('):
+        return f'\n    @{decorator}\n    def {name}(self):\n        {ast.get_docstring(method)!r}\n'
+    if decorator.startswith('filter.regex('):
+        if key == 'nga':
+            parser = ast.parse((folder / 'nga.py').read_text('utf-8'))
+            pattern = '(?is)^.*?' + constant(parser, 'LINK').removeprefix('(?i)')
+        else:
+            pattern = constant(tree, method.decorator_list[0].args[0].id)
+        decorator = f'filter.regex({pattern!r})'
+    args = method.args
+    if args.kwonlyargs or args.posonlyargs or args.kwarg or args.vararg:
+        raise ValueError(f'Unsupported handler signature: {key}.{name}')
+    params = ', '.join(a.arg for a in args.args[1:])
+    call = f'target.{name}({params})'
+    generator = any(isinstance(n, ast.Yield) for n in ast.walk(method))
+    is_tool = decorator.startswith('filter.llm_tool(')
+    missing = 'return'
+    if is_tool and not generator:
+        missing = "return '此功能未启用或启动失败。'"
+    body = (f'async for result in {call}:\n            yield result' if generator
+            else f'return await {call}')
+    return f'''
+    @{decorator}
+    async def {key}_{name}({ast.unparse(args)}):
+        {ast.get_docstring(method) or ''!r}
+        target = self.active.get({key!r})
+        if target is None:
+            {missing}
+        {body}
+'''
+
+
+def adapt(folder, key, text):
+    # Remove only the original Star registration and handler decorators. Keep
+    # comments, method bodies, relative imports, helper classes and asset paths.
+    tree = ast.parse(text)
+    plugin, = [c for c in tree.body if isinstance(c, ast.ClassDef)
+               and any(ast.unparse(b) == 'Star' for b in c.bases)]
+    lines = text.splitlines(keepends=True)
+    handlers = []
+    def strip(node):
+        for i in range(node.lineno - 1, node.end_lineno):
+            lines[i] = ''
+    for dec in plugin.decorator_list:
+        assert ast.unparse(dec).startswith('register(')
+        strip(dec)
+    lines[plugin.lineno - 1] = f'class {plugin.name}:\n'
+    for method in plugin.body:
+        if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if method.name == '__init__':
+            for stmt in method.body:
+                if isinstance(stmt, ast.Expr) and ast.unparse(stmt).startswith('super().__init__('):
+                    lines[stmt.lineno-1] = '        self.context = context\n        self.config = config\n'
+        for dec in method.decorator_list:
+            code = ast.unparse(dec)
+            if code.startswith(('filter.', 'cp.command(')):
+                handlers.append(wrapper(key, method, code, folder, tree))
+                strip(dec)
+    return plugin.name, ''.join(lines), ''.join(handlers)
+
+
+def build(dist):
+    modules, schema, handlers = {}, {}, []
+    files = {'modules/__init__.py': '', '__init__.py': ''}
+    for key, (label, src) in SOURCES.items():
+        folder = ROOT / (src if '/' in src or src == 'azusa_plugin' else 'astrbot_plugin_' + src)
+        settings = json.loads((folder / '_conf_schema.json').read_text('utf-8-sig'))
+        settings.pop('enabled', None)
+        if key == 'rank':
+            old_key = settings['open_download_key']['default']
+            settings['open_download_key']['default'] = ''
+            settings['open_download_key']['hint'] = '使用下载功能时填写服务端配置的密钥。'
+        switch = {'type': 'bool', 'description': '启用' + label, 'default': False}
+        schema[key] = {'type': 'object', 'description': label,
+                       'items': {'enabled': switch, **settings}}
+        prefix = f'modules/{key}/'
+        files[prefix + '__init__.py'] = ''
+        for path in sorted(folder.rglob('*.py')):
+            rel = path.relative_to(folder)
+            if any(part.startswith('.') or part in {'tests', 'venv', '__pycache__'} for part in rel.parts):
+                continue
+            text = path.read_text('utf-8-sig')
+            if key == 'rank' and old_key:
+                text = text.replace(old_key, '')
+            if rel.as_posix() == 'main.py':
+                cls, text, methods = adapt(folder, key, text)
+                modules[key] = (label, cls)
+                handlers.append(methods)
+            files[prefix + rel.as_posix()] = text
+        if (folder / 'LICENSE').exists():
+            files[prefix + 'LICENSE'] = (folder / 'LICENSE').read_text('utf-8')
+    assert modules.keys() == SOURCES.keys()
+    entry = (HERE / 'entry.py.in').read_text('utf-8').replace('__MODULES__', repr(modules))
+    files['main.py'] = entry + ''.join(handlers)
+    files['_conf_schema.json'] = json.dumps(schema, ensure_ascii=False, indent=2)
+    for name in ('metadata.yaml', 'requirements.txt', 'README.md'):
+        files[name] = (HERE / name).read_text('utf-8')
+    for path, source in files.items():
+        if path.endswith('.py'):
+            compile(source, path, 'exec')
+    dist.mkdir(exist_ok=True, parents=True)
+    output = dist / '丛雨工具箱.zip'
+    with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        for path, source in files.items():
+            zf.writestr(f'{PLUGIN}/{path}', source)
+    print(f'{output}: {len(modules)} modules, {len(files)} files, {len(schema)} groups')
+    return output
+
+
+if __name__ == '__main__':
+    build(ROOT / 'dist')

@@ -1,0 +1,62 @@
+"""丛雨工具箱。模块注册方法由 build.py 从原始命令声明生成。"""
+from importlib import import_module
+
+from astrbot.api import AstrBotConfig, logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.provider import ProviderRequest
+from astrbot.api.star import Context, Star, register
+
+MODULES = __MODULES__
+
+
+@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.0.0')
+class Murasame(Star):
+    def __init__(self, context: Context, config: AstrBotConfig):
+        super().__init__(context)
+        self.context = context
+        self.settings = config
+        self.active = {}
+        self.failed = set()
+
+    async def initialize(self):
+        for key, (label, cls_name) in MODULES.items():
+            options = self.settings.get(key) or {}
+            if not options.get('enabled') or key in self.active:
+                continue
+            instance = None
+            try:
+                mod = import_module(f'.modules.{key}.main', __package__)
+                instance = getattr(mod, cls_name)(self.context, options)
+                if hasattr(instance, 'initialize'):
+                    await instance.initialize()
+                self.active[key] = instance
+                self.failed.discard(key)
+            except Exception as exc:
+                self.failed.add(key)
+                logger.error('丛雨工具箱 | %s 启动失败：%s', label, type(exc).__name__)
+                if instance is not None:
+                    await self._close(key, instance)
+        logger.info('丛雨工具箱 | 已启用 %s/%s', len(self.active), len(MODULES))
+
+    async def _close(self, key, instance):
+        try:
+            if hasattr(instance, 'terminate'):
+                await instance.terminate()
+        except Exception as exc:
+            logger.warning('丛雨工具箱 | %s 关闭失败：%s', key, type(exc).__name__)
+
+    async def terminate(self):
+        while self.active:
+            key, instance = self.active.popitem()
+            await self._close(key, instance)
+
+    @filter.command('丛雨', alias={'丛雨工具箱'})
+    async def status(self, event: AstrMessageEvent):
+        """查看已启用的功能。"""
+        event.stop_event()
+        labels = [MODULES[key][0] for key in self.active]
+        lines = [f'丛雨工具箱 · {len(labels)}/{len(MODULES)}']
+        lines.append('、'.join(labels) or '尚未启用功能，请在插件设置中开启所需模块。')
+        if self.failed and event.is_admin():
+            lines.append('启动失败：' + '、'.join(MODULES[k][0] for k in sorted(self.failed)))
+        yield event.plain_result('\n'.join(lines))

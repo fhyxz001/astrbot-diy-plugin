@@ -1,4 +1,8 @@
-name: Release AstrBot Plugins
+name: 丛雨工具箱与独立插件打包发布
+
+concurrency:
+  group: astrbot-latest-release
+  cancel-in-progress: false
 
 on:
   push:
@@ -24,10 +28,30 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Package each plugin into ZIP
+      - name: 打包独立插件
         run: python .github/scripts/package_plugins.py
 
+      - name: 构建并校验丛雨工具箱
+        run: |
+          python murasame/build.py
+          python -m zipfile -t dist/丛雨工具箱.zip
+          cp dist/丛雨工具箱.zip dist/astrbot_plugin_murasame.zip
+          cp murasame/migrate.py dist/migrate.py
+          echo 'dist/astrbot_plugin_murasame.zip#丛雨工具箱.zip' >> dist/assets.txt
+          echo 'dist/migrate.py' >> dist/assets.txt
+          printf '\n综合版：丛雨工具箱（astrbot_plugin_murasame.zip）。迁移脚本 migrate.py 可选，默认仅预览。请勿与旧插件同时启用。\n' >> dist/RELEASE_NOTES.md
+
+      - name: 保存工具箱构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: murasame-${{ github.sha }}
+          path: |
+            dist/丛雨工具箱.zip
+            dist/migrate.py
+          if-no-files-found: error
+
       - name: Publish plugin ZIPs to GitHub Release
+        if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -39,15 +63,16 @@ jobs:
           mapfile -t ASSETS < dist/assets.txt
 
           if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest "${ASSETS[@]}" --clobber
             while IFS= read -r asset; do
-              if [[ "$asset" == *.zip ]]; then
-                gh release delete-asset latest "$asset" -y || true
-              fi
+              case "$asset" in
+                astrbot_plugin_nexus_pt.zip|astrbot_plugin_throw_tomato.zip|'NexusPHP PT 助手.zip'|'扔番茄.zip')
+                  gh release delete-asset latest "$asset" -y ;;
+              esac
             done < <(gh release view latest --json assets --jq '.assets[].name')
             gh release edit latest \
               --title "Latest AstrBot Plugins" \
               --notes-file dist/RELEASE_NOTES.md
-            gh release upload latest "${ASSETS[@]}" --clobber
           else
             gh release create latest "${ASSETS[@]}" \
               --title "Latest AstrBot Plugins" \
