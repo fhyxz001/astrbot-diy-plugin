@@ -9,7 +9,7 @@ from astrbot.api.star import Context, Star, register
 MODULES = __MODULES__
 
 
-@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.0.0')
+@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.0.1')
 class Murasame(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -19,6 +19,13 @@ class Murasame(Star):
         self.failed = set()
 
     async def initialize(self):
+        if self.settings.get('migration', {}).get('import_once') is True:
+            import asyncio
+            from .migrate import migrate_once
+            try:
+                await asyncio.to_thread(migrate_once, self.settings, logger)
+            except Exception as exc:
+                logger.error('丛雨迁移 | 未完成，请检查配置文件与写入权限：%s', type(exc).__name__)
         for key, (label, cls_name) in MODULES.items():
             options = self.settings.get(key) or {}
             if not options.get('enabled') or key in self.active:

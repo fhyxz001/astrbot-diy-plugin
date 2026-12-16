@@ -98,7 +98,12 @@ def adapt(folder, key, text):
 
 def build(dist):
     modules, schema, handlers = {}, {}, []
-    files = {'modules/__init__.py': '', '__init__.py': ''}
+    schema['migration'] = {'type': 'object', 'description': '配置迁移', 'items': {
+        'import_once': {'type': 'bool', 'default': False, 'description': '导入旧插件配置',
+                        'hint': '保存并重载后执行一次。自动备份，跳过已启用或改动过的分组，不开启模块。完成后刷新页面。'}
+    }}
+    files = {'modules/__init__.py': '', '__init__.py': '',
+             'migrate.py': (HERE / 'migrate.py').read_text('utf-8')}
     for key, (label, src) in SOURCES.items():
         folder = ROOT / (src if '/' in src or src == 'azusa_plugin' else 'astrbot_plugin_' + src)
         settings = json.loads((folder / '_conf_schema.json').read_text('utf-8-sig'))

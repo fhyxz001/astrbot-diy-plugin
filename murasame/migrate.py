@@ -44,23 +44,35 @@ def main():
     if original is None:
         raise ValueError('请先安装丛雨工具箱并保存一次配置，再停用旧插件。')
     current = read(dest)
+    changes = collect(folder, current, schema, args.only or OLD, print)
+    if not changes or not args.apply:
+        print(f'共 {changes} 项变更，未写入。' + (' 确认后加 --apply 执行。' if changes else ''))
+        return
+    write_offline(folder, dest, current, original, changes)
+
+
+def collect(folder, current, schema, keys, report):
     changes = 0
-    for key in args.only or OLD:
+    for key in keys:
         name = OLD[key]
         names = ['azusa_plugin', 'azusa_pt_agent', 'astrbot_plugin_azusa'] if key == 'azusa' else ['astrbot_plugin_' + name]
         paths = [folder / (n + '_config.json') for n in names]
         found = [p for p in paths if p.is_file()]
         if len(found) != 1:
-            print(key, '未找到旧配置' if not found else '存在多份旧配置，跳过')
+            report(f'{key}: 未找到旧配置' if not found else f'{key}: 存在多份旧配置，跳过')
             continue
-        source = read(found[0])
+        try:
+            source = read(found[0])
+        except (OSError, ValueError):
+            report(f'{key}: 旧配置不可读或 JSON 格式错误，跳过')
+            continue
         spec = schema[key]['items']
         group = current.get(key)
         if not isinstance(group, dict):
             raise ValueError(f'{key} 分组缺失，请先在工具箱内保存配置。')
         if group.get('enabled') or any(k != 'enabled' and v != spec.get(k, {}).get('default')
                                       for k, v in group.items()):
-            print(key, '已启用或已修改，保留整组配置')
+            report(f'{key}: 已启用或已修改，保留整组配置')
             continue
         updates = {}
         skipped = 0
@@ -74,17 +86,51 @@ def main():
                 updates[field] = value
         group.update(updates)
         changes += len(updates)
-        print(f'{key}: 导入 {len(updates)} 项，忽略未知或类型不符 {skipped} 项')
-    if not changes or not args.apply:
-        print(f'共 {changes} 项变更，未写入。' + (' 确认后加 --apply 执行。' if changes else ''))
-        return
-    payload = (json.dumps(current, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode()
-    if dest.read_bytes() != original or dest.is_symlink():
-        raise ValueError('配置已被修改，请重新预览。')
+        report(f'{key}: 匹配变更 {len(updates)} 项，忽略未知或类型不符 {skipped} 项')
+    return changes
+
+
+def make_backup(dest, original):
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     backup = dest.with_suffix('.json.' + stamp + '.bak')
     with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as f:
         f.write(original)
+        f.flush()
+        os.fsync(f.fileno())
+    return backup
+
+
+def migrate_once(config, logger):
+    """Run synchronously during initialization, before any module can use its settings."""
+    import copy
+    dest = Path(config.config_path)
+    before = copy.deepcopy(dict(config))
+    before['migration']['import_once'] = False
+    if dest.is_symlink() or read(dest) != dict(config):
+        raise ValueError('配置已变动，请重新加载')
+    # The backup is directly restorable: restoring it must not trigger another import.
+    backup = make_backup(dest, json.dumps(before, ensure_ascii=False, indent=2, allow_nan=False).encode())
+    pending = copy.deepcopy(before)
+    reports = []
+    changes = collect(dest.parent, pending, config.schema, OLD, reports.append)
+    json.dumps(pending, allow_nan=False)
+    if read(dest) != dict(config):
+        raise ValueError('配置已变动，请重新加载')
+    try:
+        config.save_config(pending)
+    except Exception:
+        config.update(before)
+        raise
+    for line in reports:
+        logger.info('丛雨迁移 | %s', line)
+    logger.info('丛雨迁移 | 已导入 %d 项，备份：%s，开关已关闭', changes, backup.name)
+
+
+def write_offline(folder, dest, current, original, changes):
+    payload = (json.dumps(current, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode()
+    if dest.read_bytes() != original or dest.is_symlink():
+        raise ValueError('配置已被修改，请重新预览。')
+    backup = make_backup(dest, original)
     with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
         temp = Path(f.name)
         f.write(payload)
