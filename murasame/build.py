@@ -53,6 +53,15 @@ def wrapper(key, method, decorator, folder, tree):
     missing = 'return'
     if is_tool and not generator:
         missing = "return '此功能未启用或启动失败。'"
+    elif generator and decorator.startswith(('filter.command(', 'cp.command(')):
+        missing = ("event.stop_event()\n            "
+                   f"reason = '启动失败' if {key!r} in self.failed else '未启用'\n            "
+                   f"yield event.plain_result(MODULES[{key!r}][0] + reason + '，请检查丛雨工具箱设置。')\n            return")
+    guard = ''
+    if decorator.startswith('filter.regex('):
+        guard += '\n        if command_word(event.get_message_str() or "") in COMMANDS:\n            return'
+    if not is_tool and decorator.startswith(('filter.command(', 'cp.command(', 'filter.regex(')) and key in {'library', 'copy', 'azusa', 'gpt', 'mengyu', 'pan', 'nga', 'sharemoe'}:
+        guard += f'\n        self._focus(event, {key!r})'
     body = (f'async for result in {call}:\n            yield result' if generator
             else f'return await {call}')
     return f'''
@@ -61,7 +70,7 @@ def wrapper(key, method, decorator, folder, tree):
         {ast.get_docstring(method) or ''!r}
         target = self.active.get({key!r})
         if target is None:
-            {missing}
+            {missing}{guard}
         {body}
 '''
 
@@ -91,7 +100,8 @@ def adapt(folder, key, text):
         for dec in method.decorator_list:
             code = ast.unparse(dec)
             if code.startswith(('filter.', 'cp.command(')):
-                handlers.append(wrapper(key, method, code, folder, tree))
+                if not code.startswith('filter.event_message_type('):
+                    handlers.append(wrapper(key, method, code, folder, tree))
                 strip(dec)
     return plugin.name, ''.join(lines), ''.join(handlers)
 
@@ -133,7 +143,18 @@ def build(dist):
             files[prefix + 'LICENSE'] = (folder / 'LICENSE').read_text('utf-8')
     assert modules.keys() == SOURCES.keys()
     entry = (HERE / 'entry.py.in').read_text('utf-8').replace('__MODULES__', repr(modules))
-    files['main.py'] = entry + ''.join(handlers)
+    source = entry + ''.join(handlers)
+    commands = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call) and ast.unparse(node.func) in ('filter.command', 'filter.command_group'):
+            names = {ast.literal_eval(node.args[0])}
+            for kw in node.keywords:
+                if kw.arg == 'alias':
+                    names.update(ast.literal_eval(kw.value))
+            if commands.intersection(names):
+                raise ValueError(f'Duplicate command: {commands.intersection(names)}')
+            commands.update(names)
+    files['main.py'] = source.replace('__COMMANDS__', repr(tuple(sorted(commands))))
     files['_conf_schema.json'] = json.dumps(schema, ensure_ascii=False, indent=2)
     for name in ('metadata.yaml', 'requirements.txt', 'README.md'):
         files[name] = (HERE / name).read_text('utf-8')

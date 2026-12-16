@@ -1,4 +1,7 @@
 """丛雨工具箱。模块注册方法由 build.py 从原始命令声明生成。"""
+import re
+import time
+from collections import OrderedDict
 from importlib import import_module
 
 from astrbot.api import AstrBotConfig, logger
@@ -7,9 +10,18 @@ from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, register
 
 MODULES = __MODULES__
+COMMANDS = frozenset(__COMMANDS__)
+FOLLOWUPS = {'library': 'handle_private_chat', 'copy': 'handle_private_followup',
+             'azusa': 'handle_private_followup', 'rank': 'on_message'}
+EDITORS = ('gpt', 'mengyu')
 
 
-@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.0.2')
+def command_word(text):
+    words = text.lstrip('/!！').split(None, 1)
+    return words[0].lower() if words else ''
+
+
+@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.0.3')
 class Murasame(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -17,6 +29,7 @@ class Murasame(Star):
         self.settings = config
         self.active = {}
         self.failed = set()
+        self._owners = OrderedDict()
 
     async def initialize(self):
         if self.settings.get('migration', {}).get('import_once') is True:
@@ -59,6 +72,86 @@ class Murasame(Star):
         while self.active:
             key, instance = self.active.popitem()
             await self._close(key, instance)
+
+    @staticmethod
+    def _session(event):
+        return event.unified_msg_origin, str(event.get_sender_id())
+
+    def _focus(self, event, key):
+        session = self._session(event)
+        self._owners[session] = (key, time.monotonic())
+        self._owners.move_to_end(session)
+        if len(self._owners) > 1024:
+            self._owners.popitem(last=False)
+        # Switching tasks cancels stale image prompts, not the cached input images.
+        for editor in EDITORS:
+            target = self.active.get(editor)
+            if target and editor != key:
+                target._pending_edits.pop(target._pending_key(event), None)
+
+    @filter.event_message_type(filter.EventMessageType.ALL)
+    async def route_message(self, event: AstrMessageEvent):
+        """Explicit commands and links have their own handlers. Never try a stale second task."""
+        text = (event.get_message_str() or '').strip()
+        word = command_word(text)
+        if word == '天气' and 'weather' in self.active:
+            async for result in self.active['weather'].on_bare_private_command(event):
+                yield result
+            return
+        if word in COMMANDS:
+            return
+        if 'nga' in self.active:
+            from .modules.nga.nga import extract_tid
+            if extract_tid(text):
+                return
+        if 'pan' in self.active:
+            from .modules.pan.main import NATURAL_SEARCH_RE, OFFLINE_LINK_RE
+            if NATURAL_SEARCH_RE.match(text) or OFFLINE_LINK_RE.match(text):
+                return
+        owner, since = self._owners.get(self._session(event), (None, 0))
+        if time.monotonic() - since > 3600:
+            owner = None
+        rank = self.active.get('rank')
+        if 'library' in self.active:
+            from .modules.library.main import MANGA_TRIGGER_RE
+            if MANGA_TRIGGER_RE.search(text):
+                owner = 'library'
+        explicit = text.startswith(('/', '!', '！'))
+        if explicit and word in ('日榜', '周榜', '月榜', '总榜', '排行榜', 'rank') and not rank:
+            event.stop_event()
+            reason = '启动失败' if 'rank' in self.failed else '未启用'
+            yield event.plain_result('排行榜' + reason + '，请检查丛雨工具箱设置。')
+            return
+        if explicit and (not word or not rank or not rank._match_trigger(word, rank.settings)):
+            return
+        if rank and rank._match_trigger(text, rank.settings):
+            owner = 'rank'
+        if owner in FOLLOWUPS and owner in self.active and text:
+            handler = getattr(self.active[owner], FOLLOWUPS[owner])
+            handled = False
+            async for result in handler(event):
+                handled = True
+                if text.lower() in ('取消', '结束', '0', 'cancel'):
+                    self._owners.pop(self._session(event), None)
+                else:
+                    self._focus(event, owner)
+                yield result
+            if handled:
+                return
+        if 'pan' == owner and text and re.fullmatch(r'[0-9,， ]+|取消|确认', text):
+            return
+        for key in EDITORS:
+            target = self.active.get(key)
+            if target is None:
+                continue
+            if key != owner and target._pending_key(event) in target._pending_edits:
+                continue
+            handled = False
+            async for result in target.handle_pending_edit_image(event):
+                handled = True
+                yield result
+            if handled:
+                return
 
     @filter.command('丛雨', alias={'丛雨工具箱'})
     async def status(self, event: AstrMessageEvent):

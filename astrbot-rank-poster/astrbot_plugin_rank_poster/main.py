@@ -175,7 +175,7 @@ class RankPosterPlugin(Star):
                 if settings.group_require_at and not getattr(event, "is_at_or_wake_command", False):
                     return
 
-            state = self._get_state(umo, settings)
+            state = self._get_state(self._state_key(event), settings)
             if state is not None:
                 action = self._parse_followup(text, state, settings)
                 if action is not None:
@@ -214,7 +214,7 @@ class RankPosterPlugin(Star):
         match = re.match(r"^[/!！]?rankstatus(?:\s+([0-9a-zA-Z_-]+))?$", text, re.IGNORECASE)
         task_id = match.group(1) if match and match.group(1) else None
         message = await self._build_status_message(
-            event.unified_msg_origin, settings, task_id=task_id
+            self._state_key(event), settings, task_id=task_id
         )
         yield event.plain_result(message)
 
@@ -252,12 +252,12 @@ class RankPosterPlugin(Star):
 
     async def _handle_followup(self, event: AstrMessageEvent, state: SessionState, action: Followup, settings: PluginSettings):
         if action.kind == "cancel":
-            self._states.pop(event.unified_msg_origin, None)
+            self._states.pop(self._state_key(event), None)
             yield event.plain_result("👌 好的，已结束当前选号。")
             return
 
         if action.kind == "status":
-            message = await self._build_status_message(event.unified_msg_origin, settings)
+            message = await self._build_status_message(self._state_key(event), settings)
             yield event.plain_result(message)
             return
 
@@ -272,7 +272,7 @@ class RankPosterPlugin(Star):
             yield result
 
     async def _start_download(self, event: AstrMessageEvent, state: SessionState, action: Followup, settings: PluginSettings):
-        umo = event.unified_msg_origin
+        umo = self._state_key(event)
 
         if action.select_all:
             chosen = state.indices
@@ -428,7 +428,7 @@ class RankPosterPlugin(Star):
             label=snapshot.label or TYPE_LABELS.get(type_key, type_key),
             items=dict(sorted(page_items.items())),
         )
-        self._states[event.unified_msg_origin] = state
+        self._states[self._state_key(event)] = state
         self._prune_states(settings)
 
         yield event.plain_result(
@@ -479,6 +479,13 @@ class RankPosterPlugin(Star):
         return "\n".join(lines)
 
     # ----------------------------------------------------------------- utils
+    @staticmethod
+    def _state_key(event: AstrMessageEvent) -> str:
+        origin = event.unified_msg_origin
+        if RankPosterPlugin._is_group(origin) and hasattr(event, 'get_sender_id'):
+            return f'{origin}:{event.get_sender_id()}'
+        return origin
+
     def _get_state(self, umo: str, settings: PluginSettings) -> SessionState | None:
         state = self._states.get(umo)
         if state is None:

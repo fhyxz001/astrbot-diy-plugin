@@ -25,11 +25,15 @@ class Event:
     unified_msg_origin = 'weixin:FriendMessage:fixture'
 
     def __init__(self, text):
-        self.text = text
+        self.text = self.message_str = text
         self.stopped = False
+        self.message_obj = types.SimpleNamespace(message=[])
 
     def get_message_str(self):
         return self.text
+
+    def get_sender_id(self):
+        return 'test'
 
     def stop_event(self):
         self.stopped = True
@@ -71,7 +75,7 @@ async def check():
         for text, expected in [('/日榜', 'day'), ('取消', '已结束'), ('/日榜', 'day'), ('周榜', 'week'),
                                ('/月榜', 'month'), ('/总榜', 'year'), ('取消', '已结束'), ('你好', None)]:
             event = Event(text)
-            output = [r async for r in bot.rank_on_message(event)]
+            output = [r async for r in bot.route_message(event)]
             assert event.stopped == bool(expected), text
             assert (len(output) == 1 and expected in output[0]) if expected else not output, text
         assert not rank._states

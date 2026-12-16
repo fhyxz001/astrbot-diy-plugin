@@ -36,6 +36,8 @@ jobs:
           python murasame/build.py
           python -m zipfile -t dist/丛雨工具箱.zip
           python murasame/check_rank.py
+          python -m pip install -r murasame/requirements.txt
+          python murasame/check_modules.py
           cp dist/丛雨工具箱.zip dist/astrbot_plugin_murasame.zip
           cp murasame/migrate.py dist/migrate.py
           echo 'dist/astrbot_plugin_murasame.zip#丛雨工具箱.zip' >> dist/assets.txt
