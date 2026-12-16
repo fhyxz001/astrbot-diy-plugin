@@ -21,7 +21,7 @@ def command_word(text):
     return words[0].lower() if words else ''
 
 
-@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.0.3')
+@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.0.4')
 class Murasame(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -30,6 +30,7 @@ class Murasame(Star):
         self.active = {}
         self.failed = set()
         self._owners = OrderedDict()
+        self._settings_view = None
 
     async def initialize(self):
         if self.settings.get('migration', {}).get('import_once') is True:
@@ -39,6 +40,10 @@ class Murasame(Star):
                 await asyncio.to_thread(migrate_once, self.settings, logger)
             except Exception as exc:
                 logger.error('丛雨迁移 | 未完成，请检查配置文件与写入权限：%s', type(exc).__name__)
+        if self._settings_view is None and hasattr(self.context, 'register_web_api'):
+            from .settings_view import SettingsView
+            self._settings_view = SettingsView(self.settings)
+            self._settings_view.mount(self.context)
         for key, (label, cls_name) in MODULES.items():
             options = self.settings.get(key) or {}
             if not options.get('enabled') or key in self.active:
@@ -69,6 +74,9 @@ class Murasame(Star):
             logger.warning('丛雨工具箱 | %s 关闭失败：%s', key, type(exc).__name__)
 
     async def terminate(self):
+        if self._settings_view is not None:
+            self._settings_view.unmount(self.context)
+            self._settings_view = None
         while self.active:
             key, instance = self.active.popitem()
             await self._close(key, instance)

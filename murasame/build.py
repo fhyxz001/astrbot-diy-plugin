@@ -156,7 +156,10 @@ def build(dist):
             commands.update(names)
     files['main.py'] = source.replace('__COMMANDS__', repr(tuple(sorted(commands))))
     files['_conf_schema.json'] = json.dumps(schema, ensure_ascii=False, indent=2)
-    for name in ('metadata.yaml', 'requirements.txt', 'README.md'):
+    for asset in sorted((HERE / 'views' / '设置').iterdir()):
+        if asset.is_file() and asset.suffix in {'.html', '.css', '.js', '.svg', '.png', '.webp', '.woff2', '.txt'}:
+            files[asset.relative_to(HERE).as_posix()] = asset.read_bytes()
+    for name in ('metadata.yaml', 'requirements.txt', 'README.md', 'settings_view.py'):
         files[name] = (HERE / name).read_text('utf-8')
     for path, source in files.items():
         if path.endswith('.py'):

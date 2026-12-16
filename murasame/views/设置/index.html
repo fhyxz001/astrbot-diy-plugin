@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>丛雨工具箱 · 设置</title>
+<link rel="stylesheet" href="style.css">
+<script src="/api/plugin/page/bridge-sdk.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<div class="scene" aria-hidden="true">
+  <div class="sun"></div><div class="lattice"></div><div class="peaks"></div>
+  <div class="torii"></div><div class="branch"></div>
+  <div class="portrait"><img src="murasame.webp" alt=""></div>
+  <div class="petals"></div><div class="surf"></div>
+</div>
+<div id="shell">
+<header>
+  <div class="brand"><img src="crest.svg" alt=""><div><h1>丛雨工具箱<span class="seal" aria-hidden="true">千恋<br>万花</span></h1><div class="roman">MURASAME TOOLBOX</div></div></div>
+  <div class="rule"></div>
+  <button id="search" type="button" aria-label="搜索设置"><i data-icon="search"></i><span>搜索设置</span><kbd>Ctrl K</kbd></button>
+  <button class="circle" type="button" id="help" aria-label="关于工具箱" title="关于工具箱"><i data-icon="help"></i></button>
+</header>
+<div class="layout">
+  <aside>
+    <div class="cap"><span>功能分类</span><b></b></div>
+    <nav aria-label="功能分类"></nav>
+    <div class="asidefoot"><div class="cap"><span>管理</span><b></b></div><div id="manage"></div></div>
+  </aside>
+  <main id="panel" aria-busy="true">
+    <div class="corners" aria-hidden="true"><b></b><b></b><b></b><b></b></div>
+    <div class="heading"><h2 id="title">设置</h2><span class="ornament"></span><div id="enable"></div></div>
+    <div id="tabs" role="tablist" aria-label="功能模块"></div>
+    <div id="fields" role="tabpanel" tabindex="0"><p class="empty">正在读取设置…</p></div>
+    <footer><div id="state" role="status"></div><button type="button" id="reset" class="soft" disabled><i data-icon="undo"></i>撤销</button><button type="button" id="save" class="primary" disabled><i data-icon="check"></i>保存设置</button></footer>
+  </main>
+</div>
+</div>
+<dialog id="finder"><form method="dialog" class="bar"><i data-icon="search"></i><input id="query" autocomplete="off" placeholder="搜索模块或设置项" aria-label="搜索关键词"><button aria-label="关闭搜索"><i data-icon="close"></i></button></form><div id="results"></div></dialog>
+<dialog id="about"><form method="dialog" class="bar"><h3>丛雨工具箱</h3><button aria-label="关闭"><i data-icon="close"></i></button></form><div class="info"><p id="version"></p><p>Ctrl K　搜索设置<br>Ctrl S　保存当前修改<br>Esc　　 关闭浮层</p><p>保存后在 AstrBot 重载插件，使全部更改生效。</p><small>角色立绘：《千恋＊万花》 © YUZUSOFT<br>非官方主题 · 字体 Ma Shan Zheng / Noto Serif SC</small></div></dialog>
+<dialog id="confirm"><form method="dialog"><h3 id="question"></h3><p id="detail"></p><div class="actions"><button class="soft" value="cancel">取消</button><button class="primary" value="ok">确定</button></div></form></dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>
