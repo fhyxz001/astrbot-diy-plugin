@@ -240,7 +240,8 @@ def reply_text(post):
     raw = str(post.get('content') or '')
     raw = re.sub(r'\[quote(?:=[^\]]*)?\].*?\[/quote\]', '', raw, flags=re.I | re.S)
     raw = re.sub(r'^\s*\[b\]Reply\s+to\b.*?\[/b\]', '', raw, flags=re.I | re.S)
-    return ' '.join(clean(raw).split())
+    text = re.sub(r'\[s:[^\[\]\r\n]+\]', '', clean(raw), flags=re.I)
+    return ' '.join(text.split())
 
 
 def featured_replies(first):

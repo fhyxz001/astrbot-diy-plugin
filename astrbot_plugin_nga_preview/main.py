@@ -12,7 +12,7 @@ from .card import render
 from .photos import send_photos
 
 
-@register('astrbot_plugin_nga_preview', 'hexbkyoma', 'NGA 帖子预览', '1.0.3')
+@register('astrbot_plugin_nga_preview', 'hexbkyoma', 'NGA 帖子预览', '1.0.4')
 class NgaPreview(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
