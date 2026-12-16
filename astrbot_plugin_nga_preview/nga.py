@@ -7,6 +7,8 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import aiohttp
 import json5
+from astrbot.api import logger
+from bs4 import BeautifulSoup
 
 ROOT = 'https://bbs.nga.cn/read.php'
 LINK = r'(?i)(?<![a-z0-9_.@/-])(?:https?://)?(?:(?:bbs|www|nga|m)\.)?(?:nga\.cn|ngabbs\.com|178\.com)/read\.php\?[a-z0-9_%=&;+.-]+'
@@ -77,22 +79,67 @@ def number(value, default=0):
         return default
 
 
-def decode(raw):
+class FormatError(ReadError):
+    pass
+
+
+def decode_html(text, page):
+    soup = BeautifulSoup(text, 'html.parser')
+    posts = []
+    subject = soup.find(id='postsubject0') or soup.title
+    for node in soup.find_all(id=re.compile(r'^postcontent\d+$')):
+        key = node['id'][11:]
+        for br in node.find_all('br'):
+            br.replace_with('\n')
+        for img in node.find_all('img'):
+            src = img.get('data-src') or img.get('data-original') or img.get('src', '')
+            img.replace_with(f'[img]{src}[/img]' if image_url(src) else img.get('alt', ''))
+        post_index = soup.find(id='postindex' + key)
+        floor = re.search(r'\d+', post_index.get_text()) if post_index else None
+        score = soup.find(id='postscore' + key) or soup.find(id='score' + key)
+        votes = re.search(r'-?\d+', score.get_text()) if score else None
+        posts.append({'lou': int(floor[0]) if floor else (page - 1) * 20 + int(key),
+                      'score': int(votes[0]) if votes else 0, 'content': node.get_text()})
+    if not posts:
+        if any(word in text for word in ('验证码', '访问验证', '安全验证', '访问过于频繁')):
+            raise ReadError('NGA 要求访问验证，请在浏览器完成验证后更新 Cookie。')
+        if any(word in text for word in ('请先登录', '未登录', '尚未登录', '没有权限', '权限不足')):
+            raise ReadError('NGA 提示未登录或权限不足，请更新 Cookie 并确认账号可查看此帖。')
+        raise FormatError('NGA 返回网页但未找到帖子正文。')
+    author = soup.find(id='poster0')
+    return {'__R__': posts, '__T__': {'subject': subject.get_text(strip=True) if subject else '',
+                                      'author': author.get_text(strip=True) if author else ''}}
+
+
+def decode(raw, page=1):
     try:
         text = raw.decode('utf-8-sig')
     except UnicodeDecodeError:
         text = raw.decode('gb18030', errors='replace')
     text = text.strip().rstrip(';')
-    if text.startswith('window.script_muti_get_var_store'):
-        text = text.partition('=')[2].strip()
+    if text.startswith('<'):
+        return decode_html(text, page)
+    if not text:
+        raise FormatError('NGA 返回空响应。')
+    if not text.startswith(('{', '[')):
+        start, end = text.find('{'), text.rfind('}')
+        if start < 0 or end < start:
+            raise FormatError('NGA 返回非结构化内容。')
+        text = text[start:end + 1]
     try:
         obj = json.loads(text, strict=False)
-    except ValueError:
-        # 部分老接口返回 JS 对象字面量，绝不执行响应代码。
-        obj = json5.loads(text)
+    except ValueError as exc:
+        try:
+            # JS 数字键及非法转义，例如 0:{...}、\xNN。
+            fixed = re.sub(r'([,{]\s*)(-?\d+)(?=\s*:)', r'\1"\2"', text)
+            obj = json5.loads(fixed)
+        except (ValueError, RecursionError):
+            raise FormatError(f'NGA 数据解析失败（偏移 {getattr(exc, "pos", -1)}）。') from None
     data = obj.get('data', obj) if isinstance(obj, dict) else None
     if not isinstance(data, dict) or '__R__' not in data:
-        raise ReadError('NGA 未返回帖子，请检查 Cookie、帖子权限或帖子是否已删除。')
+        if isinstance(obj, dict) and ('error' in obj or '__MESSAGE' in obj):
+            raise ReadError('NGA 返回错误，请检查 Cookie、帖子权限或帖子是否已删除。')
+        raise FormatError('NGA 响应缺少回帖字段。')
     return data
 
 
@@ -109,10 +156,17 @@ async def download(session, url, limit, **kwargs):
 
 
 async def page_data(session, tid, cookie, page):
-    raw = await download(session, ROOT, 3 * 1024**2,
-                         params={'tid': tid, 'page': page, '__output': 14},
-                         headers={'Cookie': cookie, 'Referer': f'{ROOT}?tid={tid}'})
-    return await asyncio.to_thread(decode, raw)
+    for mode, extra in [('json', {'__output': 14}), ('legacy', {'__json': 1}), ('html', {})]:
+        raw = await download(session, ROOT, 3 * 1024**2,
+                             params={'tid': tid, 'page': page, **extra},
+                             headers={'Cookie': cookie, 'Referer': f'{ROOT}?tid={tid}'})
+        try:
+            return await asyncio.to_thread(decode, raw, page)
+        except FormatError as exc:
+            logger.warning('NGA 解析 tid=%s page=%s mode=%s bytes=%s reason=%s',
+                           tid, page, mode, len(raw), exc)
+            if mode == 'html':
+                raise
 
 
 def rows(data):
