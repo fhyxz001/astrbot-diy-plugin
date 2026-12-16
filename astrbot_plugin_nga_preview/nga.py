@@ -42,7 +42,9 @@ def extract_tid(message):
 def image_url(value):
     value = html.unescape(value.strip())
     if value.startswith('./'):
-        value = 'https://img.nga.178.com/attachments/' + value[2:]
+        value = 'https://img.nga.cn/attachments/' + value[2:]
+    elif value.startswith('/attachments/'):
+        value = 'https://img.nga.cn' + value
     elif value.startswith('//'):
         value = 'https:' + value
     try:
@@ -51,7 +53,35 @@ def image_url(value):
         return None
     if parts.scheme not in ('http', 'https') or parts.netloc.lower() not in CDNS:
         return None
-    return urlunsplit(('https', parts.netloc.lower(), parts.path, parts.query, ''))
+    host = parts.netloc.lower()
+    if host == 'img.nga.178.com':
+        host = 'img.nga.cn'
+    return urlunsplit(('https', host, parts.path, parts.query, ''))
+
+
+async def photo_bytes(session, url, unavailable):
+    parts = urlsplit(url)
+    hosts = [parts.netloc]
+    if parts.path.startswith('/attachments/'):
+        hosts.extend(['img.nga.cn', 'img4.nga.cn', 'img.ngabbs.com'])
+    for host in dict.fromkeys(hosts):
+        if host not in CDNS or host in unavailable:
+            continue
+        candidate = urlunsplit(('https', host, parts.path, parts.query, ''))
+        try:
+            raw = await download(session, candidate, 16 * 1024**2,
+                                 headers={'Referer': 'https://bbs.nga.cn/'})
+            if raw.startswith((b'\xff\xd8\xff', b'\x89PNG\r\n\x1a\n', b'GIF87a', b'GIF89a')) or (
+                    raw.startswith(b'RIFF') and raw[8:12] == b'WEBP'):
+                return raw
+            reason = '非图片响应'
+        except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as exc:
+            unavailable.add(host)
+            reason = type(exc).__name__
+        except (ReadError, aiohttp.ClientError) as exc:
+            reason = str(exc) if isinstance(exc, ReadError) else type(exc).__name__
+        logger.warning('NGA 配图下载失败 host=%s reason=%s', host, reason)
+    return None
 
 
 def clean(raw, images=None):
@@ -156,7 +186,7 @@ async def download(session, url, limit, **kwargs):
 
 
 async def page_data(session, tid, cookie, page):
-    for mode, extra in [('json', {'__output': 14}), ('legacy', {'__json': 1}), ('html', {})]:
+    for mode, extra in [('legacy', {'__json': 1}), ('json', {'__output': 14}), ('html', {})]:
         raw = await download(session, ROOT, 3 * 1024**2,
                              params={'tid': tid, 'page': page, **extra},
                              headers={'Cookie': cookie, 'Referer': f'{ROOT}?tid={tid}'})
