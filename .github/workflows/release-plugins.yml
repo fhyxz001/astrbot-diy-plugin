@@ -1,4 +1,4 @@
-name: 丛雨工具箱与独立插件打包发布
+name: 丛雨工具箱打包发布
 
 concurrency:
   group: astrbot-latest-release
@@ -6,30 +6,22 @@ concurrency:
 
 on:
   push:
-    branches:
-      - master
-      - main
+    branches: [master, main]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  release-plugins:
+  release-murasame:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-
-      - name: 打包独立插件
-        run: python .github/scripts/package_plugins.py
+          python-version: '3.11'
 
       - name: 构建并校验丛雨工具箱
         run: |
@@ -38,47 +30,42 @@ jobs:
           python murasame/check_rank.py
           python -m pip install -r murasame/requirements.txt
           python murasame/check_modules.py
-          cp dist/丛雨工具箱.zip dist/astrbot_plugin_murasame.zip
-          cp murasame/migrate.py dist/migrate.py
-          echo 'dist/astrbot_plugin_murasame.zip#丛雨工具箱.zip' >> dist/assets.txt
-          echo 'dist/migrate.py' >> dist/assets.txt
-          printf '\n综合版：丛雨工具箱（astrbot_plugin_murasame.zip）。迁移脚本 migrate.py 可选，默认仅预览。请勿与旧插件同时启用。\n' >> dist/RELEASE_NOTES.md
+          mv dist/丛雨工具箱.zip dist/astrbot_plugin_murasame.zip
 
-      - name: 保存工具箱构建产物
+      - name: 保存唯一安装包
         uses: actions/upload-artifact@v4
         with:
           name: murasame-${{ github.sha }}
-          path: |
-            dist/丛雨工具箱.zip
-            dist/migrate.py
+          path: dist/astrbot_plugin_murasame.zip
           if-no-files-found: error
 
-      - name: Publish plugin ZIPs to GitHub Release
+      - name: 发布丛雨工具箱到 GitHub Release
         if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -f latest
-          git push -f origin latest
-
-          mapfile -t ASSETS < dist/assets.txt
-
+          set -euo pipefail
+          asset='dist/astrbot_plugin_murasame.zip#丛雨工具箱.zip'
+          version=$(awk '/^version:/ {print $2; exit}' murasame/metadata.yaml)
+          title="丛雨工具箱 v${version}"
+          notes="上传 astrbot_plugin_murasame.zip 到 AstrBot 即可安装。旧版用户请停用独立插件并保留配置，在工具箱设置中使用「配置迁移」。构建提交：${GITHUB_SHA:0:7}"
+          git tag -f latest "$GITHUB_SHA"
+          git push -f origin refs/tags/latest
           if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest "${ASSETS[@]}" --clobber
-            while IFS= read -r asset; do
-              case "$asset" in
-                astrbot_plugin_nexus_pt.zip|astrbot_plugin_throw_tomato.zip|'NexusPHP PT 助手.zip'|'扔番茄.zip')
-                  gh release delete-asset latest "$asset" -y ;;
+            gh release upload latest "$asset" --clobber
+            gh release edit latest --title "$title" --notes "$notes" --latest
+            # 新包上传成功后只清理旧工作流生成的附件，保留其他手动上传的文件。
+            gh release view latest --json assets --jq '.assets[].name' |
+            while IFS= read -r old; do
+              case "$old" in
+                migrate.py|azusa_plugin.zip|astrbot_plugin_nexus_pt.zip|astrbot_plugin_throw_tomato.zip|\
+                astrbot_plugin_chatgpt2api_image.zip|astrbot_plugin_mengyu_ai.zip|astrbot_plugin_sharemoe_search.zip|\
+                astrbot_plugin_copymanga.zip|astrbot_plugin_mangalib.zip|astrbot_plugin_nga_preview.zip|\
+                astrbot_plugin_forum_poster.zip|astrbot_plugin_gofile.zip|astrbot_plugin_pansou115.zip|\
+                astrbot_plugin_rank_poster.zip|astrbot_plugin_folder_watcher.zip|astrbot_plugin_qweather.zip)
+                  gh release delete-asset latest "$old" -y ;;
               esac
-            done < <(gh release view latest --json assets --jq '.assets[].name')
-            gh release edit latest \
-              --title "Latest AstrBot Plugins" \
-              --notes-file dist/RELEASE_NOTES.md
+            done
           else
-            gh release create latest "${ASSETS[@]}" \
-              --title "Latest AstrBot Plugins" \
-              --notes-file dist/RELEASE_NOTES.md \
-              --latest
+            gh release create latest "$asset" --title "$title" --notes "$notes" --latest
           fi
