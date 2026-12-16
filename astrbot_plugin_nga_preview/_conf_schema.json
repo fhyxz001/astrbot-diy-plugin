@@ -1,0 +1,27 @@
+{
+  "cookie": {
+    "description": "NGA 登录 Cookie",
+    "type": "string",
+    "default": "",
+    "hint": "粘贴 bbs.nga.cn 请求头中的 Cookie 值。所有启用此插件的会话共用该账号权限，请限制使用范围。"
+  },
+  "hot_count": {
+    "description": "热门评论条数",
+    "type": "int",
+    "default": 5,
+    "slider": {"min": 1, "max": 15, "step": 1}
+  },
+  "pages": {
+    "description": "热评最多读取页数",
+    "type": "int",
+    "default": 5,
+    "hint": "从首页起按点赞数筛选。页数过多会增加等待时间。",
+    "slider": {"min": 1, "max": 30, "step": 1}
+  },
+  "font_path": {
+    "description": "中文字体路径（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "自动查找常用中文字体，也可指定 AstrBot 运行环境中的 .ttf、.ttc 或 .otf 路径。"
+  }
+}
