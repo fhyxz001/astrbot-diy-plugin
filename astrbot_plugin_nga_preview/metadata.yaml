@@ -1,6 +1,6 @@
 name: astrbot_plugin_nga_preview
 display_name: NGA 帖子预览
 desc: 识别 NGA 帖子链接，依次发送主楼卡片、原帖配图及带楼层号的高赞回复。
-version: 1.0.2
+version: 1.0.3
 author: hexbkyoma
 astrbot_version: ">=4.0.0"

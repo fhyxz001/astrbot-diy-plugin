@@ -225,9 +225,58 @@ def main_post(data):
                  max(1, number(data.get('__R__ROWS_PAGE') or data.get('__ROWS_PAGE'), 20)))
 
 
+def reply_score(post):
+    for key in ('score', 'recommend', 'vote', 'likes', 'like_count', 'upvote'):
+        value = post.get(key)
+        if isinstance(value, dict):
+            value = number(value.get('up')) - number(value.get('down'))
+        score = number(value)
+        if score:
+            return score
+    return 0
+
+
+def reply_text(post):
+    raw = str(post.get('content') or '')
+    raw = re.sub(r'\[quote(?:=[^\]]*)?\].*?\[/quote\]', '', raw, flags=re.I | re.S)
+    raw = re.sub(r'^\s*\[b\]Reply\s+to\b.*?\[/b\]', '', raw, flags=re.I | re.S)
+    return ' '.join(clean(raw).split())
+
+
+def featured_replies(first):
+    # 站方热评可能直接内嵌在主楼，也可能只给出帖子 ID。
+    posts = rows(first)
+    for source in (first, first.get('__T__'), posts[0] if posts else None):
+        if not isinstance(source, dict):
+            continue
+        for key in ('hot_post', 'hot_replies', '__HOT_POST__'):
+            items = source.get(key)
+            if isinstance(items, dict):
+                items = [items] if 'pid' in items else items.values()
+            elif not isinstance(items, list):
+                continue
+            for item in items:
+                if isinstance(item, dict):
+                    yield item
+                elif number(item) > 0:
+                    yield {'pid': item}
+
+
 async def hot_comments(session, tid, cookie, topic, first, pages, count):
     comments = {}
+    featured = list(featured_replies(first))
+    hot_ids = {number(row.get('pid')) for row in featured} - {0}
+    hot_floors = set()
+    for post in featured:
+        floor = number(post.get('lou', post.get('floor')))
+        if floor > 0:
+            hot_floors.add(floor)
+            text = reply_text(post)
+            if text:
+                comments[floor] = (reply_score(post), text)
     partial = False
+    read_pages = 0
+    fields = set()
     for page in range(1, pages + 1):
         offset = (page - 1) * topic.page_size
         if topic.replies >= 0 and offset > topic.replies:
@@ -242,19 +291,38 @@ async def hot_comments(session, tid, cookie, topic, first, pages, count):
         except (aiohttp.ClientError, asyncio.TimeoutError, ReadError, ValueError, TypeError):
             partial = True
             break
+        read_pages += 1
         for index, post in enumerate(posts):
-            floor = number(post.get('lou'), offset + index)
-            score = number(post.get('score', post.get('recommend')))
-            if floor <= 0 or score <= 0:
+            floor = number(post.get('lou', post.get('floor')), offset + index)
+            if floor <= 0:
                 continue
-            text = re.sub(r'\[quote\].*?\[/quote\]', '', str(post['content']), flags=re.I | re.S)
-            text = ' '.join(clean(text).split())
-            if text:
+            fields.update(k for k in post if re.fullmatch(r'[a-zA-Z_][a-zA-Z_0-9]{0,31}', k))
+            text = reply_text(post)
+            if not text:
+                continue
+            if number(post.get('pid')) in hot_ids:
+                hot_floors.add(floor)
+            score = reply_score(post)
+            if floor not in comments or score > comments[floor][0]:
                 comments[floor] = (score, text)
         if not posts or (topic.replies < 0 and len(posts) < topic.page_size):
             break
-    ranked = sorted(comments, key=lambda n: (-comments[n][0], n))[:count]
-    lines = [f'{floor}楼：{comments[floor][1]}' for floor in ranked]
+
+    hot = [n for n, (score, _) in comments.items() if n in hot_floors or score > 0]
+    hot.sort(key=lambda n: (n not in hot_floors, -comments[n][0], n))
+    selected = (hot or sorted(comments))[:count]
+    logger.info('NGA 热评 tid=%s pages=%s replies=%s featured=%s positive=%s returned=%s mode=%s',
+                tid, read_pages, len(comments), len(hot_floors.intersection(comments)),
+                sum(score > 0 for score, _ in comments.values()), len(selected),
+                'hot' if hot else 'floor' if selected else 'empty')
+    if not hot:
+        logger.info('NGA 回复字段 tid=%s fields=%s', tid, ','.join(sorted(fields)[:50]))
+    lines = []
+    if not selected:
+        lines.append('已读取的页面中没有可展示的回复。')
+    elif not hot:
+        lines.append('普通回复（未读到热评排名，按楼层展示）：')
+    lines.extend(f'{floor}楼：{comments[floor][1]}' for floor in selected)
     if partial:
         lines.append('部分页面读取失败，仅统计已读取的回复。')
-    return '\n'.join(lines) or '已读取的回复中暂无热门评论。'
+    return '\n'.join(lines)
