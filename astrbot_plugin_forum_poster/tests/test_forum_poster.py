@@ -48,6 +48,13 @@ def install_stubs() -> None:
 
             return decorator
 
+        @staticmethod
+        def regex(*args, **kwargs):
+            def decorator(func):
+                return func
+
+            return decorator
+
     event_mod.AstrMessageEvent = object
     event_mod.MessageChain = MessageChain
     event_mod.filter = _Filter()
@@ -941,6 +948,107 @@ async def run_v190_tests() -> None:
         )
 
 
+async def run_v1100_tests() -> None:
+    """v1.10.0：nanplus 标签、关注提示置末、作者映射与数字订阅。"""
+    import json as _json
+
+    parsed = main.parse_text_filename("forum_nanplus_20261217_1421.txt", "forum_")
+    check(
+        parsed is not None and parsed.batch_label == "南+ 茶馆 · 12-17 14:21",
+        f"nanplus 来源标签为南+ 茶馆：{parsed}",
+    )
+
+    mapping = {
+        "1": {"note_id": "n1", "author_id": "a1", "author_name": "作者甲",
+              "profile_url": "https://example.com/u/a1", "title": "标题一"},
+        "2": {"note_id": "n2", "author_id": "a2", "author_name": "作者乙",
+              "profile_url": "https://example.com/u/a2", "title": "标题二"},
+    }
+    map_line = main.AUTHOR_MAP_PREFIX + _json.dumps(mapping, ensure_ascii=False)
+    check(
+        main.parse_author_map_line(map_line)["1"]["author_id"] == "a1"
+        and main.parse_author_map_line("作者映射：不是json") == {}
+        and main.parse_author_map_line("普通行") == {},
+        "作者映射行解析、损坏映射不抛错",
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        watch = root / "photos"
+        watch.mkdir()
+        config = {"watch_dir": str(watch), "batch_wait_minutes": 10}
+        context = FakeContext()
+        plugin = main.ForumPosterPlugin(context, dict(config), data_dir=root / "data")
+        await plugin.poll_once()  # 基线
+        plugin.state.bound_umos.append("test:private:1")
+        plugin.state.save()
+        put(
+            watch,
+            "forum_xhs_20261217_1551_01of02.jpg",
+            make_jpeg_with_text(
+                "标题一\n黑丝 JK\n关注提示：回复笔记编号即可关注对应作者，"
+                "例如回复：1 3 5\n实况图附带：某实况 https://example.com/x\n"
+                + map_line
+            ),
+        )
+        put(
+            watch,
+            "forum_xhs_20261217_1551_02of02.jpg",
+            make_jpeg_with_text("标题二\n白丝 双马尾"),
+        )
+        result = await plugin.poll_once()
+        texts = [v for _, chain in context.sent for k, v in chain if k == "text"]
+        intro = texts[0] if texts else ""
+        check(
+            "已推送 1 批" in result
+            and "作者映射" not in intro
+            and intro.rstrip().endswith("例如回复：1 3 5")
+            and intro.index("实况图附带") < intro.index("关注提示"),
+            f"映射行不展示、关注提示恒定置末：{intro!r}",
+        )
+        check(
+            plugin.author_store.latest_batch()[1]["items"]["2"]["author_id"] == "a2",
+            "推送成功后作者映射存档",
+        )
+
+        class FakeEvent:
+            def __init__(self, text, umo="test:private:1"):
+                self._text = text
+                self.unified_msg_origin = umo
+                self.stopped = False
+
+            def get_message_str(self):
+                return self._text
+
+            def stop_event(self):
+                self.stopped = True
+
+            def plain_result(self, text):
+                return text
+
+        async def reply(text, umo="test:private:1"):
+            event = FakeEvent(text, umo)
+            out = [o async for o in plugin.author_subscribe_reply(event)]
+            return event, out
+
+        event, out = await reply("1 2")
+        check(
+            event.stopped and out and "已关注：作者甲、作者乙" in out[0],
+            f"数字回复订阅并回执：{out}",
+        )
+        event, out = await reply("1")
+        check(out and "已在关注列表：作者甲" in out[0], "重复订阅不重复建档")
+        event, out = await reply("9")
+        check(not event.stopped and not out, "编号不在映射里静默放行")
+        event, out = await reply("1", umo="other:private:9")
+        check(not event.stopped and not out, "非绑定会话数字不处理")
+        check(
+            len(plugin.author_store.data["queue"]) == 2
+            and plugin.author_store.data["authors"]["a1"]["status"] == "active",
+            "订阅事件进同步队列、作者库落盘",
+        )
+
+
 async def run() -> None:
     # 1. 文件名解析
     parsed = main.parse_filename("forum_nga_20261211_1351_01of02.jpg", "forum_")
@@ -1081,6 +1189,7 @@ async def run() -> None:
     await run_v170_tests()
     await run_v180_tests()
     await run_v190_tests()
+    await run_v1100_tests()
     print("全部测试通过")
 
 

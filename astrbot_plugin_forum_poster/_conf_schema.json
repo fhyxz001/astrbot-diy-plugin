@@ -128,5 +128,29 @@
     "default": "public",
     "description": "自建图床图片隐私（RangPic）",
     "hint": "上传时带 privacy，默认 public（拿到直链即可看）；按你的图床约定改。"
+  },
+  "author_subscribe_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "作者订阅（回复数字关注）",
+    "hint": "推送清单带作者映射时，用户在绑定会话回复纯数字（如 1 3）即可订阅对应作者。关闭后数字回复不处理。"
+  },
+  "author_subscribe_window_hours": {
+    "type": "int",
+    "default": 24,
+    "description": "数字回复有效时间窗（小时）",
+    "hint": "只认最近一批推送后此时间窗内的数字回复，防误触发。",
+    "slider": {
+      "min": 1,
+      "max": 168,
+      "step": 1
+    }
+  },
+  "subscribe_sync_token": {
+    "type": "string",
+    "default": "",
+    "secret": true,
+    "description": "作者订阅同步令牌",
+    "hint": "Muse 轮询作者订阅队列时校验（X-Subscribe-Token 头）。留空则同步接口只认 AstrBot 登录/OpenAPI Key 身份。不要发到聊天里。"
   }
 }

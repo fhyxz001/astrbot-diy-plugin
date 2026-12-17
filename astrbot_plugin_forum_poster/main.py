@@ -79,7 +79,7 @@ except Exception:  # pragma: no cover - 兼容测试或旧版 AstrBot
 
 
 PLUGIN_NAME = "astrbot_plugin_forum_poster"
-PLUGIN_VERSION = "1.9.0"
+PLUGIN_VERSION = "1.10.0"
 # 清单文字单条消息上限（字符）；更长的清单按行拆成多条顺序发送。
 MAX_BODY_CHARS = 1500
 # 图片发送分段上限：主人微信实测 1125x12486 整图可正常收到，阈值放宽
@@ -96,6 +96,7 @@ SOURCE_LABELS = {
     "xiaohongshu": "小红书",
     "ins": "Instagram",
     "instagram": "Instagram",
+    "nanplus": "南+ 茶馆",
 }
 
 # forum_nga_20261211_1351_01of02.jpg
@@ -299,6 +300,13 @@ class Settings:
     # 上传过期小时数，默认 72 小时；0 = 不过期（原样传给图床）。
     image_host_expires_hours: int = 72
     image_host_privacy: str = "public"
+    # ---- 作者订阅（回复数字关注） ----
+    author_subscribe_enabled: bool = True
+    # 数字回复有效时间窗（小时）：只认最近一批推送后此窗内的回复。
+    author_subscribe_window_hours: int = 24
+    # 同步接口令牌（secret）：Muse 轮询作者订阅队列时在
+    # X-Subscribe-Token 头里带；留空则接口只认 AstrBot 登录身份。
+    subscribe_sync_token: str = ""
     # 内部字段：插件数据目录，不来自配置。
     data_dir: Path | None = None
 
@@ -335,6 +343,13 @@ class Settings:
                 data.get("image_host_expires_hours"), 72, 0, 87600
             ),
             image_host_privacy=_as_str(data.get("image_host_privacy")) or "public",
+            author_subscribe_enabled=_as_bool(
+                data.get("author_subscribe_enabled"), True
+            ),
+            author_subscribe_window_hours=_as_int(
+                data.get("author_subscribe_window_hours"), 24, 1, 168
+            ),
+            subscribe_sync_token=_as_str(data.get("subscribe_sync_token")),
             data_dir=data_dir,
         )
 
@@ -451,6 +466,126 @@ class StateStore:
     @property
     def bound_umos(self) -> list[str]:
         return self.data["bound_umos"]
+
+
+class AuthorSubscribeStore:
+    """author_subscriptions.json：作者编号映射、订阅库与同步队列。
+
+    - batches：最近推送批次的编号→作者映射（保留最近 30 批）；
+    - authors：已订阅作者（author_id 为主键，status active/unfollowed）；
+    - queue：待 Muse 同步的订阅事件，ack 后标记已同步。
+    """
+
+    MAX_BATCHES = 30
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.data: dict[str, Any] = {"batches": {}, "authors": {}, "queue": []}
+        self.load()
+
+    def load(self) -> None:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        for key in self.data:
+            if isinstance(raw.get(key), type(self.data[key])):
+                self.data[key] = raw[key]
+
+    def save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".json.tmp")
+            tmp.write_text(
+                json.dumps(self.data, ensure_ascii=False, indent=1),
+                encoding="utf-8",
+            )
+            os.replace(tmp, self.path)
+        except OSError:
+            logger.exception("作者订阅数据保存失败：%s", self.path)
+
+    def record_batch(
+        self, batch_key: str, mapping: dict[str, dict[str, str]], now: datetime
+    ) -> None:
+        if not mapping:
+            return
+        self.data["batches"][batch_key] = {
+            "pushed_at": now.isoformat(),
+            "items": mapping,
+        }
+        while len(self.data["batches"]) > self.MAX_BATCHES:
+            oldest = min(
+                self.data["batches"],
+                key=lambda k: self.data["batches"][k].get("pushed_at", ""),
+            )
+            del self.data["batches"][oldest]
+        self.save()
+
+    def latest_batch(self) -> tuple[str, dict[str, Any]] | None:
+        if not self.data["batches"]:
+            return None
+        key = max(
+            self.data["batches"],
+            key=lambda k: self.data["batches"][k].get("pushed_at", ""),
+        )
+        return key, self.data["batches"][key]
+
+    def subscribe(
+        self, numbers: list[str], umo: str, now: datetime
+    ) -> tuple[list[str], list[str]] | None:
+        """按最近一批映射订阅；编号不全在映射里返回 None（不处理）。
+
+        返回 (新关注作者名, 已关注作者名)。同时写同步队列。
+        """
+        latest = self.latest_batch()
+        if latest is None:
+            return None
+        batch_key, batch = latest
+        items = batch.get("items") or {}
+        if not numbers or any(n not in items for n in numbers):
+            return None
+        added: list[str] = []
+        already: list[str] = []
+        subscribed: list[dict[str, str]] = []
+        for number in numbers:
+            info = items[number]
+            author_id = info["author_id"]
+            name = info.get("author_name") or author_id
+            existing = self.data["authors"].get(author_id)
+            if existing and existing.get("status") == "active":
+                existing["select_count"] = int(existing.get("select_count") or 1) + 1
+                already.append(name)
+            else:
+                record = existing or {}
+                record.update(
+                    {
+                        "author_id": author_id,
+                        "author_name": info.get("author_name", ""),
+                        "profile_url": info.get("profile_url", ""),
+                        "status": "active",
+                        "selected_at": now.isoformat(),
+                        "source_note_id": info.get("note_id", ""),
+                        "select_count": int(record.get("select_count") or 0) + 1,
+                    }
+                )
+                self.data["authors"][author_id] = record
+                added.append(name)
+            subscribed.append({"number": number, **info})
+        self.data["queue"].append(
+            {
+                "id": uuid.uuid4().hex,
+                "created_at": now.isoformat(),
+                "umo": umo,
+                "batch_key": batch_key,
+                "numbers": numbers,
+                "authors": subscribed,
+                "acked": False,
+            }
+        )
+        self.save()
+        return added, already
 
 
 # --------------------------------------------------------------------- files
@@ -758,7 +893,13 @@ def select_text_lists(
 # 上传接口只收图片，清单 txt 会被拒；发送方把每条标题+tag 嵌入对应
 # 图片的 JPEG COM 段（UTF-8），插件文件夹模式读出来拼推送文字。
 IMAGE_TEXT_MARKER = b"FORUM-POSTER-TEXT\n"
-_APPENDIX_PREFIXES = ("实况图附带", "原帖附带")
+_APPENDIX_PREFIXES = ("实况图附带", "原帖附带", "关注提示")
+# 作者编号映射行（机器可读，不展示）：发送方把「编号→作者」JSON 嵌在
+# 第一张图 COM 末尾，插件推送成功后存档，用户在绑定会话回复纯数字
+# 即可订阅对应作者。旧批次没有此行时不报错、数字回复不处理。
+AUTHOR_MAP_PREFIX = "作者映射："
+# 纯数字回复（订阅作者）：工具箱构建层要求 regex 模式是模块级常量。
+AUTHOR_REPLY_RE = r"^\s*\d{1,2}(?:[\s,，、]+\d{1,2})*\s*$"
 _NUMBERED_LINE_RE = re.compile(r"^\d{1,2}\s*[.、)]\s*(.+)$")
 
 
@@ -819,7 +960,7 @@ def batch_body_from_images(batch: Batch) -> str:
         entry_lines: list[str] = []
         for raw_line in text.splitlines():
             line = raw_line.strip()
-            if not line:
+            if not line or line.startswith(AUTHOR_MAP_PREFIX):
                 continue
             if line.startswith(_APPENDIX_PREFIXES):
                 appendix.append(line)
@@ -833,8 +974,53 @@ def batch_body_from_images(batch: Batch) -> str:
         else:
             lines.append(f"{index}. {title}")
         lines.extend(entry_lines[1:])
+    # 附带行置末尾，「关注提示」恒定最后一行。
+    appendix.sort(key=lambda line: line.startswith("关注提示"))
     lines.extend(appendix)
     return "\n".join(lines)
+
+
+def parse_author_map_line(line: str) -> dict[str, dict[str, str]]:
+    """解析「作者映射：{json}」行，返回 {编号: {author_id, ...}}。
+
+    格式不合法/缺 author_id 的条目直接丢弃，绝不抛错（旧批次无映射
+    或映射损坏时数字回复不处理即可）。
+    """
+    text = (line or "").strip()
+    if not text.startswith(AUTHOR_MAP_PREFIX):
+        return {}
+    try:
+        payload = json.loads(text[len(AUTHOR_MAP_PREFIX) :].strip())
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    result: dict[str, dict[str, str]] = {}
+    for number, info in payload.items():
+        if not isinstance(info, dict):
+            continue
+        author_id = _as_str(info.get("author_id"))
+        if not str(number).isdigit() or not author_id:
+            continue
+        result[str(number)] = {
+            "note_id": _as_str(info.get("note_id")),
+            "author_id": author_id,
+            "author_name": _as_str(info.get("author_name")),
+            "profile_url": _as_str(info.get("profile_url")),
+            "title": _as_str(info.get("title")),
+        }
+    return result
+
+
+def batch_author_map_from_images(batch: Batch) -> dict[str, dict[str, str]]:
+    """从批次图片 COM 清单里提取作者编号映射（通常在第一张图）。"""
+    for index in sorted(batch.items):
+        text = extract_image_text(batch.items[index].path)
+        for raw_line in text.splitlines():
+            mapping = parse_author_map_line(raw_line)
+            if mapping:
+                return mapping
+    return {}
 
 
 # ------------------------------------------------------- image send parts
@@ -991,6 +1177,8 @@ def clean_body_titles(body_text: str) -> list[str]:
     """
     titles: list[str] = []
     for raw_line in (body_text or "").splitlines():
+        if raw_line.strip().startswith(AUTHOR_MAP_PREFIX):
+            continue
         # 小红书 LIVE 实况图 / Instagram 原帖附带行保留原帖链接（图片拿不到，靠链接看）。
         if ("实况图" in raw_line or "原帖附带" in raw_line) and "http" in raw_line:
             line = re.sub(r"\s+", " ", raw_line).strip(" \t-—·")
@@ -1467,6 +1655,10 @@ class ForumPosterPlugin(Star):
             Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
         )
         self.state = StateStore(self._data_dir / "state.json")
+        self.author_store = AuthorSubscribeStore(
+            self._data_dir / "author_subscriptions.json"
+        )
+        self._web_api_registered = False
         # 测试注入点：可替换图床上传（settings, path) -> 直链；生产为 None。
         self._image_host_uploader: Callable | None = None
         self._poll_task: asyncio.Task[None] | None = None
@@ -1476,6 +1668,7 @@ class ForumPosterPlugin(Star):
     # ------------------------------------------------------------- lifecycle
     async def initialize(self) -> None:
         self._closing = False
+        self._register_subscribe_web_api()
         if self._poll_task is None or self._poll_task.done():
             self._poll_task = asyncio.create_task(
                 self._poll_loop(), name="forum_poster_poll"
@@ -1581,6 +1774,173 @@ class ForumPosterPlugin(Star):
         force = "强制" in text or "force" in text.lower()
         result = await self.poll_once(force=force)
         yield event.plain_result(result)
+
+    # -------------------------------------------------------- 作者订阅
+    @filter.regex(AUTHOR_REPLY_RE)
+    async def author_subscribe_reply(self, event: AstrMessageEvent):
+        """绑定会话回复纯数字（如「1 3 5」）订阅对应作者。
+
+        防误触发：只认绑定会话、纯数字格式、最近一批推送在时间窗内、
+        且编号全部在该批作者映射里；任一不满足就静默放行不处理。
+        """
+        settings = self._settings()
+        if not settings.author_subscribe_enabled:
+            return
+        if event.unified_msg_origin not in self.state.bound_umos:
+            return
+        latest = self.author_store.latest_batch()
+        if latest is None:
+            return
+        pushed_at = parse_iso_time(latest[1].get("pushed_at"))
+        now = datetime.now(timezone.utc)
+        if pushed_at is None or now - pushed_at > timedelta(
+            hours=settings.author_subscribe_window_hours
+        ):
+            return
+        numbers = re.findall(r"\d{1,2}", event.get_message_str() or "")
+        # 去重保序
+        numbers = list(dict.fromkeys(str(int(n)) for n in numbers))
+        result = self.author_store.subscribe(
+            numbers, event.unified_msg_origin, now
+        )
+        if result is None:
+            return
+        event.stop_event()
+        added, already = result
+        parts = []
+        if added:
+            parts.append("已关注：" + "、".join(added))
+        if already:
+            parts.append("已在关注列表：" + "、".join(already))
+        parts.append("后续巡查会优先推送这些作者的新作品。")
+        yield event.plain_result("\n".join(parts))
+
+    @filter.command("作者订阅列表", alias={"forum_authors"})
+    async def author_list(self, event: AstrMessageEvent):
+        """查看已订阅作者。"""
+        event.stop_event()
+        authors = [
+            a
+            for a in self.author_store.data["authors"].values()
+            if a.get("status") == "active"
+        ]
+        if not authors:
+            yield event.plain_result(
+                "还没有订阅作者。推送后回复笔记编号（如「1 3」）即可关注对应作者。"
+            )
+            return
+        lines = [f"已订阅作者（{len(authors)} 位）："]
+        lines.extend(
+            f"- {a.get('author_name') or a.get('author_id')}" for a in authors
+        )
+        lines.append("取消关注：发「取消关注作者 昵称」。")
+        yield event.plain_result("\n".join(lines))
+
+    @filter.command("取消关注作者", alias={"forum_unfollow_author"})
+    async def author_unfollow(self, event: AstrMessageEvent):
+        """按昵称或作者 ID 取消订阅。"""
+        event.stop_event()
+        text = (event.get_message_str() or "").strip()
+        target = re.sub(r"^/?取消关注作者\s*", "", text).strip()
+        if not target:
+            yield event.plain_result("用法：取消关注作者 昵称")
+            return
+        for author_id, record in self.author_store.data["authors"].items():
+            if record.get("status") != "active":
+                continue
+            if target in (author_id, record.get("author_name")):
+                record["status"] = "unfollowed"
+                self.author_store.save()
+                yield event.plain_result(
+                    f"已取消关注：{record.get('author_name') or author_id}"
+                )
+                return
+        yield event.plain_result(f"订阅列表里没有「{target}」。")
+
+    # ---------------------------------------------- 作者订阅同步 Web API
+    def _register_subscribe_web_api(self) -> None:
+        """注册作者订阅同步接口（Muse 经 AstrBot 后台轮询）。
+
+        工具箱内插件名是 astrbot_plugin_murasame，独立版是
+        astrbot_plugin_forum_poster，两个前缀都尝试注册，失败忽略。
+        外层由 AstrBot 后台鉴权（登录身份或 OpenAPI Key），handler
+        内再校验配置的同步令牌（配置了才校验）。
+        """
+        if self._web_api_registered:
+            return
+        register = getattr(self.context, "register_web_api", None)
+        if register is None:
+            return
+        for plugin_name in ("astrbot_plugin_murasame", PLUGIN_NAME):
+            for route, handler, methods, desc in (
+                (
+                    f"/{plugin_name}/forum/author-subscriptions",
+                    self._web_author_subscriptions,
+                    ["GET"],
+                    "论坛推送作者订阅同步",
+                ),
+                (
+                    f"/{plugin_name}/forum/author-subscriptions/ack",
+                    self._web_author_subscriptions_ack,
+                    ["POST"],
+                    "论坛推送作者订阅同步确认",
+                ),
+            ):
+                try:
+                    register(route, handler, methods, desc)
+                except Exception:  # noqa: BLE001 - 前缀不合规时跳过
+                    logger.debug("作者订阅接口注册失败：%s", route)
+        self._web_api_registered = True
+
+    def _subscribe_api_authorized(self) -> bool:
+        settings = self._settings()
+        try:
+            from astrbot.api.web import request
+        except Exception:  # noqa: BLE001
+            return False
+        if settings.subscribe_sync_token:
+            import hmac
+
+            provided = ""
+            try:
+                provided = request.headers.get("X-Subscribe-Token", "") or ""
+            except Exception:  # noqa: BLE001
+                provided = ""
+            return hmac.compare_digest(provided, settings.subscribe_sync_token)
+        return bool(getattr(request, "username", None))
+
+    async def _web_author_subscriptions(self):
+        if not self._subscribe_api_authorized():
+            return {"status": "error", "message": "未授权"}
+        queue = [
+            item for item in self.author_store.data["queue"] if not item.get("acked")
+        ]
+        return {
+            "status": "ok",
+            "data": {
+                "authors": self.author_store.data["authors"],
+                "queue": queue,
+            },
+        }
+
+    async def _web_author_subscriptions_ack(self):
+        if not self._subscribe_api_authorized():
+            return {"status": "error", "message": "未授权"}
+        try:
+            from astrbot.api.web import request
+
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        ids = set((body or {}).get("ids") or [])
+        acked = 0
+        for item in self.author_store.data["queue"]:
+            if item.get("id") in ids and not item.get("acked"):
+                item["acked"] = True
+                acked += 1
+        if acked:
+            self.author_store.save()
+        return {"status": "ok", "data": {"acked": acked}}
 
     @filter.command("测试合并转发", alias={"forum_test_merged"})
     async def test_merged(self, event: AstrMessageEvent):
@@ -1741,12 +2101,17 @@ class ForumPosterPlugin(Star):
             if not force and self._batch_in_backoff(batch, now):
                 deferred += 1
                 continue
+            author_map = batch_author_map_from_images(batch)
             ok, count = await self._push_batch(
                 batch, settings, body_text=batch_body_from_images(batch)
             )
             if ok:
                 pushed_batches += 1
                 pushed_images += count
+                if author_map and settings.author_subscribe_enabled:
+                    self.author_store.record_batch(
+                        batch.key, author_map, datetime.now(timezone.utc)
+                    )
             else:
                 failed_batches += 1
                 self._record_push_failure(batch, settings, now)
