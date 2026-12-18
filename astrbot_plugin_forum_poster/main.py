@@ -844,6 +844,91 @@ def build_text_list_text(parsed: ParsedTextName, body_text: str) -> str:
     return "\n".join(out).rstrip("\n")
 
 
+
+# ------------------------------------------------- 小红书原图落盘拼接推送
+XHS_RAW_RE = re.compile(
+    r"^xhs_(?P<batch>\d{8}_\d{4})_(?P<note>[A-Za-z0-9]+)_(?P<idx>\d{1,2})"
+    r"\.(?:jpg|jpeg|png|webp)$", re.IGNORECASE)
+XHS_SIDECAR_RE = re.compile(
+    r"^xhs_(?P<batch>\d{8}_\d{4})_(?P<note>[A-Za-z0-9]+)\.txt$", re.IGNORECASE)
+
+
+def scan_xhs_raw(settings: Settings) -> list[dict]:
+    """扫描小红书原图组：xhs_<批次>_<笔记ID>_<序号>.图 + 同名 .txt 说明。
+
+    说明 txt（标题/tag/链接各一行）最后上传，作为整组到齐信号；
+    无说明且最新文件超过 10 分钟也视为到齐（兼容旧上传）。
+    """
+    watch = settings.watch_path
+    groups: dict[str, dict] = {}
+    if not watch.is_dir():
+        return []
+    for entry in sorted(watch.iterdir(), key=lambda p: p.name):
+        name = strip_upload_timestamp_prefix(entry.name)
+        m = XHS_RAW_RE.match(name)
+        sm = XHS_SIDECAR_RE.match(name)
+        try:
+            if not entry.is_file():
+                continue
+            stat = entry.stat()
+        except OSError:
+            continue
+        if m:
+            key = f"xhs_{m.group('batch')}_{m.group('note')}"
+            g = groups.setdefault(key, {"key": key, "batch": m.group("batch"),
+                "note": m.group("note"), "images": [], "sidecar": None, "newest": 0.0})
+            g["images"].append((int(m.group("idx")), LocalFile(
+                path=entry, name=entry.name, size=stat.st_size, mtime=stat.st_mtime)))
+            g["newest"] = max(g["newest"], stat.st_mtime)
+        elif sm:
+            key = f"xhs_{sm.group('batch')}_{sm.group('note')}"
+            g = groups.setdefault(key, {"key": key, "batch": sm.group("batch"),
+                "note": sm.group("note"), "images": [], "sidecar": None, "newest": 0.0})
+            g["sidecar"] = LocalFile(path=entry, name=entry.name,
+                size=stat.st_size, mtime=stat.st_mtime)
+    ready = []
+    now_ts = datetime.now(timezone.utc).timestamp()
+    for g in groups.values():
+        if not g["images"]:
+            continue
+        g["images"] = [lf for _, lf in sorted(g["images"])]
+        if g["sidecar"] is not None or now_ts - g["newest"] > 600:
+            ready.append(g)
+    return ready
+
+
+def stitch_xhs_images(images: list[LocalFile], out: Path) -> Path | None:
+    """把一组原图纵向拼接并压缩成一张 JPEG（宽统一≤1000，quality 85）。"""
+    image_mod = _load_pillow()
+    if image_mod is None:
+        return None
+    try:
+        imgs = []
+        for lf in images:
+            with image_mod.open(lf.path) as im:
+                im.load()
+                imgs.append(im.convert("RGB"))
+        width = min(min(i.width for i in imgs), 1000)
+        resized = []
+        for im in imgs:
+            if im.width != width:
+                resized.append(im.resize((width, max(1, round(im.height * width / im.width)))))
+            else:
+                resized.append(im)
+        total_h = sum(i.height for i in resized)
+        canvas = image_mod.new("RGB", (width, total_h), (255, 255, 255))
+        y = 0
+        for im in resized:
+            canvas.paste(im, (0, y)); y += im.height
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(".jpg.tmp")
+        canvas.save(tmp, format="JPEG", quality=85, optimize=True)
+        os.replace(tmp, out)
+        return out
+    except Exception:
+        logger.exception("小红书原图拼接失败：%s", out.name)
+        return None
+
 def select_text_lists(
     files: list[LocalFile],
     state: StateStore,
@@ -2088,6 +2173,12 @@ class ForumPosterPlugin(Star):
             files, self.state, settings, now
         )
         text_lists = select_text_lists(text_files, self.state, settings, now)
+        xhs_groups = [
+            g for g in scan_xhs_raw(settings)
+            if (self.state.seen.get(g["key"]) or {}).get("status") != "pushed"
+        ]
+        pending += len(xhs_groups)
+        pending_batches += len(xhs_groups)
         pending_entries = sum(t.entry_count for t in text_lists)
         pending_total = pending + pending_entries
         pending_batches_total = pending_batches + len(text_lists)
@@ -2108,7 +2199,7 @@ class ForumPosterPlugin(Star):
                 f"有 {pending_batches_total} 批 / {pending_total} 条新内容，"
                 f"安静时段（{settings.quiet_hours}）内先攒着。"
             )
-        if not batches and not text_lists:
+        if not batches and not text_lists and not xhs_groups:
             return f"有 {pending} 张新图，批次还没凑齐，等下一轮再推。"
 
         pushed_batches = 0
@@ -2145,7 +2236,14 @@ class ForumPosterPlugin(Star):
             else:
                 failed_batches += 1
                 self._record_push_failure(batch, settings, now)
-        if batches or text_lists:
+        for group in xhs_groups:
+            ok = await self._push_xhs_group(group, settings)
+            if ok:
+                pushed_batches += 1
+                pushed_images += 1
+            else:
+                failed_batches += 1
+        if batches or text_lists or xhs_groups:
             self._record_push_result(
                 ok=failed_batches == 0,
                 label="本轮巡查",
@@ -2170,7 +2268,7 @@ class ForumPosterPlugin(Star):
         self.state.save()
         if pushed_batches:
             return f"✅ 已推送 {pushed_batches} 批、共 {pushed_images} 条论坛热帖。"
-        if deferred and deferred == len(batches) + len(text_lists):
+        if deferred and deferred == len(batches) + len(text_lists) + len(xhs_groups):
             return "有新图但上次推送失败、还在退避等待中，稍后自动重试（「立即检查论坛图 强制」可立即重试）。"
         return "有新图但推送失败，详情看 AstrBot 日志，退避后下一轮自动重试。"
 
@@ -2309,7 +2407,13 @@ class ForumPosterPlugin(Star):
         for local in files:
             record = self.state.seen.get(local.key)
             if record and record.get("status") == "pushed":
-                self._move_to_archive(local, settings)
+                if local.name.lower().endswith(".txt"):
+                    try:
+                        local.path.unlink(missing_ok=True)
+                    except OSError:
+                        logger.exception("删除已推送 txt 失败：%s", local.path)
+                else:
+                    self._move_to_archive(local, settings)
 
     # ---------------------------------------------------------------- pushing
     def _archive_target(self, local: LocalFile, settings: Settings) -> Path:
@@ -2596,7 +2700,11 @@ class ForumPosterPlugin(Star):
             images=text_list.entry_count,
         )
         self.state.save()
-        self._move_to_archive(local, settings)
+        # 主人 2026-12-18 定：txt 清单推送完成后直接删除，不归档。
+        try:
+            local.path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("删除已推送 txt 清单失败：%s", local.path)
         logger.info(
             "已推送纯文字清单：%s，共 %d 条到 %d 个会话。",
             text_list.label,
@@ -2604,6 +2712,76 @@ class ForumPosterPlugin(Star):
             len(self.state.bound_umos),
         )
         return True, text_list.entry_count
+
+
+    async def _push_xhs_group(self, group: dict, settings: Settings) -> bool:
+        """小红书原图组：拼接压缩后推微信（标题/tag 文字 + 拼接图）。
+
+        原图保留在监听目录（NAS 存档），说明 txt 推送后删除；
+        state 以组 key 记 pushed 防重推，逐会话记录送达。
+        """
+        record = self.state.seen.setdefault(group["key"], {})
+        title = tag = url = ""
+        sidecar = group.get("sidecar")
+        if sidecar is not None:
+            try:
+                lines = sidecar.path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                title = lines[0].strip() if lines else ""
+                tag = lines[1].strip() if len(lines) > 1 else ""
+                url = lines[2].strip() if len(lines) > 2 else ""
+            except OSError:
+                pass
+        batch = group["batch"]
+        label = f"小红书 · {batch[4:6]}-{batch[6:8]} {batch[9:11]}:{batch[11:13]}"
+        out = settings.archive_path / "xhs_stitched" / f"{group['key']}_stitched.jpg"
+        loop = asyncio.get_running_loop()
+        stitched = await loop.run_in_executor(
+            None, stitch_xhs_images, group["images"], out)
+        if stitched is None:
+            logger.warning("小红书拼接失败，跳过本组：%s", group["key"])
+            return False
+        parts = await loop.run_in_executor(
+            None, prepare_send_parts, stitched,
+            settings.archive_path / "segments", 1)
+        text_lines = [label]
+        if title:
+            text_lines.append(title)
+        if tag:
+            text_lines.append(tag)
+        if url:
+            text_lines.append(url)
+        already = set(record.get("pushed_umos") or [])
+        for umo in list(self.state.bound_umos):
+            if umo in already:
+                continue
+            try:
+                sent = await self.context.send_message(
+                    umo, MessageChain().message("\n".join(text_lines)))
+                if sent is False:
+                    return False
+                for part in parts:
+                    sent = await self.context.send_message(
+                        umo, MessageChain().file_image(str(part.path)))
+                    if sent is False:
+                        return False
+            except Exception:
+                logger.exception("小红书拼接图推送失败：%s -> %s", group["key"], umo)
+                return False
+            pushed = record.setdefault("pushed_umos", [])
+            if umo not in pushed:
+                pushed.append(umo)
+            self.state.save()
+        record["status"] = "pushed"
+        record["pushed_at"] = datetime.now(timezone.utc).isoformat()
+        self.state.save()
+        if sidecar is not None:
+            try:
+                sidecar.path.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("删除小红书说明 txt 失败：%s", sidecar.path)
+        logger.info("已推送小红书拼接图：%s（原图 %d 张保留存档）。",
+                    group["key"], len(group["images"]))
+        return True
 
     async def _push_batch(
         self, batch: Batch, settings: Settings, body_text: str = ""

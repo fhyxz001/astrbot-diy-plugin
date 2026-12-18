@@ -910,9 +910,9 @@ async def run_v190_tests() -> None:
             and "https://www.xiaoheihe.cn/app/bbs/link/199462524" in texts[0],
             f"txt 清单推送纯文字带链接：{result} / {texts}",
         )
-        check(not txt.exists(), "txt 推送后移出监听目录")
+        check(not txt.exists(), "txt 推送后删除")
         archived = list((watch / "archive").rglob("*.txt"))
-        check(len(archived) == 1, "txt 已归档到 archive/<日期>/")
+        check(len(archived) == 0, "txt 推送后直接删除不归档")
 
         # 重复扫描/同清单再上传（新时间戳前缀）不重推
         result = await plugin.poll_once()
@@ -938,14 +938,14 @@ async def run_v190_tests() -> None:
         result = await plugin.poll_once()
         check(
             fail_txt.is_file() and "失败" in result,
-            f"txt 推送失败不归档、下一轮可重试：{result}",
+            f"txt 推送失败不删除、下一轮可重试：{result}",
         )
         context.fail = False
         # 绕过退避强制重试成功
         result = await plugin.poll_once(force=True)
         check(
             "已推送 1 批" in result and not fail_txt.exists(),
-            f"txt 退避后重试推送成功并归档：{result}",
+            f"txt 退避后重试推送成功并删除：{result}",
         )
 
 
