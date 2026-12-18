@@ -436,14 +436,15 @@ class StateStore:
 
     def save(self) -> None:
         self._prune()
+        payload = json.dumps(self.data, ensure_ascii=False, separators=(",", ":"))
+        if payload == getattr(self, "_last_payload", None):
+            return  # 无变化不写盘，避免每轮扫描都落盘卡顿
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".json.tmp")
-            tmp.write_text(
-                json.dumps(self.data, ensure_ascii=False, indent=1),
-                encoding="utf-8",
-            )
+            tmp.write_text(payload, encoding="utf-8")
             os.replace(tmp, self.path)
+            self._last_payload = payload
         except OSError:
             logger.exception("论坛推送插件保存状态失败：%s", self.path)
 
@@ -455,7 +456,8 @@ class StateStore:
             store = self.data.get(store_name) or {}
             for key in list(store):
                 record = store[key] if isinstance(store[key], dict) else {}
-                first_seen = parse_iso_time(record.get("first_seen_at"))
+                first_seen = parse_iso_time(
+                    record.get("first_seen_at") or record.get("pushed_at"))
                 if first_seen is not None and first_seen < cutoff:
                     del store[key]
 
@@ -928,6 +930,61 @@ def stitch_xhs_images(images: list[LocalFile], out: Path) -> Path | None:
     except Exception:
         logger.exception("小红书原图拼接失败：%s", out.name)
         return None
+
+
+
+def scan_all(settings: Settings):
+    """一次遍历监听目录，同时分出 forum 图 / txt 清单 / 小红书原图组。"""
+    watch = settings.watch_path
+    if not watch.is_dir():
+        raise FileNotFoundError(f"目录不存在或不是文件夹：{watch}")
+    prefix = settings.prefix.lower()
+    images: list[LocalFile] = []
+    texts: list[LocalFile] = []
+    groups: dict[str, dict] = {}
+    for entry in sorted(watch.iterdir(), key=lambda p: p.name):
+        name = entry.name
+        if name.startswith(".") or name.lower().startswith(".tmp-"):
+            continue
+        suffix = entry.suffix.lower()
+        if suffix not in IMAGE_SUFFIXES and suffix != ".txt":
+            continue
+        try:
+            if not entry.is_file():
+                continue
+            stat = entry.stat()
+        except OSError:
+            continue
+        if stat.st_size <= 0:
+            continue
+        lf = LocalFile(path=entry, name=name, size=stat.st_size, mtime=stat.st_mtime)
+        stripped = strip_upload_timestamp_prefix(name)
+        m = XHS_RAW_RE.match(stripped)
+        sm = XHS_SIDECAR_RE.match(stripped)
+        if m or sm:
+            mm = m or sm
+            key = f"xhs_{mm.group('batch')}_{mm.group('note')}"
+            g = groups.setdefault(key, {"key": key, "batch": mm.group("batch"),
+                "note": mm.group("note"), "images": [], "sidecar": None, "newest": 0.0})
+            if m:
+                g["images"].append((int(m.group("idx")), lf))
+                g["newest"] = max(g["newest"], stat.st_mtime)
+            else:
+                g["sidecar"] = lf
+            continue
+        if suffix in IMAGE_SUFFIXES and name_matches_prefix(name, prefix):
+            images.append(lf)
+        elif suffix == ".txt" and parse_text_filename(name, settings.prefix) is not None:
+            texts.append(lf)
+    ready = []
+    now_ts = datetime.now(timezone.utc).timestamp()
+    for g in groups.values():
+        if not g["images"]:
+            continue
+        g["images"] = [lf for _, lf in sorted(g["images"])]
+        if g["sidecar"] is not None or now_ts - g["newest"] > 600:
+            ready.append(g)
+    return images, texts, ready
 
 def select_text_lists(
     files: list[LocalFile],
@@ -2139,8 +2196,9 @@ class ForumPosterPlugin(Star):
             return "watch_dir 还没配置，请先在 WebUI 插件配置中填写监听目录。"
         now = datetime.now(timezone.utc)
         try:
-            files = scan_watch_dir(settings)
-            text_files = scan_text_dir(settings)
+            loop = asyncio.get_running_loop()
+            files, text_files, xhs_all = await loop.run_in_executor(
+                None, scan_all, settings)
         except OSError as exc:
             self.state.data["last_poll_at"] = now.isoformat()
             self.state.data["last_error"] = str(exc)
@@ -2174,7 +2232,7 @@ class ForumPosterPlugin(Star):
         )
         text_lists = select_text_lists(text_files, self.state, settings, now)
         xhs_groups = [
-            g for g in scan_xhs_raw(settings)
+            g for g in xhs_all
             if (self.state.seen.get(g["key"]) or {}).get("status") != "pushed"
         ]
         pending += len(xhs_groups)
@@ -2779,7 +2837,19 @@ class ForumPosterPlugin(Star):
                 sidecar.path.unlink(missing_ok=True)
             except OSError:
                 logger.exception("删除小红书说明 txt 失败：%s", sidecar.path)
-        logger.info("已推送小红书拼接图：%s（原图 %d 张保留存档）。",
+        # 原图移入 archive/xhs_raw/<日期>/ 保留，监听目录不堆积、扫描更快
+        day = f"{batch[:4]}-{batch[4:6]}-{batch[6:8]}"
+        raw_dir = settings.archive_path / "xhs_raw" / day
+        try:
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            for lf in group["images"]:
+                try:
+                    os.replace(lf.path, raw_dir / lf.name)
+                except OSError:
+                    shutil.move(str(lf.path), str(raw_dir / lf.name))
+        except OSError:
+            logger.exception("小红书原图移入归档失败：%s", group["key"])
+        logger.info("已推送小红书拼接图：%s（原图 %d 张已归档）。",
                     group["key"], len(group["images"]))
         return True
 
