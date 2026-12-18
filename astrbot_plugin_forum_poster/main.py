@@ -806,12 +806,42 @@ def count_text_entries(body_text: str) -> int:
     )
 
 
+_SOURCE_ICONS = {"nga": "🏛️", "xhh": "🎮", "xiaoheihe": "🎮", "nanplus": "🍵"}
+_NUMBER_EMOJI = ["0️⃣","1️⃣","2️⃣","3️⃣","4️⃣","5️⃣","6️⃣","7️⃣","8️⃣","9️⃣","🔟"]
+
+
 def build_text_list_text(parsed: ParsedTextName, body_text: str) -> str:
-    """拼纯文字清单推送文字：标题行 + 每条标题/链接各一行。"""
+    """拼纯文字清单推送文字（卡片版）：图标标题 + 分隔线 + 每条空行分隔。
+
+    清单格式不变（序号. 标题 / 链接行 / （总结）行），只改微信呈现：
+    总结去掉全角括号加💬，链接加🔗，条目间空一行便于扫读。
+    """
     lines = clean_body_titles(body_text)
-    count = sum(1 for line in lines if _NUMBERED_LINE_RE.match(line))
-    header = f"{parsed.batch_label} 热帖（共 {count} 条）"
-    return "\n".join([header, *lines])
+    entries: list[dict] = []
+    extras: list[str] = []
+    for line in lines:
+        m = _NUMBERED_LINE_RE.match(line)
+        if m:
+            entries.append({"title": m.group(1).strip(), "link": "", "summary": ""})
+        elif entries and re.fullmatch(r"https?://\S+", line.strip()):
+            entries[-1]["link"] = line.strip()
+        elif entries and line.startswith("（") and line.endswith("）"):
+            entries[-1]["summary"] = line[1:-1].strip()
+        elif line:
+            extras.append(line)
+    icon = _SOURCE_ICONS.get(parsed.source, "📰")
+    header = f"{icon} {parsed.batch_label} · {len(entries)}条"
+    out = [header, "━━━━━━━━"]
+    for i, e in enumerate(entries, 1):
+        num = _NUMBER_EMOJI[i] if i < len(_NUMBER_EMOJI) else f"{i}."
+        out.append(f"{num} {e['title']}")
+        if e["summary"]:
+            out.append(f"💬 {e['summary']}")
+        if e["link"]:
+            out.append(f"🔗 {e['link']}")
+        out.append("")
+    out.extend(extras)
+    return "\n".join(out).rstrip("\n")
 
 
 def select_text_lists(

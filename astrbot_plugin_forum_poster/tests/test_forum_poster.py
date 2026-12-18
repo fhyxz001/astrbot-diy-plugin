@@ -870,10 +870,11 @@ async def run_v190_tests() -> None:
         "3. 鼓起勇气和暗恋的好朋友表白了\n"
         "https://www.xiaoheihe.cn/app/bbs/link/199472732\n"
     )
+    card = main.build_text_list_text(parsed, body)
     check(
-        main.build_text_list_text(parsed, body)
-        == "小黑盒 情投一盒 · 12-15 11:51 热帖（共 3 条）\n" + body.rstrip("\n"),
-        "纯文字清单拼装：标题行+序号标题/链接逐行",
+        card.startswith("🎮 小黑盒 情投一盒 · 12-15 11:51 · 3条\n━━━━━━━━\n1️⃣ ")
+        and "🔗 https://www.xiaoheihe.cn/app/bbs/link/199462524\n\n2️⃣ " in card,
+        f"纯文字清单卡片版拼装：{card!r}",
     )
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -905,7 +906,7 @@ async def run_v190_tests() -> None:
         check(
             "已推送 1 批" in result
             and texts
-            and texts[0].startswith("小黑盒 情投一盒 · 12-15 11:51 热帖（共 3 条）")
+            and texts[0].startswith("🎮 小黑盒 情投一盒 · 12-15 11:51 · 3条")
             and "https://www.xiaoheihe.cn/app/bbs/link/199462524" in texts[0],
             f"txt 清单推送纯文字带链接：{result} / {texts}",
         )
