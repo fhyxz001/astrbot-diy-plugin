@@ -16,6 +16,7 @@ async def run(root):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from astrbot_plugin_chatgpt2api_image.main import ChatGpt2ApiImagePlugin
     from astrbot_plugin_mengyu_ai.main import MengyuAiPlugin
+    from astrbot_plugin_mengyu_ai.core.generation_memory import TimedStore
 
     now = 0
     bot = SimpleNamespace(settings={'linkage': {}}, contexts=ContextStore(clock=lambda: now), active={},
@@ -29,6 +30,13 @@ async def run(root):
     for key, cls in [('gpt', ChatGpt2ApiImagePlugin), ('mengyu', MengyuAiPlugin)]:
         editor = object.__new__(cls)
         editor._pending_edits = {}
+        if key == 'mengyu':
+            editor._guides = {}
+            editor._history = TimedStore()
+            editor._previews = TimedStore()
+            editor._tool_calls = TimedStore(1024)
+            editor._busy = set()
+            editor._convert_slots = asyncio.Semaphore(4)
         editor._sync_settings = AsyncMock(return_value=SimpleNamespace(allow_group=False))
         bot.active[key] = editor
         bridge.bind(key, editor)

@@ -1,0 +1,7 @@
+name: astrbot_plugin_suwayomi_reader
+display_name: Suwayomi 漫画阅读
+desc: 连接 Suwayomi-Server 搜索漫画、查看简介与目录，并在私聊中按页预览和连续阅读章节。
+version: 1.0.3
+author: hexbkyoma
+astrbot_version: ">=4.30.4,<5"
+repo: https://github.com/fhyxz001/astrbot-diy-plugin

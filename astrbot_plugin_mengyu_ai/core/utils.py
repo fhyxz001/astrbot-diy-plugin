@@ -88,6 +88,8 @@ class InlineOptions:
     seed: int | None = None
     count: int | None = None
     image_source: str | None = None
+    level: int = -1
+    style: str = ""
 
 
 def clamp_int(value: int, minimum: int, maximum: int) -> int:
@@ -187,6 +189,26 @@ def starts_with_command(
     return _match_command(text, commands) is not None
 
 
+def _is_outer_wrapped(text: str) -> bool:
+    if len(text) < 2:
+        return False
+    opener = text[0]
+    closer = _QUOTE_PAIRS.get(opener)
+    if not closer or text[-1] != closer:
+        return False
+    if opener == closer:
+        return closer not in text[1:-1]
+    depth = 0
+    for idx, ch in enumerate(text):
+        if ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if depth == 0 and idx < len(text) - 1:
+                return False
+    return depth == 0
+
+
 def extract_prompt(
     message: object,
     commands: tuple[str, ...] = DEFAULT_COMMANDS,
@@ -202,7 +224,7 @@ def extract_prompt(
     if match:
         text = text[match.end() :].strip(_TRIM_CHARS)
 
-    if len(text) >= 2 and _QUOTE_PAIRS.get(text[0]) == text[-1]:
+    if _is_outer_wrapped(text):
         text = text[1:-1].strip(_TRIM_CHARS)
     return text
 
@@ -293,7 +315,7 @@ def extract_first_http_url(text: object) -> tuple[str, str]:
 def parse_inline_options(
     raw_prompt: str, *, max_count: int = 4
 ) -> InlineOptions:
-    """解析提示词中的 --m / --neg / --w / --h / --size / --ar / --steps / --cfg / --seed / --n / --img 参数。"""
+    """解析提示词中的 --m / --neg / --level / --raw / --w / --h / --size / --ar / --steps / --cfg / --seed / --n / --img 参数。"""
     text = str(raw_prompt or "").strip(_TRIM_CHARS)
     if not text:
         return InlineOptions(prompt="")
@@ -491,6 +513,20 @@ def parse_inline_options(
         text,
     )
 
+    level = -1
+
+    def _take_level(match: re.Match[str]) -> str:
+        nonlocal level
+        raw = match.group(1)
+        level = 0 if raw is None else clamp_int(int(raw), 0, 3)
+        return " "
+
+    text = re.sub(
+        r"(?<!\S)--(?:raw|level(?:=|\s+)(-?\d+))(?=$|\s)",
+        _take_level,
+        text,
+        flags=re.IGNORECASE,
+    )
     lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in text.splitlines()]
     cleaned = "\n".join(line for line in lines if line).strip()
     return InlineOptions(
@@ -505,4 +541,5 @@ def parse_inline_options(
         seed=seed,
         count=count,
         image_source=image_source,
+        level=level,
     )

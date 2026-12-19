@@ -3,6 +3,7 @@
 import asyncio
 import ipaddress
 import socket
+import struct
 
 import aiohttp
 from PIL import Image, ImageFile
@@ -20,6 +21,8 @@ def _public_socket(addr_info):
 
 
 def fit_size(width: int, height: int) -> tuple[int, int]:
+    if width <= 0 or height <= 0:
+        raise ValueError("图片尺寸无效")
     scale = min(MAX_DIM / max(width, height), max(1, MIN_DIM / min(width, height)))
     return max(MIN_DIM, round(width * scale)), max(MIN_DIM, round(height * scale))
 
@@ -47,6 +50,7 @@ async def source_size(url: str) -> tuple[int, int] | None:
                     if limit <= 0:
                         break
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError,
-            Image.DecompressionBombError, SyntaxError, OverflowError):
+            Image.DecompressionBombError, SyntaxError, OverflowError,
+            ZeroDivisionError, struct.error, EOFError):
         pass
     return None

@@ -1,0 +1,118 @@
+{
+  "server_url": {
+    "type": "string",
+    "default": "http://localhost:4567",
+    "description": "Suwayomi-Server 地址",
+    "hint": "例如 http://192.168.1.100:4567。阅读图片统一通过 Suwayomi 服务器代理获取。"
+  },
+  "auth_mode": {
+    "type": "string",
+    "default": "none",
+    "options": [
+      "none",
+      "basic",
+      "jwt"
+    ],
+    "labels": [
+      "无认证",
+      "Basic 认证",
+      "JWT 认证"
+    ],
+    "description": "Suwayomi 认证模式"
+  },
+  "username": {
+    "type": "string",
+    "default": "",
+    "description": "认证用户名"
+  },
+  "password": {
+    "type": "string",
+    "default": "",
+    "secret": true,
+    "description": "认证密码"
+  },
+  "allowed_user_ids": {
+    "type": "string",
+    "default": "",
+    "description": "允许使用阅读器的用户 ID（逗号分隔）",
+    "hint": "留空表示私聊均可使用；填写后仅名单内用户可用，例如 123456,789012。"
+  },
+  "library_only": {
+    "type": "bool",
+    "default": false,
+    "description": "只搜索 Suwayomi 书库",
+    "hint": "开启后不调用在线漫画源，仅检索已加入书库的作品。"
+  },
+  "source_ids": {
+    "type": "list",
+    "default": [],
+    "description": "搜索源列表",
+    "hint": "每行一个源 ID、源名或显示名，按填写顺序搜索；留空则按语言自动选择。"
+  },
+  "langs": {
+    "type": "list",
+    "default": [
+      "zh",
+      "zh-Hans",
+      "zh-Hant"
+    ],
+    "description": "自动选择源的语言",
+    "hint": "每行一个语言代码；留空表示不限语言。"
+  },
+  "max_sources": {
+    "type": "int",
+    "default": 3,
+    "description": "最多同时搜索的源数量",
+    "slider": {
+      "min": 1,
+      "max": 10,
+      "step": 1
+    }
+  },
+  "timeout": {
+    "type": "int",
+    "default": 20,
+    "description": "Suwayomi 请求超时（秒）",
+    "slider": {
+      "min": 1,
+      "max": 120,
+      "step": 1
+    }
+  },
+  "search_limit": {
+    "type": "int",
+    "default": 10,
+    "description": "搜索结果展示数量",
+    "slider": {
+      "min": 1,
+      "max": 20,
+      "step": 1
+    }
+  },
+  "preview_pages": {
+    "type": "int",
+    "default": 10,
+    "description": "预览时拼接发送的页数",
+    "slider": {
+      "min": 1,
+      "max": 20,
+      "step": 1
+    },
+    "hint": "试读会把前 N 页拼成一张长图，默认 10 页；适合快速看画风。"
+  },
+  "pages_per_batch": {
+    "type": "int",
+    "default": 3,
+    "description": "阅读时每批发送页数",
+    "slider": {
+      "min": 1,
+      "max": 8,
+      "step": 1
+    }
+  },
+  "show_cover": {
+    "type": "bool",
+    "default": true,
+    "description": "搜索结果展示首本封面和简介"
+  }
+}

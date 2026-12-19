@@ -5,6 +5,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 
@@ -159,3 +160,21 @@ class MengyuApiClientTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("积分不足", str(ctx.exception))
         finally:
             await client.close()
+
+    async def test_broken_proxy_env_falls_back_to_direct(self) -> None:
+        real_client = httpx.AsyncClient
+        seen: list[bool | None] = []
+
+        def factory(*args, **kwargs):
+            seen.append(kwargs.get("trust_env"))
+            if kwargs.get("trust_env"):
+                raise httpx.InvalidURL("Invalid port: ':1]'")
+            return real_client(*args, **kwargs)
+
+        with patch("core.client.httpx.AsyncClient", side_effect=factory):
+            client = MengyuApiClient(BASE_URL, "key")
+            try:
+                self.assertEqual(seen, [True, False, False])
+                self.assertIsInstance(client._http, real_client)
+            finally:
+                await client.close()

@@ -12,6 +12,194 @@
     "secret": true,
     "hint": "在 https://sd.exacg.cc/userinfo 获取；对应请求头 Authorization: Bearer <API Key>，只填 Key 本身即可。"
   },
+  "enable_llm_tool": {
+    "description": "对话 · 允许 AI 调用梦羽",
+    "type": "bool",
+    "default": true,
+    "hint": "聊天工具总开关。开启后可直接说“画一张穿女仆装的丛雨”。需要聊天模型支持工具调用；关闭不影响 /梦羽 指令。"
+  },
+  "enable_llm_edit": {
+    "description": "对话 · 允许 AI 调用改图",
+    "type": "bool",
+    "default": true,
+    "hint": "需开启上方总开关。编辑时会把原图链接交给梦羽服务。"
+  },
+  "persona_character": {
+    "description": "对话 · “画你”对应的角色",
+    "type": "string",
+    "default": "",
+    "hint": "例如“丛雨”。建议使用角色词典中的名称，不要粘贴完整人格提示词。"
+  },
+  "confirm_generation": {
+    "description": "对话 · 出图前先确认",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后先预览提示词和参数，确认后才提交绘图。预览可能调用聊天模型，但不消耗梦羽生图额度。"
+  },
+  "enable_memory": {
+    "description": "对话 · 记住上次绘图参数",
+    "type": "bool",
+    "default": true,
+    "hint": "按会话和发言者分别记忆，方便重画、复现或换模型。原图链接的有效期由“上下文图片记忆时长”控制。"
+  },
+  "memory_minutes": {
+    "description": "对话 · 绘图记忆时长（分钟）",
+    "type": "int",
+    "default": 30,
+    "slider": {"min": 1, "max": 1440, "step": 1}
+  },
+  "show_conversion": {
+    "description": "对话 · 显示提示词转换过程",
+    "type": "bool",
+    "default": false
+  },
+  "show_prompt": {
+    "description": "对话 · 显示最终绘图提示词",
+    "type": "bool",
+    "default": false,
+    "hint": "在群内使用时，其他成员也能看到提示词。"
+  },
+  "enable_conversion": {
+    "description": "AI 转换 · 自动处理自然语言",
+    "type": "bool",
+    "default": true,
+    "hint": "按模型把描述转为英文标签、自然语言或改图指令。绘图描述将发送给 AstrBot 的聊天模型，可能产生额外调用费用。"
+  },
+  "converter_provider": {
+    "description": "AI 转换 · 模型提供商",
+    "type": "string",
+    "default": "",
+    "_special": "select_provider",
+    "hint": "留空跟随当前会话的聊天模型。也可指定已在 AstrBot 配置的聊天提供商 ID，不是梦羽 API Key。"
+  },
+  "enhancement_level": {
+    "description": "AI 转换 · 创意增强等级",
+    "type": "int",
+    "default": 2,
+    "slider": {"min": 0, "max": 3, "step": 1},
+    "hint": "0 不调用转换模型；1 忠实转换；2 智能补全细节；3 创意扩写场景与光影。"
+  },
+  "detect_tags": {
+    "description": "AI 转换 · 已写好英文标签时跳过转换",
+    "type": "bool",
+    "default": true,
+    "hint": "例如 1girl, solo, maid, smile。模型预设和本地清洗仍按各自开关处理。"
+  },
+  "convert_timeout": {
+    "description": "AI 转换 · 单次超时（秒）",
+    "type": "int",
+    "default": 30,
+    "slider": {"min": 1, "max": 180, "step": 1}
+  },
+  "convert_retries": {
+    "description": "AI 转换 · 失败重试次数",
+    "type": "int",
+    "default": 1,
+    "slider": {"min": 0, "max": 2, "step": 1},
+    "hint": "仅重试提示词转换，不重复提交付费绘图请求。"
+  },
+  "convert_cache": {
+    "description": "AI 转换 · 缓存转换结果",
+    "type": "bool",
+    "default": true,
+    "hint": "相同条件下可复用已转换的提示词，减少等待与模型调用。"
+  },
+  "auto_route": {
+    "description": "绘图策略 · 按描述自动选模型",
+    "type": "bool",
+    "default": true,
+    "hint": "未指定模型时根据画风和内容选择。关闭后可通过向导选择，或用 --m 直接指定。"
+  },
+  "anime_model": {
+    "description": "绘图策略 · 默认二次元模型",
+    "type": "int",
+    "default": 11,
+    "slider": {"min": 0, "max": 12, "step": 1},
+    "hint": "默认 11 Harem 1.75；常用 0 RealSkin Anima、3 NoobAI、8 Wainsfw v17。发送 /梦羽 模型 查看完整索引。"
+  },
+  "realistic_model": {
+    "description": "绘图策略 · 默认写实模型",
+    "type": "int",
+    "default": 13,
+    "slider": {"min": 13, "max": 14, "step": 1},
+    "hint": "13 Moss Image；14 Z-Image。"
+  },
+  "auto_aspect": {
+    "description": "绘图策略 · 识别头像和壁纸等画幅",
+    "type": "bool",
+    "default": true,
+    "hint": "按画面用途选择横竖比例，明确给出的 --ar 或 --size 优先。"
+  },
+  "auto_quality": {
+    "description": "绘图策略 · 按模型追加质量词",
+    "type": "bool",
+    "default": true
+  },
+  "auto_negative": {
+    "description": "绘图策略 · 按模型追加负面词",
+    "type": "bool",
+    "default": true,
+    "hint": "只控制插件的模型负面词预设。手动负面词可在下方设置，或通过 --neg 指定。"
+  },
+  "auto_style": {
+    "description": "绘图策略 · 按模型追加风格词",
+    "type": "bool",
+    "default": true,
+    "hint": "例如 Pixel 使用 pixel art，铅笔融合使用 pencil drawing、sketch 和 watercolor。"
+  },
+  "tag_validation": {
+    "description": "标签 · 词典校验模式",
+    "type": "string",
+    "default": "standard",
+    "options": ["standard", "strict", "loose"],
+    "labels": ["标准：保留合理的未知标签", "严格：仅保留已知标签及白名单", "宽松：基础清洗"],
+    "hint": "词典并不覆盖所有角色或模型触发词。严格模式下可用下方白名单保留自定义标签。"
+  },
+  "online_tag_check": {
+    "description": "标签 · 在线校验未知标签",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后会将待校验的标签发送到 Danbooru，可能增加等待时间。默认只用本地数据。"
+  },
+  "tag_dedup": {
+    "description": "标签 · 去重",
+    "type": "bool",
+    "default": true
+  },
+  "tag_normalize": {
+    "description": "标签 · 统一格式",
+    "type": "bool",
+    "default": true
+  },
+  "tag_conflicts": {
+    "description": "标签 · 检查明显冲突",
+    "type": "bool",
+    "default": true
+  },
+  "max_tags": {
+    "description": "标签 · 标签数量上限",
+    "type": "int",
+    "default": 50,
+    "slider": {"min": 5, "max": 100, "step": 1}
+  },
+  "tag_whitelist": {
+    "description": "标签 · 自定义白名单",
+    "type": "text",
+    "default": "",
+    "hint": "用英文逗号分隔需要保留的标签，如模型专属触发词。"
+  },
+  "use_characters": {
+    "description": "角色 · 启用角色词典",
+    "type": "bool",
+    "default": true,
+    "hint": "匹配角色名、别名及特征；用户指定的服装等要求优先。"
+  },
+  "custom_characters": {
+    "description": "角色 · 自定义词典（JSON）",
+    "type": "text",
+    "default": "",
+    "hint": "例如 {\"小岚\":{\"character_tag\":\"xiaolan\",\"aliases\":[\"岚酱\"],\"appearance_tags\":[\"blue eyes\"],\"signature_tags\":[],\"default_outfit_tags\":[\"white dress\"],\"preferred_model\":11}}。留空只用内置词典。"
+  },
   "default_negative_prompt": {
     "description": "默认负面提示词",
     "type": "string",
@@ -165,10 +353,63 @@
     "default": false,
     "hint": "开启后会在结果消息中附带本次使用的模型名称、分辨率、步数、CFG 与耗时。"
   },
-  "enable_llm_tool": {
-    "description": "允许大模型在对话中自动生图",
-    "type": "bool",
-    "default": true,
-    "hint": "开启后可在自然对话中直接让 AI 调用梦羽 AI Studio 生成图片。"
+  "custom_routes": {
+    "description": "高级 · 自定义选模规则（JSON）",
+    "type": "text",
+    "default": "",
+    "hint": "关键词映射到文生图模型索引，例如 {\"像素小人\":2,\"淡彩插画\":4}。留空使用内置规则。"
+  },
+  "custom_profiles": {
+    "description": "高级 · 自定义模型词组（JSON）",
+    "type": "text",
+    "default": "",
+    "hint": "以模型索引为键，分别设定质量词、风格词、负面词。例如 {\"11\":{\"quality\":[\"masterpiece\"],\"style\":[],\"negative\":[\"watermark\"]}}。留空使用内置预设。"
+  },
+  "template_danbooru": {
+    "description": "补充规则 · 二次元 Danbooru 标签",
+    "type": "text",
+    "default": "",
+    "hint": "以下各项附加在内置转换提示词之后，留空不追加。不要要求模型生成质量词、负面词或绘图参数。"
+  },
+  "template_pixel": {
+    "description": "补充规则 · 像素画标签",
+    "type": "text",
+    "default": ""
+  },
+  "template_pencil": {
+    "description": "补充规则 · 铅笔与水彩标签",
+    "type": "text",
+    "default": ""
+  },
+  "template_illustration": {
+    "description": "补充规则 · 唯美插画标签",
+    "type": "text",
+    "default": ""
+  },
+  "template_moss": {
+    "description": "补充规则 · Moss 写实描述",
+    "type": "text",
+    "default": ""
+  },
+  "template_natural_zh": {
+    "description": "补充规则 · Z-Image 中文描述",
+    "type": "text",
+    "default": ""
+  },
+  "template_edit": {
+    "description": "补充规则 · Qwen 改图指令",
+    "type": "text",
+    "default": ""
+  },
+  "template_video": {
+    "description": "补充规则 · 视频动态描述",
+    "type": "text",
+    "default": "",
+    "hint": "梦羽开发者接口暂不支持视频生成。"
+  },
+  "template_enhancement": {
+    "description": "补充规则 · 创意增强",
+    "type": "text",
+    "default": ""
   }
 }

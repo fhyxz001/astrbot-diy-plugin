@@ -9,7 +9,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, register
 
-from .linkage import MangaRouter, SEARCH, SWITCH
+from .linkage import MangaRouter, SEARCH, DOWNLOAD, COMIC, SWITCH
 from .contexts import ContextStore
 from .images import ImageBridge
 from .forum_bridge import ForumBridge
@@ -27,7 +27,7 @@ def command_word(text):
     return words[0].lower() if words else ''
 
 
-@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.3.0')
+@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.4.4')
 class Murasame(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -140,6 +140,9 @@ class Murasame(Star):
             target = self.active.get(editor)
             if target and editor != key:
                 target._pending_edits.pop(target._pending_key(event), None)
+                clear_guide = getattr(target, 'clear_guide', None)
+                if clear_guide:
+                    clear_guide(event)
 
     @filter.command('搜漫画', alias={'搜索漫画', '找漫画'})
     async def search_manga(self, event: AstrMessageEvent):
@@ -180,10 +183,38 @@ class Murasame(Star):
             async for result in self.active['weather'].on_bare_private_command(event):
                 yield result
             return
-        if word in COMMANDS and (text.startswith(('/', '!', '！')) or word not in {'搜漫画', '搜索漫画', '找漫画'}):
+        if (text.strip(' \t\r\n\u3000。.!！?？') == '梦羽'
+                and not text.startswith(('/', '!', '！'))
+                and self.active.get('mengyu') is not None):
+            event.stop_event()
+            self._focus(event, 'mengyu')
+            async for result in self.active['mengyu'].start_guide(event):
+                yield result
             return
+        editor_waiting = (
+            word == 'my'
+            and not text.startswith(('/', '!', '！'))
+            and any(
+                (t := self.active.get(k)) is not None
+                and (
+                    getattr(t, 'has_pending_guide', lambda e: False)(event)
+                    or t._pending_key(event) in t._pending_edits
+                )
+                for k in EDITORS
+            )
+        )
+        if word in COMMANDS and not editor_waiting and (text.startswith(('/', '!', '！')) or word not in {'搜漫画', '搜索漫画', '找漫画'}):
+            return
+        # An active 梦羽 creation wizard owns the following plain replies.
+        for key in EDITORS:
+            target = self.active.get(key)
+            has_guide = getattr(target, 'has_pending_guide', None) if target else None
+            if has_guide and has_guide(event):
+                async for result in target.handle_pending_edit_image(event):
+                    yield result
+                return
         if self.manga_router.options.get('enabled'):
-            match = SEARCH.fullmatch(text)
+            match = SEARCH.fullmatch(text) or DOWNLOAD.fullmatch(text) or COMIC.fullmatch(text)
             switch = text in SWITCH and self.manga_router.current(event) is not None
             if match or switch:
                 event.stop_event()
@@ -200,6 +231,29 @@ class Murasame(Star):
                 return
         owner = self.contexts.get(self._session(event), 'focus')
         rank = self.active.get('rank')
+        suread = self.active.get('suread')
+        if suread is not None and text and suread.reader.wants(text):
+            if getattr(event, 'is_private_chat', lambda: False)() and suread._allowed(event):
+                event.stop_event()
+                self._focus(event, 'suread')
+                yield event.plain_result(await suread._run(event, text))
+                return
+        if owner == 'suread' and suread is not None and text:
+            pending = suread.reader.pending_title(event)
+            choice = suread.reader.confirm_choice(text) if pending else ''
+            if choice:
+                event.stop_event()
+                suread.reader.clear_pending(event)
+                if choice == 'yes':
+                    reply = await self.manga_router.search(event, pending, first='azusa')
+                else:
+                    reply = '好的，继续看可回复「继续」或「下一话」。'
+                yield event.plain_result(reply)
+                return
+            if suread.reader.matches(text):
+                event.stop_event()
+                yield event.plain_result(await suread._run(event, text))
+                return
         if 'library' in self.active:
             from .modules.library.main import MANGA_TRIGGER_RE
             if MANGA_TRIGGER_RE.search(text):

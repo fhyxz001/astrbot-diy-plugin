@@ -6,7 +6,12 @@ from dataclasses import dataclass
 
 from astrbot.api import logger
 
-SEARCH = re.compile(r'^(?:请)?(?:帮我|给我)?(?:搜(?:索)?|找|查)(?:一下)?漫画[：: ]*(.+)$')
+SEARCH = re.compile(
+    r'^(?:请)?(?:帮我|给我)?(?:去|来)?\s*(?:搜(?:索)?(?!图)|找(?!图)|查(?:找)?(?!图))'
+    r'(?:一下)?(?:漫画)?\s*[：:]?\s*(.+)$')
+DOWNLOAD = re.compile(
+    r'^(?:请)?(?:帮我|给我)(?:去|来)?\s*(?:下载|下)(?:一下)?(?:漫画)?\s*[：:]?\s*(.+)$')
+COMIC = re.compile(r'^[/!！]?\s*漫画(?:\s+|[：:])\s*(.+)$')
 SWITCH = {'换源', '换个源', '下一个源', '换个来源'}
 LABEL = {'azusa': '梓喵 Azusa', 'copy': '拷贝漫画', 'pan': '盘搜'}
 TTL = 600
@@ -159,7 +164,8 @@ class MangaRouter:
             return '\n'.join(lines + ['本次没有可转存至 115 的资源。'])
         return '\n'.join(lines + [f'仅展示链接。需要转存请发送 /盘搜 {query}'])
 
-    async def search(self, event, keyword='', preference='auto', *, tool=False, switch=False):
+    async def search(self, event, keyword='', preference='auto', *, tool=False,
+                     switch=False, first=None):
         if not self.options.get('enabled'):
             return '请先在「智能联动」中开启私聊漫画联动。'
         if not event.is_private_chat():
@@ -179,6 +185,8 @@ class MangaRouter:
             if not query or len(query) > 120 or '\n' in query:
                 return '用法：/搜漫画 书名（单行，最多 120 字）'
             serial = preference == 'serial' or (preference == 'auto' and self.options.get('copy_first'))
+            if first in ('azusa', 'copy'):
+                serial = first == 'copy'
             order = ('copy', 'azusa') if serial else ('azusa', 'copy')
             if self.options.get('pan_fallback'):
                 order += ('pan',)

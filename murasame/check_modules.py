@@ -70,6 +70,38 @@ async def check_routes(bot):
         target._pending_edits[target._pending_key(Event(''))] = object()
     bot._focus(Event(''), 'mengyu')
     assert not bot.active['gpt']._pending_edits and bot.active['mengyu']._pending_edits
+    mengyu = bot.active['mengyu']
+    reset = Event('')
+    guide_key = mengyu._pending_key(reset)
+    mengyu._guides[guide_key] = object()
+    bot._focus(reset, 'mengyu')
+    assert guide_key in mengyu._guides
+    bot._focus(reset, 'gpt')
+    assert guide_key not in mengyu._guides
+
+    async def guide_reply(event):
+        event.stop_event()
+        yield 'guide-reply'
+
+    guide_event = Event('1')
+    with patch.object(mengyu, 'has_pending_guide', return_value=True), \
+            patch.object(mengyu, 'handle_pending_edit_image', guide_reply):
+        assert [r async for r in bot.route_message(guide_event)] == ['guide-reply']
+        assert guide_event.stopped
+
+    async def guide_start(event):
+        yield 'guide-start'
+
+    bare = Event('梦羽')
+    with patch.object(mengyu, 'start_guide', guide_start):
+        assert [r async for r in bot.route_message(bare)] == ['guide-start']
+        assert bare.stopped
+
+    my_prompt = Event('my favorite cat')
+    with patch.object(mengyu, 'has_pending_guide', return_value=True), \
+            patch.object(mengyu, 'handle_pending_edit_image', guide_reply):
+        assert [r async for r in bot.route_message(my_prompt)] == ['guide-reply']
+        assert my_prompt.stopped
     group = Event('')
     group.unified_msg_origin = 'weixin:GroupMessage:fixture'
     a = rank._state_key(group)
@@ -143,6 +175,58 @@ async def check_contexts(bot):
     print('Packaged context isolation, numeric dispatch, bridge binding and opt-in uploads OK')
 
 
+async def check_suread(bot):
+    sure = bot.active['suread']
+    assert sure.reader is not None and sure.client is not None
+    assert sure.config['preview_pages'] == 10
+    event = Event('/漫画阅读 帮助')
+    event.is_private_chat = lambda: True
+    out = [r async for r in bot.suread_read_manga(event)]
+    assert out and '用法' in out[0] and event.stopped, out
+    assert bot.contexts.get(bot._session(event), 'focus') == 'suread'
+    follow = Event('继续')
+    follow.is_private_chat = lambda: True
+    bot._focus(follow, 'suread')
+    with patch.object(sure.reader, 'handle', AsyncMock(return_value='继续阅读测试')):
+        routed = [r async for r in bot.route_message(follow)]
+    assert routed == ['继续阅读测试'] and follow.stopped, routed
+    want = Event('我要看 测试')
+    want.is_private_chat = lambda: True
+    with patch.object(sure.reader, 'handle', AsyncMock(return_value='自然触发阅读')):
+        routed = [r async for r in bot.route_message(want)]
+    assert routed == ['自然触发阅读'] and want.stopped, routed
+    assert bot.contexts.get(bot._session(want), 'focus') == 'suread'
+    plain = Event('漫画 测试')
+    plain.is_private_chat = lambda: True
+    with patch.object(sure.reader, 'handle', AsyncMock(return_value='不应触发')) as handle:
+        routed = [r async for r in bot.route_message(plain)]
+    assert not routed and not plain.stopped, routed
+    handle.assert_not_awaited()
+    confirm = Event('要')
+    confirm.is_private_chat = lambda: True
+    bot._focus(confirm, 'suread')
+    with patch.object(sure.reader, 'pending_title', return_value='测试漫画'), \
+            patch.object(sure.reader, 'clear_pending') as clear, \
+            patch.object(bot.manga_router, 'search', AsyncMock(return_value='搜索下载结果')) as search:
+        routed = [r async for r in bot.route_message(confirm)]
+    assert routed == ['搜索下载结果'] and confirm.stopped, routed
+    assert search.await_count == 1
+    args, kwargs = search.call_args
+    assert args[0] is confirm and args[1] == '测试漫画' and kwargs.get('first') == 'azusa'
+    clear.assert_called_once()
+    negative = Event('不用')
+    negative.is_private_chat = lambda: True
+    bot._focus(negative, 'suread')
+    with patch.object(sure.reader, 'pending_title', return_value='测试漫画'), \
+            patch.object(sure.reader, 'clear_pending') as clear, \
+            patch.object(bot.manga_router, 'search', AsyncMock()) as search:
+        routed = [r async for r in bot.route_message(negative)]
+    assert routed and '继续' in routed[0] and negative.stopped, routed
+    search.assert_not_awaited()
+    clear.assert_called_once()
+    print('Packaged Suwayomi command registration, focus and reader follow-up OK')
+
+
 async def run(root):
     archive = Path(__file__).resolve().parents[1] / 'dist' / '丛雨工具箱.zip'
     sys.path.insert(0, str(archive))
@@ -162,15 +246,16 @@ async def run(root):
     bot = Murasame(MagicMock(), settings)
     try:
         await bot.initialize()
-        assert set(bot.active) == set(MODULES) and len(bot.active) == 13, bot.failed
+        assert set(bot.active) == set(MODULES) and len(bot.active) == 14, bot.failed
         for instance in bot.active.values():
             assert instance.context is bot.context and instance.logger
         await check_routes(bot)
         await check_contexts(bot)
+        await check_suread(bot)
     finally:
         await bot.terminate()
     assert not bot.active
-    print('13 packaged modules: import, initialize and terminate OK')
+    print('14 packaged modules: import, initialize and terminate OK')
 
 
 if __name__ == '__main__':

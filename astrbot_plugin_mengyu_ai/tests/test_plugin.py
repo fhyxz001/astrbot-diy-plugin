@@ -113,7 +113,8 @@ from astrbot.api.message_components import Image as StubImage, Plain as StubPlai
 from core.client import GeneratedImage  # noqa: E402
 from core.errors import ApiError  # noqa: E402
 from main import MengyuAiPlugin  # noqa: E402
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
 
 PNG_BYTES = (
     b"\x89PNG\r\n\x1a\n"
@@ -264,6 +265,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
             "merge_multi_images": True,
             "show_generation_info": True,
             "enable_llm_tool": True,
+            "enable_conversion": False,
         }
         # 构造插件时避免 httpx 读取本机异常代理环境变量
         orig_build = MengyuAiPlugin._build_client
@@ -274,7 +276,8 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         self.fake: FakeClient = self.plugin.client  # type: ignore[assignment]
 
     async def test_model_presets(self) -> None:
-        tags = {2: 'pixel art', 3: 'masterpiece, best quality, newest, absurdres',
+        tags = {**{i: 'masterpiece, best quality' for i in (0, 1, 5, 6, 7, 11, 12)},
+                2: 'pixel art', 3: 'masterpiece, best quality, newest, absurdres',
                 4: 'pencil drawing, sketch, watercolor'}
         for idx, cfg in enumerate([5, 4.5, 6, 5.5, 5, 5.5, 5.5, 4.5, 5, 5, 5, 5.5, 5.5, 5, 7]):
             with self.subTest(idx=idx):
@@ -324,7 +327,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
             await _collect(self.plugin.handle_pending_edit_image(FakeEvent(text)))
         call = self.fake.calls[-1]
         self.assertEqual((call['prompt'], call['cfg'], call['steps'], call['height']),
-                         ('cat', 4, 30, 1216))
+                         ('masterpiece, best quality, cat', 4, 30, 1216))
 
     async def test_edit_with_reply_url_and_continue_edit(self) -> None:
         reply_img = StubImage(url="https://example.com/origin.jpg")
@@ -396,7 +399,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Qwen Image Edit2511版", res_models[0][1])
 
     async def test_creation_wizard_anime_with_prompt(self) -> None:
-        res0 = await _collect(self.plugin.generate_image(FakeEvent("/梦羽 一只猫")))
+        res0 = await _collect(self.plugin.generate_image(FakeEvent("/梦羽 向导 一只猫")))
         self.assertIn("二次元/插画系", res0[0][1])
         self.assertEqual(len(self.fake.calls), 0)
 
@@ -416,7 +419,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         res3 = await _collect(
             self.plugin.handle_pending_edit_image(FakeEvent("11"))
         )
-        self.assertEqual(self.fake.calls[-1]["prompt"], "一只猫")
+        self.assertEqual(self.fake.calls[-1]["prompt"], "masterpiece, best quality, 一只猫")
         self.assertEqual(self.fake.calls[-1]["model_index"], 11)
         self.assertEqual(res3[-1][0], "chain")
 
@@ -444,7 +447,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
     async def test_wizard_edit_with_attached_image(self) -> None:
         reply_img = StubImage(url="https://example.com/origin.jpg")
         ev = FakeEvent(
-            "/梦羽 把背景换成夜景",
+            "/梦羽 向导 把背景换成夜景",
             components=[StubReply([reply_img])],
         )
         res0 = await _collect(self.plugin.generate_image(ev))
@@ -480,16 +483,179 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("开发者 API", res_video[0][1])
         self.assertEqual(len(self.fake.calls), 0)
 
+    async def test_wizard_subcommand_without_prompt_opens_guide(self) -> None:
+        res = await _collect(self.plugin.generate_image(FakeEvent("/梦羽 向导")))
+        self.assertIn("二次元/插画系", res[0][1])
+        self.assertEqual(len(self.fake.calls), 0)
+
     async def test_llm_tool_without_model_starts_guide(self) -> None:
+        self.config['auto_route'] = False
         res = await _collect(
             self.plugin.llm_generate_image(FakeEvent("用梦羽画一只猫"), "一只猫")
         )
         self.assertIn("梦羽创作向导", res[0][1])
         self.assertEqual(len(self.fake.calls), 0)
 
+    def enable_ai(self):
+        self.config.update(enable_conversion=True, cooldown_seconds=0, convert_retries=0)
+        self.context.get_current_chat_provider_id = AsyncMock(return_value='test-provider')
+        self.context.llm_generate = AsyncMock(return_value=SimpleNamespace(
+            completion_text='maid, 1girl, solo, standing, maid, best quality, bad anatomy'))
+
+    async def test_one_shot_tool_and_edit(self):
+        self.enable_ai()
+        self.config['persona_character'] = '丛雨'
+        event = FakeEvent('画一张你穿女仆装的电脑壁纸')
+        result = await _collect(self.plugin.llm_generate_image(event, event.message_str, count=2))
+        self.assertEqual(result[0][0], 'chain')
+        self.assertEqual(len(self.fake.calls), 2)
+        self.context.llm_generate.assert_awaited_once()
+        call = self.fake.calls[0]
+        self.assertEqual((call['model_index'], call['width'], call['height']), (11, 1344, 768))
+        self.assertIn('murasame (senren)', call['prompt'])
+        self.assertEqual(call['prompt'].count('best quality'), 1)
+        self.assertNotIn('bad anatomy', call['prompt'])
+        self.assertIn('bad anatomy', call['negative_prompt'])
+        await _collect(self.plugin.llm_generate_image(event, event.message_str, count=2))
+        self.assertEqual(len(self.fake.calls), 2)
+        self.context.llm_generate.return_value.completion_text = '把背景换成咖啡馆，其余不变。'
+        await _collect(self.plugin.llm_generate_image(FakeEvent('换背景'), '把背景换成咖啡馆', action='edit'))
+        self.assertEqual(self.fake.calls[-1]['image_source'], self.fake.return_url)
+        self.assertEqual(self.fake.calls[-1]['model_index'], 15)
+        self.assertIn('丛雨', self.plugin._previous(self.plugin._pending_key(event)).scene)
+
+    async def test_preview_memory_and_replay(self):
+        self.enable_ai()
+        async def command(text, sender='u1'):
+            return await _collect(self.plugin.generate_image(FakeEvent('/梦羽 ' + text, sender_id=sender)))
+        result = await command('转换 女仆 --level 1 --neg "blur"')
+        self.assertIn('提示词预览', result[0][1])
+        self.assertFalse(self.fake.calls)
+        self.assertFalse(await _collect(self.plugin.handle_pending_edit_image(FakeEvent('生成', sender_id='u2'))))
+        await _collect(self.plugin.handle_pending_edit_image(FakeEvent('扩写')))
+        self.assertEqual(self.context.llm_generate.await_count, 2)
+        await _collect(self.plugin.handle_pending_edit_image(FakeEvent('生成')))
+        self.assertEqual(self.fake.calls[0]['negative_prompt'], 'blur')
+        self.assertIn('暂无', (await command('原文', 'u2'))[0][1])
+        self.assertEqual((await command('原文'))[0][1], '女仆')
+        await command('复现')
+        self.assertEqual(self.fake.calls[-1]['seed'], 777)
+        await command('重画')
+        self.assertEqual(self.fake.calls[-1]['seed'], -1)
+        self.assertEqual(self.context.llm_generate.await_count, 2)
+        await command('换模型 4')
+        self.assertEqual(self.fake.calls[-1]['model_index'], 4)
+        self.assertIn('pencil drawing', self.fake.calls[-1]['prompt'])
+        await command('清除')
+        self.assertIn('暂无', (await command('参数'))[0][1])
+
+    async def test_conversion_failure_and_raw(self):
+        self.config.update(enable_conversion=True)
+        result = await _collect(self.plugin.generate_image(FakeEvent('/梦羽 小猫')))
+        self.assertIn('失败', result[0][1])
+        self.assertFalse(self.fake.calls)
+        await _collect(self.plugin.generate_image(FakeEvent('/梦羽 小猫 --raw')))
+        self.assertIn('小猫', self.fake.calls[0]['prompt'])
+
+    async def test_confirm_before_charge(self):
+        self.enable_ai()
+        self.config['confirm_generation'] = True
+        await _collect(self.plugin.generate_image(FakeEvent('/梦羽 小猫 --m 3')))
+        self.assertFalse(self.fake.calls)
+        await _collect(self.plugin.handle_pending_edit_image(FakeEvent('生成')))
+        self.assertEqual(len(self.fake.calls), 1)
+        self.context.llm_generate.assert_awaited_once()
+
+    async def test_edit_commands_reject_non_edit_model(self):
+        ev = FakeEvent(
+            '/梦羽改图 把背景换成夜景 --m 11',
+            components=[StubImage(url='https://example.com/a.jpg')],
+        )
+        res = await _collect(self.plugin.edit_image(ev))
+        self.assertIn('Qwen Image Edit', res[0][1])
+        self.assertFalse(self.fake.calls)
+
+        ev2 = FakeEvent(
+            '把背景换成夜景', components=[StubImage(url='https://example.com/a.jpg')]
+        )
+        res2 = await _collect(
+            self.plugin.llm_generate_image(ev2, '把背景换成夜景', model_index=11)
+        )
+        self.assertIn('不支持图片输入', res2[0][1])
+        self.assertFalse(self.fake.calls)
+
+        # 显式选择 15 仍可正常改图
+        ev3 = FakeEvent(
+            '/梦羽改图 把背景换成夜景 --m 15',
+            components=[StubImage(url='https://example.com/a.jpg')],
+        )
+        await _collect(self.plugin.edit_image(ev3))
+        self.assertEqual(self.fake.calls[-1]['model_index'], 15)
+        self.assertEqual(self.fake.calls[-1]['image_source'], 'https://example.com/a.jpg')
+
+    async def test_tool_tolerates_null_and_string_numbers(self):
+        ev = FakeEvent('生成一张写实风格的小猫')
+        res = await _collect(self.plugin.llm_generate_image(
+            ev, '写实风格的小猫', model_index='11', width='1024', height=None,
+            steps=None, cfg=None, negative_prompt='  ', seed=None,
+            enhancement=None, count=None, action=None, style=None, aspect_ratio=None,
+        ))
+        self.assertEqual(res[0][0], 'chain')
+        call = self.fake.calls[-1]
+        self.assertEqual(call['model_index'], 11)
+        self.assertEqual((call['width'], call['height']), (1024, 1216))
+        self.assertIn('low quality', call['negative_prompt'])
+
+    async def test_preview_reply_accepts_punctuation(self):
+        self.enable_ai()
+        await _collect(self.plugin.generate_image(FakeEvent('/梦羽 转换 一只猫')))
+        self.assertFalse(self.fake.calls)
+        ev = FakeEvent('生成。')
+        self.assertTrue(self.plugin.has_pending_guide(ev))
+        await _collect(self.plugin.handle_pending_edit_image(ev))
+        self.assertTrue(ev.stopped)
+        self.assertEqual(len(self.fake.calls), 1)
+
+    async def test_empty_generation_restores_cooldown(self):
+        async def empty(*args, **kwargs):
+            self.fake.calls.append({"empty": True})
+            return []
+
+        self.fake.generate = empty
+        res = await _collect(self.plugin.generate_image(FakeEvent('/梦羽 小猫')))
+        self.assertIn('没有返回图片', res[0][1])
+        res2 = await _collect(self.plugin.generate_image(FakeEvent('/梦羽 小狗')))
+        self.assertIn('没有返回图片', res2[0][1])
+        self.assertEqual(len(self.fake.calls), 2)
+
+    async def test_tool_preview_detects_edit_and_uses_previous(self):
+        self.enable_ai()
+        await _collect(self.plugin.llm_generate_image(FakeEvent('画一只猫'), '一只猫'))
+        self.assertEqual(self.fake.calls[-1]['model_index'], 11)
+        made = len(self.fake.calls)
+        ev = FakeEvent('只预览把背景换成夜景')
+        res = await _collect(
+            self.plugin.llm_generate_image(ev, '把背景换成夜景', action='preview')
+        )
+        self.assertIn('提示词预览', res[0][1])
+        self.assertEqual(len(self.fake.calls), made)
+        draft = self.plugin._previews.get(self.plugin._pending_key(ev))
+        self.assertIsNotNone(draft)
+        self.assertEqual(
+            (draft.model, draft.source),
+            (15, 'https://cdn.example.com/generated.png'),
+        )
+        await _collect(self.plugin.handle_pending_edit_image(FakeEvent('生成')))
+        self.assertEqual(
+            (self.fake.calls[-1]['model_index'], self.fake.calls[-1]['image_source']),
+            (15, 'https://cdn.example.com/generated.png'),
+        )
+
     async def test_wizard_log_scenario_survives_stop_event(self) -> None:
-        # 复现日志：梦羽 -> 1 -> 3 -> 1girl，全消息监听器会先 stop_event()
+        # 复现日志：梦羽 -> 1(二次元) -> 1(生图) -> 3(NoobAI) -> 1girl，全消息监听器会先 stop_event()
         await _collect(self.plugin.handle_pending_edit_image(FakeEvent("梦羽")))
+        res_op = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("1")))
+        self.assertIn("1. 生图", res_op[0][1])
         await _collect(self.plugin.handle_pending_edit_image(FakeEvent("1")))
         await _collect(self.plugin.handle_pending_edit_image(FakeEvent("3")))
         ev = FakeEvent("1girl")
@@ -506,6 +672,103 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             any("正在使用 [3]" in text for text in _sent_texts(self.context))
         )
+
+    async def test_wizard_numeric_realistic_category_and_english_my_prompt(self) -> None:
+        await _collect(self.plugin.generate_image(FakeEvent("/梦羽")))
+        res_op = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("2")))
+        self.assertIn("写实/通用系", res_op[0][1])
+        self.assertIn("1. 生图", res_op[0][1])
+        res_model = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("1")))
+        self.assertIn("Moss Image", res_model[0][1])
+        res_prompt = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("13")))
+        self.assertIn("请发送提示词", res_prompt[0][1])
+        res_img = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("my cat on sofa")))
+        self.assertEqual(res_img[-1][0], "chain")
+        self.assertEqual(self.fake.calls[-1]["model_index"], 13)
+        self.assertEqual(self.fake.calls[-1]["prompt"], "my cat on sofa")
+
+    async def test_wizard_edit_inline_url_and_bare_url_followup(self) -> None:
+        await _collect(self.plugin.generate_image(FakeEvent("/梦羽")))
+        await _collect(self.plugin.handle_pending_edit_image(FakeEvent("1")))
+        await _collect(self.plugin.handle_pending_edit_image(FakeEvent("2")))
+        res1 = await _collect(
+            self.plugin.handle_pending_edit_image(FakeEvent("https://example.com/a.jpg"))
+        )
+        self.assertIn("已收到图片链接", res1[0][1])
+        self.assertFalse(self.fake.calls)
+        res2 = await _collect(
+            self.plugin.handle_pending_edit_image(FakeEvent("把背景换成夜景"))
+        )
+        self.assertEqual(res2[-1][0], "chain")
+        self.assertEqual(self.fake.calls[-1]["image_source"], "https://example.com/a.jpg")
+        self.assertEqual(self.fake.calls[-1]["prompt"], "把背景换成夜景")
+
+        self.plugin._cooldowns.clear()
+        await _collect(self.plugin.generate_image(FakeEvent("/梦羽")))
+        await _collect(self.plugin.handle_pending_edit_image(FakeEvent("2")))
+        await _collect(self.plugin.handle_pending_edit_image(FakeEvent("2")))
+        res3 = await _collect(
+            self.plugin.handle_pending_edit_image(FakeEvent("换成雨天 https://example.com/b.jpg"))
+        )
+        self.assertEqual(res3[-1][0], "chain")
+        self.assertEqual(self.fake.calls[-1]["image_source"], "https://example.com/b.jpg")
+        self.assertEqual(self.fake.calls[-1]["prompt"], "换成雨天")
+
+    async def test_wizard_preserves_initial_inline_options(self) -> None:
+        await _collect(self.plugin.generate_image(FakeEvent("/梦羽 向导 --ar 16:9")))
+        await _collect(self.plugin.handle_pending_edit_image(FakeEvent("写实")))
+        await _collect(self.plugin.handle_pending_edit_image(FakeEvent("生图")))
+        await _collect(self.plugin.handle_pending_edit_image(FakeEvent("14")))
+        await _collect(self.plugin.handle_pending_edit_image(FakeEvent("夕阳海滩")))
+        call = self.fake.calls[-1]
+        self.assertEqual((call["model_index"], call["width"], call["height"]), (14, 1280, 720))
+
+    async def test_last_image_ttl_and_inline_img_ssrf_guard(self) -> None:
+        self.config["cooldown_seconds"] = 0
+        self.config["enable_memory"] = False
+        await _collect(self.plugin.generate_image(FakeEvent("/梦羽 猫 --m 11")))
+        res_edit = await _collect(
+            self.plugin.llm_generate_image(FakeEvent("把背景换成雪地"), "把背景换成雪地")
+        )
+        self.assertEqual(res_edit[-1][0], "chain")
+        self.assertEqual(self.fake.calls[-1]["image_source"], self.fake.return_url)
+
+        key = self.plugin._pending_key(FakeEvent(""))
+        # 即使开启记忆且历史未过期，last_image_ttl 过期后也不再用旧图链改图
+        self.config["enable_memory"] = True
+        await _collect(self.plugin.generate_image(FakeEvent("/梦羽 猫 --m 11")))
+        self.assertIsNotNone(self.plugin._previous(key))
+        self.plugin._last_generated[key].expires_at = 0
+        res_expired = await _collect(
+            self.plugin.llm_generate_image(FakeEvent("把背景换成雪地"), "把背景换成雪地", action="edit")
+        )
+        self.assertIn("发送要编辑的图片", res_expired[0][1])
+
+        res_url = await _collect(
+            self.plugin.llm_generate_image(
+                FakeEvent("把衣服换成红色 https://example.com/input.jpg"),
+                "把衣服换成红色",
+                action="edit",
+            )
+        )
+        self.assertEqual(res_url[-1][0], "chain")
+        self.assertEqual(self.fake.calls[-1]["image_source"], "https://example.com/input.jpg")
+
+        res_ssrf = await _collect(
+            self.plugin.edit_image(FakeEvent("/梦羽改图 修图 --img http://127.0.0.1:8080/secret.png"))
+        )
+        self.assertIn("公网", res_ssrf[0][1])
+
+    async def test_preview_expand_failure_preserves_draft(self) -> None:
+        self.enable_ai()
+        await _collect(self.plugin.generate_image(FakeEvent("/梦羽 转换 小猫")))
+        self.context.llm_generate.side_effect = RuntimeError("fail")
+        res_fail = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("扩写")))
+        self.assertIn("失败", res_fail[0][1])
+        self.context.llm_generate.side_effect = None
+        res_ok = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("生成")))
+        self.assertEqual(res_ok[-1][0], "chain")
+        self.assertEqual(len(self.fake.calls), 1)
 
     async def test_split_delivery_when_merge_disabled(self) -> None:
         self.config["merge_multi_images"] = False

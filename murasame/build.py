@@ -15,6 +15,7 @@ SOURCES = {
     'sharemoe': ('搜图 · ShareMoe', 'sharemoe_search'),
     'library': ('本地漫画库', 'mangalib'),
     'copy': ('拷贝漫画', 'copymanga'),
+    'suread': ('Suwayomi 漫画阅读', 'suwayomi_reader'),
     'azusa': ('梓喵 PT', 'azusa_plugin'),
     'pan': ('盘搜与 115', 'pansou115'),
     'gofile': ('GoFile 下载', 'gofile'),
@@ -65,7 +66,7 @@ def wrapper(key, method, decorator, folder, tree):
         if (self.contexts.get(self._session(event), 'focus') and
                 not (event.get_message_str() or '').strip().lstrip('/!！').startswith('关注作者')):
             return'''
-    if not is_tool and decorator.startswith(('filter.command(', 'cp.command(', 'filter.regex(')) and key in {'library', 'copy', 'azusa', 'gpt', 'mengyu', 'pan', 'nga', 'sharemoe'}:
+    if not is_tool and decorator.startswith(('filter.command(', 'cp.command(', 'filter.regex(')) and key in {'library', 'copy', 'suread', 'azusa', 'gpt', 'mengyu', 'pan', 'nga', 'sharemoe'}:
         guard += f'\n        self._focus(event, {key!r})'
     body = (f'async for result in {call}:\n            yield result' if generator
             else f'return await {call}')
@@ -160,6 +161,11 @@ def build(dist):
                 modules[key] = (label, cls)
                 handlers.append(methods)
             files[prefix + rel.as_posix()] = text
+        if key == 'mengyu':
+            # Only ship the bundled dictionaries, not runtime caches or user files.
+            for name in ('characters.json', 'danbooru.json'):
+                rel = 'resources/' + name
+                files[prefix + rel] = (folder / rel).read_bytes()
         if (folder / 'LICENSE').exists():
             files[prefix + 'LICENSE'] = (folder / 'LICENSE').read_text('utf-8')
     assert modules.keys() == SOURCES.keys()

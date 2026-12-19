@@ -1,8 +1,8 @@
 name: astrbot_plugin_mengyu_ai
 display_name: 梦羽 AI Studio 生图与改图
-desc: 通过梦羽 AI Studio（sd.exacg.cc）API 进行文生图与 Qwen Image Edit 改图，支持方向/操作创作向导、模型选择及宽高/步数/CFG/种子/负面提示词等参数控制
-short_desc: 梦羽 AI Studio 文生图与改图
-version: 0.2.1
+desc: 复用 AstrBot 聊天模型，将自然语言转为 Danbooru 标签或绘图指令。支持自动选模、角色词典、提示词预览、连续绘图和 Qwen 改图，也可使用向导手动调整参数。
+short_desc: 梦羽 AI Studio 自然语言绘图与改图
+version: 0.3.1
 author: DIY
 repo: https://github.com/fhyxz001/astrbot-diy-plugin
 astrbot_version: ">=4.13,<5"

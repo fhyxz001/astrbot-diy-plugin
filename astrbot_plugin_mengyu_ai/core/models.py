@@ -342,17 +342,18 @@ def parse_category_choice(text: object) -> str | None:
     return None
 
 
-def parse_operation_choice(text: object) -> str | None:
+def parse_operation_choice(text: object, *, allow_index: bool = True) -> str | None:
     """解析操作选择：生图 / 改图 / 出视频。"""
     normalized = _normalize_choice(text)
     if not normalized:
         return None
-    if normalized in {"1", "一", "①"}:
-        return OPERATION_IMAGE
-    if normalized in {"2", "二", "②"}:
-        return OPERATION_EDIT
-    if normalized in {"3", "三", "③"}:
-        return OPERATION_VIDEO
+    if allow_index:
+        if normalized in {"1", "一", "①"}:
+            return OPERATION_IMAGE
+        if normalized in {"2", "二", "②"}:
+            return OPERATION_EDIT
+        if normalized in {"3", "三", "③"}:
+            return OPERATION_VIDEO
     if any(word in normalized for word in ("视频", "video")):
         return OPERATION_VIDEO
     if any(word in normalized for word in ("改图", "编辑", "修图", "修改", "edit")):

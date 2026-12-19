@@ -24,6 +24,7 @@ from core.models import (  # noqa: E402
     recommended_model_index,
     resolve_model_index,
 )
+from core.source_size import fit_size  # noqa: E402
 from core.utils import (  # noqa: E402
     build_generate_endpoint,
     extract_first_http_url,
@@ -70,6 +71,8 @@ class UtilsAndModelsTest(unittest.TestCase):
         self.assertTrue(starts_with_command("/梦羽 一只猫"))
         self.assertTrue(starts_with_command("my 一只猫"))
         self.assertEqual(extract_prompt("/梦羽 「一只猫」"), "一只猫")
+        self.assertEqual(extract_prompt('/梦羽 "cat" --neg "dog"'), '"cat" --neg "dog"')
+        self.assertEqual(extract_prompt("/梦羽 「A」和「B」"), "「A」和「B」")
         self.assertTrue(is_cancel_edit("取消！"))
         self.assertTrue(is_use_last_image("用上一张"))
 
@@ -100,6 +103,9 @@ class UtilsAndModelsTest(unittest.TestCase):
         self.assertEqual(parse_operation_choice("生图"), OPERATION_IMAGE)
         self.assertEqual(parse_operation_choice("改图"), OPERATION_EDIT)
         self.assertEqual(parse_operation_choice("出视频"), OPERATION_VIDEO)
+        self.assertIsNone(parse_operation_choice("1", allow_index=False))
+        self.assertIsNone(parse_operation_choice("2", allow_index=False))
+        self.assertEqual(parse_operation_choice("二次元 生图", allow_index=False), OPERATION_IMAGE)
 
         anime = model_candidates(CATEGORY_ANIME, OPERATION_IMAGE)
         self.assertEqual([spec.index for spec in anime], list(range(13)))
@@ -138,6 +144,26 @@ class UtilsAndModelsTest(unittest.TestCase):
         self.assertEqual(parsed.width, 1152)
         self.assertEqual(parsed.height, 768)
         self.assertEqual(parsed.invalid_model, "unknown_model")
+
+    def test_parse_inline_level_and_raw(self) -> None:
+        parsed = parse_inline_options("猫娘 --level 2 --m 14")
+        self.assertEqual((parsed.prompt, parsed.level, parsed.model_index), ("猫娘", 2, 14))
+        parsed = parse_inline_options("猫娘 --level 9")
+        self.assertEqual((parsed.prompt, parsed.level), ("猫娘", 3))
+        parsed = parse_inline_options("猫娘 --level=-5")
+        self.assertEqual((parsed.prompt, parsed.level), ("猫娘", 0))
+        parsed = parse_inline_options("--raw 猫娘")
+        self.assertEqual((parsed.prompt, parsed.level), ("猫娘", 0))
+        self.assertEqual(parse_inline_options("猫娘 --raw --level 1").level, 1)
+        self.assertEqual(parse_inline_options("猫娘 --level 1 --raw").level, 0)
+        self.assertEqual(parse_inline_options("猫娘 --RAW").level, 0)
+        self.assertEqual(parse_inline_options("猫娘 --LEVEL 2").level, 2)
+
+    def test_fit_size_rejects_zero_dimension(self) -> None:
+        with self.assertRaises(ValueError):
+            fit_size(0, 100)
+        with self.assertRaises(ValueError):
+            fit_size(100, 0)
 
     def test_extract_first_http_url_and_sniff(self) -> None:
         url, rest = extract_first_http_url("请查看 https://example.com/test.png。")

@@ -36,7 +36,7 @@ from .utils import (
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "AstrBot-MengyuAI-Plugin/0.2.0"
+USER_AGENT = "AstrBot-MengyuAI-Plugin/0.3.1"
 
 
 @dataclass(frozen=True)
@@ -74,20 +74,38 @@ class MengyuApiClient:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
         timeout_config = httpx.Timeout(self.timeout, connect=10.0)
-        self._http = httpx.AsyncClient(
-            headers=headers,
-            timeout=timeout_config,
-            follow_redirects=True,
-            transport=transport,
-            trust_env=use_trust_env,
-        )
-        # 下载图片使用独立客户端，避免把 API Key 泄露给第三方图床或 CDN。
-        self._download_http = httpx.AsyncClient(
-            timeout=httpx.Timeout(min(self.timeout, 60.0), connect=10.0),
-            follow_redirects=True,
-            transport=transport,
-            trust_env=use_trust_env,
-        )
+        download_timeout = httpx.Timeout(min(self.timeout, 60.0), connect=10.0)
+        try:
+            self._http = httpx.AsyncClient(
+                headers=headers,
+                timeout=timeout_config,
+                follow_redirects=True,
+                transport=transport,
+                trust_env=use_trust_env,
+            )
+            # 下载图片使用独立客户端，避免把 API Key 泄露给第三方图床或 CDN。
+            self._download_http = httpx.AsyncClient(
+                timeout=download_timeout,
+                follow_redirects=True,
+                transport=transport,
+                trust_env=use_trust_env,
+            )
+        except (httpx.InvalidURL, ValueError):
+            # 部分环境的 NO_PROXY 含 httpx 无法解析的条目（如 [::1]），
+            # 会让构造客户端直接抛异常。退回忽略环境代理，保证插件能启动。
+            self._http = httpx.AsyncClient(
+                headers=headers,
+                timeout=timeout_config,
+                follow_redirects=True,
+                transport=transport,
+                trust_env=False,
+            )
+            self._download_http = httpx.AsyncClient(
+                timeout=download_timeout,
+                follow_redirects=True,
+                transport=transport,
+                trust_env=False,
+            )
 
     @property
     def configured(self) -> bool:
@@ -170,7 +188,7 @@ class MengyuApiClient:
         safe_height = clamp_int(height, MIN_DIM, MAX_DIM)
         safe_steps = clamp_int(steps, MIN_STEPS, MAX_STEPS)
         safe_cfg = round(clamp_float(cfg, MIN_CFG, MAX_CFG), 2)
-        safe_seed = -1 if int(seed) < 0 else int(seed)
+        safe_seed = -1 if seed is None or int(seed) < 0 else int(seed)
 
         payload: dict[str, Any] = {
             "prompt": clean_prompt,

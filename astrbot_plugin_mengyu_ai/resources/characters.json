@@ -1,0 +1,42 @@
+{
+  "丛雨": {
+    "aliases": ["叢雨", "丛雨大人", "丛雨酱", "ムラサメ", "murasame (senren banka)"],
+    "series": "千恋＊万花", "character_tag": "murasame (senren)", "copyright_tag": "senren banka",
+    "appearance_tags": ["green hair", "very long hair", "red eyes"],
+    "signature_tags": ["two side up"], "default_outfit_tags": ["kimono"]
+  },
+  "朝武芳乃": {
+    "series": "千恋＊万花", "character_tag": "tomotake yoshino", "copyright_tag": "senren banka",
+    "default_outfit_tags": ["miko"]
+  },
+  "常陆茉子": {
+    "aliases": ["常陸茉子"], "series": "千恋＊万花", "character_tag": "hitachi mako", "copyright_tag": "senren banka"
+  },
+  "绫地宁宁": {
+    "aliases": ["綾地寧々", "綾地寧寧"], "series": "魔女的夜宴", "character_tag": "ayachi nene", "copyright_tag": "sanoba witch"
+  },
+  "和泉妃爱": {
+    "aliases": ["和泉妃愛"], "series": "常轨脱离 Creative", "character_tag": "izumi hiyori", "copyright_tag": "hamidashi creative",
+    "appearance_tags": ["blonde hair", "long hair", "pink eyes"], "signature_tags": ["ahoge"]
+  },
+  "八重神子": {
+    "aliases": ["yae miko (genshin impact)"], "series": "原神", "character_tag": "yae miko", "copyright_tag": "genshin impact",
+    "appearance_tags": ["pink hair", "long hair", "purple eyes"], "signature_tags": ["fox ears"], "default_outfit_tags": ["miko"]
+  },
+  "雷电将军": {
+    "aliases": ["雷電將軍", "雷电影"], "series": "原神", "character_tag": "raiden shogun", "copyright_tag": "genshin impact",
+    "appearance_tags": ["purple hair", "long hair", "purple eyes"], "signature_tags": ["braid"]
+  },
+  "芙宁娜": {
+    "aliases": ["芙寧娜"], "series": "原神", "character_tag": "furina (genshin impact)", "copyright_tag": "genshin impact",
+    "appearance_tags": ["white hair", "blue eyes"], "signature_tags": ["ahoge"]
+  },
+  "初音未来": {
+    "aliases": ["初音ミク", "初音未來"], "series": "VOCALOID", "character_tag": "hatsune miku", "copyright_tag": "vocaloid",
+    "appearance_tags": ["aqua hair", "very long hair", "aqua eyes"], "signature_tags": ["twintails"]
+  },
+  "蕾姆": {
+    "series": "Re:从零开始的异世界生活", "character_tag": "rem (re:zero)", "copyright_tag": "re:zero kara hajimeru isekai seikatsu",
+    "appearance_tags": ["blue hair", "short hair", "blue eyes"], "default_outfit_tags": ["maid", "maid headdress"]
+  }
+}

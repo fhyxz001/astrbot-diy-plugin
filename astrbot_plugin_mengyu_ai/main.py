@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -22,6 +23,8 @@ except Exception:  # pragma: no cover - 兼容旧版 AstrBot
         MessageChain = None
 
 if __package__:
+    from .core.generation_memory import Drawing, TimedStore
+    from .core.prompt_engine import PromptEngine
     from .core.client import GeneratedImage, MengyuApiClient
     from .core.errors import ImageGenerationError
     from .core.models import (
@@ -73,6 +76,8 @@ if __package__:
         starts_with_command,
     )
 else:
+    from core.generation_memory import Drawing, TimedStore
+    from core.prompt_engine import PromptEngine
     from core.client import GeneratedImage, MengyuApiClient
     from core.errors import ImageGenerationError
     from core.models import (
@@ -140,6 +145,45 @@ RECENT_INCOMING_AUTO_TTL = 120.0
 ALL_COMMANDS = DEFAULT_COMMANDS + EDIT_COMMANDS + CONTINUE_EDIT_COMMANDS
 
 
+def _tool_int(value, default: int, minimum: int, maximum: int) -> int:
+    """工具数值参数容错：LLM 可能传 null、数字字符串或小数。"""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return default
+    try:
+        if isinstance(value, str) and any(ch in value.lower() for ch in (".", "e")):
+            number = int(float(value))
+        else:
+            number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(minimum, min(maximum, number))
+
+
+def _tool_optional_int(value, minimum: int, maximum: int) -> int | None:
+    number = _tool_int(value, 0, -(2**63), 2**63 - 1)
+    return max(minimum, min(maximum, number)) if number > 0 else None
+
+
+def _tool_optional_float(value, minimum: float, maximum: float) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return round(max(minimum, min(maximum, number)), 2)
+
+
 @dataclass(frozen=True)
 class RuntimeSettings:
     base_url: str
@@ -174,6 +218,7 @@ class PendingEdit:
     prompt: str
     expires_at: float
     inline: InlineOptions | None = None
+    preview: bool = False
 
 
 @dataclass
@@ -208,7 +253,11 @@ class RecentIncoming:
 
 HELP_TEXT = """梦羽 AI Studio 生图与改图
 /梦羽               打开创作向导：先选二次元/插画系、写实/通用系或视频系，再确认生图/改图/出视频
-/梦羽 <提示词>      带上提示词进入向导，随后选方向与模型
+/梦羽 <描述>        自动选模型并绘图；/梦羽 向导 <描述> 手动选择
+/梦羽 转换 <描述>   只预览；回复生成、扩写或取消
+/梦羽 重画 / 复现 / 换模型 3 / 提示词 / 原文 / 参数 / 清除
+/梦羽 角色列表 / 角色详情 丛雨
+/梦羽 添加角色 名字 | 英文标签 | 特征标签（管理员）；删除角色 名字
 /梦羽改图 <提示词>  直接使用 Qwen Image Edit（模型 15）编辑图片
 /梦羽微调 <提示词>  基于上一张生成的网络图片继续修改
 /梦羽 模型          查看可用模型索引列表（0~17，按方向分组）
@@ -218,6 +267,7 @@ HELP_TEXT = """梦羽 AI Studio 生图与改图
 常用快捷参数（可写在提示词任意位置）：
 · 模型：--m 14          （填索引 0~15 或别名，如 --m qwen / --m z-image；传了 --m 会跳过模型向导）
 · 负面：--neg "blurry"  （覆盖默认负面提示词）
+· 增强：--level 0~3（原文、忠实、补全、创意）；--raw 跳过转换
 · 尺寸：--w 768 --h 1024 或 --size 1024x1024 或 --ar 16:9 / --横屏 / --竖屏
 · 默认按模型推荐参数生成，单次可覆盖：--steps 28 --cfg 5 --seed 12345
 · 数量：--n 2           （1~4 张，注意按次扣除积分）
@@ -228,14 +278,14 @@ HELP_TEXT = """梦羽 AI Studio 生图与改图
 · 发送带公网图链的图片/引用图、使用 --img URL，或先用 /梦羽 生图后再用 /梦羽微调，均可直接改图；
 · 等待补发原图期间可回复「用上一张」或「取消」。
 
-模型不再写死在插件设置里：每次「梦羽」都会先问方向和操作，再按方向/操作选模型；视频模型（16~17）开发者 API 暂不支持。"""
+视频模型（16~17）开发者 API 暂不支持。"""
 
 
 @register(
     PLUGIN_NAME,
     "DIY",
     "通过梦羽 AI Studio（sd.exacg.cc）API 进行文生图与 Qwen Image Edit 改图",
-    "0.2.1",
+    "0.3.1",
 )
 class MengyuAiPlugin(Star):
     def __init__(
@@ -250,6 +300,12 @@ class MengyuAiPlugin(Star):
         self.client = self._build_client(settings)
 
         data_dir = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
+        self.engine = PromptEngine(context, self.config, data_dir)
+        self._history = TimedStore()
+        self._previews = TimedStore()
+        self._tool_calls = TimedStore(1024)
+        self._busy = set()
+        self._convert_slots = asyncio.Semaphore(4)
         self.store = ImageStore(
             data_dir / "images",
             retention_hours=settings.retention_hours,
@@ -267,7 +323,7 @@ class MengyuAiPlugin(Star):
         self._recent_incoming: dict[str, RecentIncoming] = {}
 
         logger.info(
-            "梦羽 AI Studio 插件已加载：%s（模型由创作向导选择）",
+            "梦羽 AI Studio 插件已加载：%s",
             self.client.base_url or DEFAULT_BASE_URL,
         )
 
@@ -376,11 +432,22 @@ class MengyuAiPlugin(Star):
             self._semaphore = asyncio.Semaphore(settings.max_concurrency)
         return settings
 
+    @staticmethod
+    def _preview_reply(event: AstrMessageEvent) -> str:
+        """预览确认词忽略空白与常见句末标点，兼容直接回复「生成。」。"""
+        return str(getattr(event, "message_str", "") or "").strip(
+            " \t\r\n\u3000。.!！?？"
+        )
+
     def has_pending_guide(self, event: AstrMessageEvent) -> bool:
-        guide = self._guides.get(self._pending_key(event))
+        key = self._pending_key(event)
+        if self._previews.get(key) and self._preview_reply(event) in ('生成', '扩写', '取消'):
+            return True
+        guide = self._guides.get(key)
         return guide is not None and guide.expires_at > time.monotonic()
 
     def clear_guide(self, event: AstrMessageEvent) -> None:
+        self._previews.pop(self._pending_key(event))
         self._guides.pop(self._pending_key(event), None)
 
     async def _send_to_session(
@@ -469,6 +536,11 @@ class MengyuAiPlugin(Star):
                 had_local_only = True
 
         self._pending_edits.pop(key, None)
+        self._previews.pop(key)
+        if len(self._guides) > 128:
+            self._guides = {
+                k: v for k, v in self._guides.items() if v.expires_at > now
+            }
         self._guides[key] = GuideState(
             stage="category",
             expires_at=now + GUIDE_TTL,
@@ -516,9 +588,15 @@ class MengyuAiPlugin(Star):
                 guide.had_local_only_image = True
             if not raw_text:
                 if guide.stage == "prompt" and guide.operation == OPERATION_EDIT:
-                    yield event.plain_result(
-                        "已收到图片，请再发送改图要求（例如：把背景换成晚霞）。"
-                    )
+                    if url or guide.image_source:
+                        yield event.plain_result(
+                            "已收到图片，请再发送改图要求（例如：把背景换成晚霞）。"
+                        )
+                    else:
+                        yield event.plain_result(
+                            "⚠️ 未能从该图片中获取公网可访问的 URL（仅收到本地/内网图片）。\n"
+                            "请发送图片公网链接（http/https），再发送改图要求，或回复「取消」退出。"
+                        )
                 else:
                     yield event.plain_result(
                         "已收到图片。请继续按提示回复：\n" + self._guide_question(guide)
@@ -556,11 +634,12 @@ class MengyuAiPlugin(Star):
                 )
                 return
             guide.category = category
+            guide.expires_at = time.monotonic() + GUIDE_TTL
             if category == CATEGORY_VIDEO:
                 self._guides.pop(key, None)
                 yield event.plain_result(format_video_notice())
                 return
-            operation = parse_operation_choice(raw_text)
+            operation = parse_operation_choice(raw_text, allow_index=False)
             if operation:
                 guide.operation = operation
                 async for result in self._guide_after_operation(
@@ -580,6 +659,7 @@ class MengyuAiPlugin(Star):
                 )
                 return
             guide.operation = operation
+            guide.expires_at = time.monotonic() + GUIDE_TTL
             async for result in self._guide_after_operation(
                 event, key, guide, settings
             ):
@@ -600,6 +680,7 @@ class MengyuAiPlugin(Star):
                 )
                 return
             guide.model_index = selected
+            guide.expires_at = time.monotonic() + GUIDE_TTL
             async for result in self._guide_after_model(
                 event, key, guide, settings
             ):
@@ -607,14 +688,67 @@ class MengyuAiPlugin(Star):
             return
 
         if guide.stage == "prompt":
-            options = parse_inline_options(raw_text)
-            if not options.prompt:
-                yield event.plain_result("请在参数之外填写提示词。")
+            options = parse_inline_options(raw_text, max_count=4)
+            if options.invalid_model:
+                yield event.plain_result(
+                    f"未知模型“{options.invalid_model}”，请检查 --m 参数或重新输入提示词。"
+                )
                 return
-            guide.prompt = options.prompt
+            prompt_text = options.prompt
+            extracted_url = ""
+            if guide.operation == OPERATION_EDIT and not options.image_source:
+                text_url, rest = extract_first_http_url(prompt_text)
+                if text_url:
+                    if self._is_acceptable_image_url(text_url, settings.base_url):
+                        extracted_url = text_url
+                        guide.had_local_only_image = False
+                        prompt_text = rest
+                    else:
+                        if not rest.strip():
+                            yield event.plain_result(
+                                "⚠️ 该链接不是可公网访问的图片 URL，Qwen 改图需要公网图链；"
+                                "请发送公网图片链接，再发送改图要求，或回复「取消」退出。"
+                            )
+                            return
+                        if not guide.image_source:
+                            guide.had_local_only_image = True
+                        prompt_text = rest
+            if not prompt_text:
+                if extracted_url:
+                    guide.image_source = extracted_url
+                    guide.expires_at = time.monotonic() + GUIDE_TTL
+                    yield event.plain_result(
+                        "已收到图片链接，请再发送改图要求（例如：把背景换成晚霞）。"
+                    )
+                else:
+                    yield event.plain_result("请在参数之外填写提示词。")
+                return
+            guide.prompt = prompt_text
+            if guide.inline is not None:
+                prev = guide.inline
+                options = InlineOptions(
+                    prompt=prompt_text,
+                    model_index=options.model_index if options.model_index is not None else prev.model_index,
+                    negative_prompt=options.negative_prompt if options.negative_prompt is not None else prev.negative_prompt,
+                    width=options.width if options.width is not None else prev.width,
+                    height=options.height if options.height is not None else prev.height,
+                    steps=options.steps if options.steps is not None else prev.steps,
+                    cfg=options.cfg if options.cfg is not None else prev.cfg,
+                    seed=options.seed if options.seed is not None else prev.seed,
+                    count=options.count if options.count is not None else prev.count,
+                    image_source=options.image_source or prev.image_source,
+                    level=options.level if options.level != -1 else prev.level,
+                    style=options.style or prev.style,
+                )
+            else:
+                options = replace(options, prompt=prompt_text)
             guide.inline = options
-            if options.image_source and guide.operation == OPERATION_EDIT:
-                guide.image_source = options.image_source
+            if guide.operation == OPERATION_EDIT:
+                if options.image_source:
+                    guide.image_source = options.image_source
+                    guide.had_local_only_image = False
+                elif extracted_url:
+                    guide.image_source = extracted_url
             async for result in self._guide_finalize(
                 event, key, guide, settings
             ):
@@ -702,6 +836,17 @@ class MengyuAiPlugin(Star):
             )
         source_inline = guide.inline or InlineOptions(prompt=prompt)
         if guide.operation == OPERATION_EDIT or model_index == QWEN_EDIT_MODEL_INDEX:
+            if (
+                not guide.image_source
+                and not source_inline.image_source
+                and guide.had_local_only_image
+            ):
+                yield event.plain_result(
+                    "未能从附带图片中获取到可公网访问的图片 URL（仅收到本地/内网图片）。\n"
+                    "梦羽 AI Studio 的 Qwen Image Edit 接口需要 `image_source` 公网 URL，"
+                    "请附加 `--img https://...` 参数，或先用 `/梦羽` 生图后再用 `/梦羽微调` 修改。"
+                )
+                return
             inline = replace(source_inline, prompt=prompt, model_index=model_index)
             async for result in self._handle_request(
                 event,
@@ -724,6 +869,69 @@ class MengyuAiPlugin(Star):
             prompt,
             inline=inline,
             settings=settings,
+        ):
+            yield result
+
+    def _previous(self, key: str) -> Drawing | None:
+        return self._history.get(key) if self._config_bool('enable_memory', True) else None
+
+    async def _answer_preview(self, event, text):
+        key = self._pending_key(event)
+        draft = self._previews.pop(key)
+        if not draft:
+            yield event.plain_result('暂无有效预览，请重新发送 /梦羽 转换 描述。')
+        elif text == '取消':
+            yield event.plain_result('已取消预览。')
+        elif text == '扩写':
+            async for result in self._handle_request(
+                event, draft.description, inline=replace(draft.options, level=3),
+                image_source=draft.source, preview=True,
+            ):
+                yield result
+            if self._previews.get(key) is None:
+                self._previews.put(key, draft, PENDING_EDIT_TTL)
+        else:
+            async for result in self._handle_request(
+                event, draft.description, inline=draft.options, image_source=draft.source,
+                snapshot=draft, confirmed=True,
+            ):
+                yield result
+
+    async def _history_command(self, event, command, argument):
+        key = self._pending_key(event)
+        if command == '清除':
+            self._history.pop(key)
+            self._previews.pop(key)
+            self._recent_incoming.pop(key, None)
+            self._last_generated.pop(key, None)
+            yield event.plain_result('已清除当前用户在本会话的梦羽绘图记录。')
+            return
+        last = self._previous(key)
+        if not last:
+            yield event.plain_result('暂无绘图记录，可能已过期或未启用绘图记忆。')
+            return
+        if command in ('提示词', '原文', '参数'):
+            yield event.plain_result({'提示词': last.prompts(), '原文': last.description,
+                                      '参数': last.parameters()}[command])
+            return
+        if command == '换模型':
+            model = resolve_model_index(argument) if argument else None
+            if model is None or not 0 <= model < QWEN_EDIT_MODEL_INDEX:
+                yield event.plain_result('请指定生图模型，例如 /梦羽 换模型 3。')
+                return
+            description = last.scene or last.description
+            async for result in self._handle_request(
+                event, description, inline=InlineOptions(prompt=description, model_index=model),
+            ):
+                yield result
+            return
+        if command == '复现' and last.seed < 0:
+            yield event.plain_result('上次未返回实际种子，无法复现。可发送 /梦羽 重画。')
+            return
+        repeat = replace(last, seed=last.seed if command == '复现' else -1, count=1)
+        async for result in self._handle_request(
+            event, repeat.description, inline=repeat.options, image_source=repeat.source,
+            snapshot=repeat,
         ):
             yield result
 
@@ -752,18 +960,36 @@ class MengyuAiPlugin(Star):
             yield event.plain_result(format_model_list())
             return
 
-        inline = parse_inline_options(raw_prompt, max_count=4)
+        command, *args = raw_prompt.split(maxsplit=1)
+        arg = args[0] if args else ''
+        if command in ('生成', '扩写', '取消') and not arg:
+            async for result in self._answer_preview(event, command):
+                yield result
+            return
+        if command in ('重画', '复现', '换模型', '提示词', '原文', '参数', '清除'):
+            async for result in self._history_command(event, command, arg):
+                yield result
+            return
+        if command in ('角色列表', '角色详情', '添加角色', '删除角色'):
+            if command in ('添加角色', '删除角色') and not event.is_admin():
+                yield event.plain_result('仅 AstrBot 管理员可以修改角色库。')
+                return
+            yield event.plain_result(self.engine.characters.command(raw_prompt))
+            return
+        preview = command in ('转换', '预览')
+        manual = command == '向导'
+        inline = parse_inline_options(arg if preview or manual else raw_prompt, max_count=4)
         if inline.invalid_model:
             yield event.plain_result(
                 f"未知模型“{inline.invalid_model}”，请发送 /梦羽 模型 查看可用模型索引（0~15）。"
             )
             return
-        if not inline.prompt:
+        if not inline.prompt and not manual:
             yield event.plain_result(
                 "请在参数后面填写提示词，例如：/梦羽 一只橘猫 --ar 16:9 --m 14"
             )
             return
-        if inline.model_index is None:
+        if manual or (inline.model_index is None and not preview and not self._config_bool('auto_route', True)):
             async for result in self._begin_guide(
                 event, prompt=inline.prompt, inline=inline, settings=settings
             ):
@@ -771,7 +997,7 @@ class MengyuAiPlugin(Star):
             return
 
         async for result in self._handle_request(
-            event, inline.prompt, inline=inline, settings=settings
+            event, inline.prompt, inline=inline, settings=settings, preview=preview
         ):
             yield result
 
@@ -889,7 +1115,7 @@ class MengyuAiPlugin(Star):
     async def handle_pending_edit_image(self, event: AstrMessageEvent):
         """处理待改图用户的取消/用上一张/补发图片或链接，以及缓存近期来图。"""
         raw_message = str(event.message_str or "").strip()
-        bare = raw_message.strip(" \t\r\n\u3000。.!！?？")
+        bare = self._preview_reply(event)
         if (
             bare == "梦羽"
             and not raw_message.startswith(("/", "!", "！"))
@@ -905,11 +1131,23 @@ class MengyuAiPlugin(Star):
             ):
                 yield result
             return
-        if starts_with_command(event.message_str, ALL_COMMANDS):
+        is_prefixed = raw_message.startswith(("/", "!", "！"))
+        if is_prefixed and starts_with_command(event.message_str, ALL_COMMANDS):
+            return
+        if not is_prefixed and starts_with_command(
+            event.message_str,
+            tuple(cmd for cmd in ALL_COMMANDS if cmd != "my"),
+        ):
             return
 
         key = self._pending_key(event)
         now = time.monotonic()
+        if bare in ('生成', '扩写', '取消') and self._previews.get(key):
+            event.should_call_llm(False)
+            event.stop_event()
+            async for result in self._answer_preview(event, bare):
+                yield result
+            return
         pending = self._pending_edits.get(key)
 
         if pending is not None:
@@ -940,6 +1178,7 @@ class MengyuAiPlugin(Star):
                         require_image=True,
                         image_source=last_url,
                         inline=pending.inline,
+                        preview=pending.preview,
                         settings=settings,
                     ):
                         yield result
@@ -969,6 +1208,7 @@ class MengyuAiPlugin(Star):
                         require_image=True,
                         image_source=url,
                         inline=pending.inline,
+                        preview=pending.preview,
                         settings=settings,
                     ):
                         yield result
@@ -1022,22 +1262,31 @@ class MengyuAiPlugin(Star):
         cfg: float = 0.0,
         negative_prompt: str = "",
         seed: int = -1,
+        action: str = 'auto',
+        style: str = '',
+        aspect_ratio: str = '',
+        enhancement: int = -1,
+        count: int = 1,
     ):
-        """使用梦羽 AI Studio（sd.exacg.cc）生成或编辑图片。
+        """用户明确要求画图、壁纸、头像、插画或修改图片时直接调用一次，不用询问模型或英文标签。
 
-        调用前先确认用户想做什么方向（二次元/插画系、写实/通用系、视频系）以及操作（生图、改图、出视频）；
-        用户没有明确方向/模型时，把 model_index 留为 -1，插件会弹出创作向导让用户选择，不要自行套用默认模型。
-        视频模型（16~17）开发者 API 暂不支持，不要调用生成。
+        只需 prompt。插件自行选择模型、转换标签、配置参数并发送图片。不可重复提交或虚构链接。
+        不为讨论、评价、教程或视频请求调用。不要自行添加质量词、负面词或采样参数。
 
         Args:
-            prompt(string): 清晰的画面描述提示词（英文 tag 或自然语言，Z-Image 模型 14 适合自然语言）。
-            model_index(number): 可选模型索引 0~15；-1 表示先进入创作向导。二次元/插画系 0~12，Moss Image=13，Z-Image=14（自动 8 步），Qwen 改图=15（需要原图 URL）。
+            prompt(string): 用户原始中文描述，按对话补全明确指代，如“画你”用当前角色名；编辑时只传修改要求。
+            model_index(number): 默认 -1 自动选择；仅用户指定模型时填 0~15。
             width(number): 可选图片宽度（64~2048），传 0 表示使用默认配置。
             height(number): 可选图片高度（64~2048），传 0 表示使用默认配置。
             steps(number): 可选采样步数（1~50），传 0 表示使用默认配置（Z-Image 自动 8 步）。
             cfg(number): 可选 CFG 引导强度（1.0~10.0），传 0 表示使用默认配置。
             negative_prompt(string): 可选负面提示词，留空表示使用默认配置。
             seed(number): 可选随机种子，-1 表示随机。
+            action(string): auto 自动，edit 修改附图或上一张，continue 继承上次描述换场景或风格重绘，redraw 原提示词重画，preview 仅预览。
+            style(string): 用户指定的画风，默认空。
+            aspect_ratio(string): 用户明确指定的比例，如 16:9，否则空。
+            enhancement(number): -1 默认，0 原文，1 忠实，2 补全，3 创意。
+            count(number): 用户明确指定的张数，默认 1，最多 4。
         """
         settings = await self._sync_settings()
         if not settings.enable_llm_tool:
@@ -1050,32 +1299,81 @@ class MengyuAiPlugin(Star):
         if not clean_prompt:
             yield event.plain_result("生成图片失败：提示词不能为空。")
             return
+        action = (
+            action.strip().lower()
+            if isinstance(action, str) and action.strip()
+            else "auto"
+        )
+        style_text = style.strip() if isinstance(style, str) else ""
+        style_value = "" if style_text.lower() in ("auto", "自动") else style_text
+        aspect_text = str(aspect_ratio or "").strip().replace("：", ":")
+        ratio = (
+            parse_inline_options(f"--ar {aspect_text}")
+            if re.fullmatch(r"\d{1,2}:\d{1,2}", aspect_text)
+            else None
+        )
+        negative_text = (
+            str(negative_prompt).strip() if negative_prompt is not None else ""
+        )
+        parsed_model = _tool_int(model_index, -1, -1, 999999)
+        width_value = _tool_optional_int(width, MIN_DIM, MAX_DIM)
+        height_value = _tool_optional_int(height, MIN_DIM, MAX_DIM)
+        steps_value = _tool_optional_int(steps, MIN_STEPS, MAX_STEPS)
+        cfg_value = _tool_optional_float(cfg, MIN_CFG, MAX_CFG)
+        seed_value = _tool_int(seed, -1, -1, 2**63 - 1)
 
+        key = self._pending_key(event)
+        message_id = getattr(event.message_obj, 'message_id', None)
+        request_id = (key, str(message_id) if message_id else clean_prompt, action)
+        if self._tool_calls.get(request_id):
+            yield event.plain_result('本条绘图请求已处理，请勿重复提交。')
+            return
+        self._tool_calls.put(request_id, True, 120 if message_id else 5)
+        last = self._previous(key)
+        has_last_url = bool(self._get_last_generated_url(key))
         chosen_model: int | None = None
-        if isinstance(model_index, (int, float)) and int(model_index) >= 0:
-            chosen_model = int(model_index)
-
+        if parsed_model >= 0:
+            chosen_model = parsed_model
+        attached = bool(self._extract_image_components(event))
+        editing = action == 'edit' or chosen_model == QWEN_EDIT_MODEL_INDEX
+        if action in ('auto', 'preview') and chosen_model is None:
+            editing = attached or bool((last or has_last_url) and re.search(
+                r'^(?:把|给)?(?:这张|上张|上一张|原图|背景|衣服|头发|她的|他的)?(?:改成|换成|换为|改为|加上|去掉|移除|换掉)', clean_prompt))
+        if (editing or attached or (action == 'redraw' and last and last.source)) and not self._config_bool('enable_llm_edit', True):
+            yield event.plain_result('自动改图已关闭，请使用 /梦羽改图。')
+            return
+        if action == 'redraw':
+            async for result in self._history_command(event, '重画', ''):
+                yield result
+            return
+        if action == 'continue':
+            if not last:
+                yield event.plain_result('没有可继承的绘图记录，请描述要画的主体。')
+                return
+            combined = f'{last.scene or last.description}。新要求优先：{clean_prompt}'
+            clean_prompt = combined[-MAX_PROMPT_LENGTH:]
+        explicit_url = ""
+        if editing:
+            chosen_model = QWEN_EDIT_MODEL_INDEX
+            if not attached:
+                text_url, _ = extract_first_http_url(event.message_str)
+                if text_url and self._is_acceptable_image_url(text_url, settings.base_url):
+                    explicit_url = text_url
         inline = InlineOptions(
             prompt=clean_prompt,
             model_index=chosen_model,
-            negative_prompt=str(negative_prompt).strip()
-            if negative_prompt
-            else None,
-            width=clamp_int(int(width), MIN_DIM, MAX_DIM)
-            if width and int(width) > 0
-            else None,
-            height=clamp_int(int(height), MIN_DIM, MAX_DIM)
-            if height and int(height) > 0
-            else None,
-            steps=clamp_int(int(steps), MIN_STEPS, MAX_STEPS)
-            if steps and int(steps) > 0
-            else None,
-            cfg=round(clamp_float(float(cfg), MIN_CFG, MAX_CFG), 2)
-            if cfg and float(cfg) > 0
-            else None,
-            seed=int(seed) if seed is not None and int(seed) >= 0 else None,
+            level=_tool_int(enhancement, -1, -1, 3),
+            style=style_value,
+            count=_tool_int(count, 1, 1, 4),
+            negative_prompt=negative_text or None,
+            width=width_value if width_value is not None else (ratio.width if ratio else None),
+            height=height_value if height_value is not None else (ratio.height if ratio else None),
+            steps=steps_value,
+            cfg=cfg_value,
+            seed=seed_value if seed_value >= 0 else None,
+            image_source=explicit_url or None,
         )
-        if chosen_model is None:
+        if chosen_model is None and not self._config_bool('auto_route', True):
             async for result in self._begin_guide(
                 event, prompt=clean_prompt, inline=inline, settings=settings
             ):
@@ -1087,10 +1385,59 @@ class MengyuAiPlugin(Star):
             inline=inline,
             settings=settings,
             from_llm_tool=True,
+            require_image=editing,
+            preview=action == 'preview',
+            use_previous=editing and not attached and not explicit_url,
         ):
             yield result
 
     async def _handle_request(
+        self, event, prompt, *args, **kwargs,
+    ):
+        key = self._pending_key(event)
+        if key in self._busy:
+            yield event.plain_result('上一次绘图还在处理中，请稍候。')
+            return
+        self._busy.add(key)
+        try:
+            results = [item async for item in self._run_request(event, prompt, *args, **kwargs)]
+        finally:
+            self._busy.discard(key)
+        for result in results:
+            yield result
+
+    async def _prepare_drawing(self, event, description, options, spec, settings, source):
+        async with self._convert_slots:
+            prepared = await self.engine.prepare(
+                getattr(event, "unified_msg_origin", "") or "",
+                description, spec.index, level=options.level,
+                negative=options.negative_prompt, style=options.style,
+            )
+            if not prepared.prompt.strip() or len(prepared.prompt) > MAX_PROMPT_LENGTH:
+                raise ImageGenerationError('转换结果为空或过长，请简化描述或加 --raw。')
+            presets = settings.use_model_presets
+            size = prepared.size or (spec.size if presets else None) or (settings.width, settings.height)
+            fallback = False
+            if presets and spec.requires_image_source and not (options.width and options.height):
+                original = await source_size(source)
+                fallback = not original
+                size = original or size
+        auto_steps = settings.z_image_auto_steps if spec.index == Z_IMAGE_MODEL_INDEX else presets
+        scene = description
+        previous = self._previous(self._pending_key(event))
+        if source and previous and source == previous.output_url:
+            scene = f'{previous.scene}。后续修改：{description}'[-MAX_PROMPT_LENGTH:]
+        return Drawing(
+            description=description, options=options, model=spec.index, source=source,
+            prompt=prepared.prompt, negative=prepared.negative, strategy=prepared.strategy,
+            level=prepared.level, width=options.width or size[0], height=options.height or size[1],
+            steps=options.steps or (spec.recommended_steps if auto_steps else settings.steps),
+            cfg=options.cfg or (presets and spec.cfg) or settings.cfg,
+            seed=options.seed if options.seed is not None else settings.seed,
+            count=options.count or settings.image_count, fallback=fallback, scene=scene,
+        )
+
+    async def _run_request(
         self,
         event: AstrMessageEvent,
         prompt: str,
@@ -1102,6 +1449,10 @@ class MengyuAiPlugin(Star):
         settings: RuntimeSettings | None = None,
         fallback_notice: str = "",
         from_llm_tool: bool = False,
+        preview: bool = False,
+        snapshot: Drawing | None = None,
+        confirmed: bool = False,
+        use_previous: bool = False,
     ):
         if settings is None:
             settings = await self._sync_settings()
@@ -1112,7 +1463,8 @@ class MengyuAiPlugin(Star):
             )
             return
 
-        if not self.client.configured:
+        preview = preview or (not confirmed and self._config_bool('confirm_generation', False))
+        if not preview and not self.client.configured:
             yield event.plain_result(
                 "尚未配置梦羽 AI Studio API Key，请先在插件配置中填写 api_key（可在 https://sd.exacg.cc/userinfo 获取）。"
             )
@@ -1125,14 +1477,24 @@ class MengyuAiPlugin(Star):
             return
 
         key = self._pending_key(event)
-        resolved_source = (
-            image_source or (inline.image_source if inline else "") or ""
-        ).strip()
-        components = self._extract_image_components(event)
+        self._previews.pop(key)
+        persona = self._config_text('persona_character')
+        if persona and not snapshot:
+            prompt = re.sub(r'(?<=画)一?张?你(?!们)|^你(?=穿|戴|坐|站|在|的|拿|抱|和|$)', lambda _: persona, prompt)
+        explicit_inline_source = (inline.image_source if inline else "") or ""
+        resolved_source = (image_source or "").strip()
+        components = [] if snapshot else self._extract_image_components(event)
         had_local_only_image = False
         auto_picked_recent = False
 
-        if not resolved_source and components:
+        if not resolved_source and explicit_inline_source:
+            candidate_source = explicit_inline_source.strip()
+            if self._is_acceptable_image_url(candidate_source, settings.base_url):
+                resolved_source = candidate_source
+            else:
+                had_local_only_image = True
+
+        if not resolved_source and not had_local_only_image and components:
             resolved_source, had_local_only_image = (
                 self._pick_url_from_components(components, settings.base_url)
             )
@@ -1147,6 +1509,9 @@ class MengyuAiPlugin(Star):
             elif recent_local_only:
                 had_local_only_image = True
 
+        if use_previous and not resolved_source and not had_local_only_image:
+            resolved_source = self._get_last_generated_url(key)
+
         # 判断是否处于改图语义
         explicit_model = inline.model_index if inline else None
         is_edit_mode = (
@@ -1156,15 +1521,18 @@ class MengyuAiPlugin(Star):
             or explicit_model == QWEN_EDIT_MODEL_INDEX
         )
 
-        if explicit_model is not None:
+        if snapshot:
+            model_index = snapshot.model
+        elif explicit_model is not None:
             model_index = explicit_model
         elif is_edit_mode:
             model_index = QWEN_EDIT_MODEL_INDEX
         else:
-            yield event.plain_result(
-                "请先发送「梦羽」进入创作向导，选择方向和模型后再生成；也可在提示词后加 --m 模型索引。"
-            )
-            return
+            try:
+                model_index = self.engine.route(prompt, inline.style if inline else '')
+            except ImageGenerationError as exc:
+                yield event.plain_result(str(exc))
+                return
 
         spec = MODELS_BY_INDEX.get(model_index)
         if spec is None:
@@ -1179,6 +1547,23 @@ class MengyuAiPlugin(Star):
             )
             return
 
+        if (
+            explicit_model is not None
+            and explicit_model != QWEN_EDIT_MODEL_INDEX
+            and (require_image or is_edit_mode)
+        ):
+            if require_image:
+                yield event.plain_result(
+                    f"改图固定使用模型 [{QWEN_EDIT_MODEL_INDEX}] Qwen Image Edit，"
+                    f"请去掉 --m {explicit_model} 后重试。"
+                )
+            else:
+                yield event.plain_result(
+                    f"模型 [{explicit_model}] 不支持图片输入；"
+                    "如需按图修改请去掉 --m 或使用 /梦羽改图。"
+                )
+            return
+
         needs_source = is_edit_mode or spec.requires_image_source
         if bridge_image is None and needs_source and not resolved_source:
             if had_local_only_image:
@@ -1188,7 +1573,7 @@ class MengyuAiPlugin(Star):
                     "请附加 `--img https://...` 参数，或先用 `/梦羽` 生图后再用 `/梦羽微调` 修改。"
                 )
                 return
-            self._remember_pending_edit(event, prompt, inline=inline)
+            self._remember_pending_edit(event, prompt, inline=inline, preview=preview)
             minutes = int(PENDING_EDIT_TTL // 60)
             has_last_url = bool(self._get_last_generated_url(key))
             lines = []
@@ -1207,12 +1592,14 @@ class MengyuAiPlugin(Star):
             yield event.plain_result("\n".join(lines))
             return
 
-        remaining, cooldown_key, prev_cooldown = await self._take_cooldown(
-            event, settings
-        )
-        if remaining:
-            yield event.plain_result(f"冷却中，请 {remaining} 秒后再试。")
-            return
+        cooldown_key, prev_cooldown = '', None
+        if not preview:
+            remaining, cooldown_key, prev_cooldown = await self._take_cooldown(event, settings)
+            if remaining:
+                if confirmed and snapshot:
+                    self._previews.put(key, snapshot, PENDING_EDIT_TTL)
+                yield event.plain_result(f"冷却中，请 {remaining} 秒后再试。")
+                return
 
         if bridge_image is not None:
             resolved_source = await self._image_bridge.public_url(
@@ -1223,36 +1610,30 @@ class MengyuAiPlugin(Star):
                 yield event.plain_result('梦羽需要有效的公网图片链接。请改用 ChatGPT2API，或指定 --img 公网图链。')
                 return
 
-        req_count = (
-            inline.count
-            if inline and inline.count is not None
-            else settings.image_count
-        )
-        use_presets = settings.use_model_presets
-        width, height = settings.width, settings.height
-        if use_presets:
-            if spec.size:
-                width, height = spec.size
-            enriched = spec.apply_tags(prompt)
-            if len(enriched) <= MAX_PROMPT_LENGTH:
-                prompt = enriched
-        req_width = (inline and inline.width) or width
-        req_height = (inline and inline.height) or height
-        auto_steps = settings.z_image_auto_steps if model_index == Z_IMAGE_MODEL_INDEX else use_presets
-        req_steps = (inline and inline.steps) or (spec.recommended_steps if auto_steps else settings.steps)
-        req_cfg = (inline and inline.cfg) or (use_presets and spec.cfg) or settings.cfg
-        match_source = use_presets and spec.requires_image_source and not (
-            inline and inline.width and inline.height
-        )
-        size_fallback = False
-        req_seed = (
-            inline.seed if inline and inline.seed is not None else settings.seed
-        )
-        req_negative = (
-            inline.negative_prompt
-            if inline and inline.negative_prompt is not None
-            else settings.default_negative_prompt
-        )
+        if not snapshot and self._config_bool('show_conversion', False):
+            await self._send_to_session(event, [Plain(f'正在为 {format_model_name(model_index)} 整理提示词…')])
+        try:
+            options = replace(inline or InlineOptions(prompt=prompt), model_index=model_index)
+            drawing = snapshot or await self._prepare_drawing(
+                event, prompt, options, spec, settings, resolved_source,
+            )
+        except (Exception, asyncio.CancelledError) as exc:
+            await self._restore_cooldown(cooldown_key, prev_cooldown)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            if isinstance(exc, ImageGenerationError):
+                yield event.plain_result(f'提示词处理失败：{exc}')
+            else:
+                logger.warning('梦羽提示词处理异常：%s', type(exc).__name__)
+                yield event.plain_result('提示词处理失败，未提交绘图。请检查模型设置或加 --raw 直出。')
+            return
+        if preview:
+            self._previews.put(key, drawing, PENDING_EDIT_TTL)
+            yield event.plain_result(drawing.preview())
+            return
+        req_count, req_seed = drawing.count, drawing.seed
+        req_width, req_height = drawing.width, drawing.height
+        req_steps, req_cfg = drawing.steps, drawing.cfg
         action = "图片编辑" if resolved_source else "生成"
 
         if settings.show_progress_hint and not from_llm_tool:
@@ -1292,21 +1673,14 @@ class MengyuAiPlugin(Star):
                 self._queued_tasks -= 1
                 self._active_tasks += 1
                 try:
-                    if match_source:
-                        original = await source_size(resolved_source)
-                        if original:
-                            req_width = (inline and inline.width) or original[0]
-                            req_height = (inline and inline.height) or original[1]
-                        else:
-                            size_fallback = True
                     for idx_call in range(req_count):
                         call_seed = (
                             req_seed + idx_call if req_seed >= 0 else -1
                         )
                         try:
                             batch = await self.client.generate(
-                                prompt,
-                                negative_prompt=req_negative,
+                                drawing.prompt,
+                                negative_prompt=drawing.negative,
                                 width=req_width,
                                 height=req_height,
                                 steps=req_steps,
@@ -1361,6 +1735,10 @@ class MengyuAiPlugin(Star):
                 ),
                 "",
             )
+            if self._config_bool('enable_memory', True):
+                seed = generated[0].seed if generated[0].seed is not None else req_seed
+                self._history.put(key, replace(drawing, seed=seed, output_url=last_url),
+                                  60 * self._config_int('memory_minutes', 30, 1, 1440))
             self._remember_last_generated(
                 key, paths[0], last_url, settings.last_image_ttl
             )
@@ -1396,7 +1774,9 @@ class MengyuAiPlugin(Star):
                 f"🎨 模型：{format_model_name(model_index)}｜"
                 f"{req_width}x{req_height}｜步数 {req_steps}｜CFG {req_cfg:g}｜种子 {seed_val}｜{elapsed:.1f}s"
             )
-        if size_fallback:
+        if self._config_bool('show_prompt', False):
+            caption_lines.append(drawing.prompts())
+        if drawing.fallback:
             caption_lines.append(f"未读到原图尺寸，本次使用 {req_width}×{req_height}；可用 --size 指定。")
         if partial_error:
             caption_lines.append(f"⚠️ 部分生成中断：{partial_error}")
@@ -1404,6 +1784,7 @@ class MengyuAiPlugin(Star):
         caption = "\n".join(caption_lines)
 
         if not paths:
+            await self._restore_cooldown(cooldown_key, prev_cooldown)
             yield event.plain_result(f"{action}失败：接口没有返回图片。")
             return
 
@@ -1437,7 +1818,7 @@ class MengyuAiPlugin(Star):
             f"⚙️ 梦羽 AI Studio 状态：{conn_icon} {conn_msg}",
             f"· 接口地址：{self.client.endpoint or '未配置'}",
             f"· API Key：{'已配置' if self.client.api_key else '未配置'}",
-            "· 模型选择：由「梦羽」创作向导按方向与操作决定（设置中不锁死默认模型）",
+            f"· 自动选模：{'开' if self._config_bool('auto_route', True) else '关'}｜AI 转换：{'开' if self._config_bool('enable_conversion', True) else '关'}｜增强等级：{self._config_int('enhancement_level', 2, 0, 3)}",
             f"· 模型预设：{'开（/梦羽 模型 查看）' if settings.use_model_presets else '关'}",
             f"· 全局回退：{settings.width}x{settings.height}｜steps={settings.steps}（Z-Image 自动8步={'开' if settings.z_image_auto_steps else '关'}）｜cfg={settings.cfg:g}｜seed={settings.seed}｜数量={settings.image_count}",
             f"· 默认负面词：{settings.default_negative_prompt or '（无）'}",
@@ -1459,6 +1840,7 @@ class MengyuAiPlugin(Star):
         prompt: str,
         *,
         inline: InlineOptions | None = None,
+        preview: bool = False,
     ) -> None:
         now = time.monotonic()
         if len(self._pending_edits) > 128:
@@ -1468,6 +1850,7 @@ class MengyuAiPlugin(Star):
                 if item.expires_at > now
             }
         self._pending_edits[self._pending_key(event)] = PendingEdit(
+            preview=preview,
             prompt=prompt,
             expires_at=now + PENDING_EDIT_TTL,
             inline=inline,

@@ -36,6 +36,9 @@ jobs:
           python murasame/check_images.py
           python murasame/check_forum_bridge.py
           python murasame/check_library_bridge.py
+          python murasame/check_su_client.py
+          python murasame/check_su_reader.py
+          python murasame/check_su_plugin.py
           mv dist/丛雨工具箱.zip dist/astrbot_plugin_murasame.zip
 
       - name: 保存唯一安装包
