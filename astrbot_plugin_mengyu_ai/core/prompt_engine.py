@@ -73,6 +73,7 @@ class PromptEngine:
     async def prepare(
         self, umo: str, description: str, model_index: int, *, level: int = -1,
         negative: str | None = None, style: str = '',
+        strategy_override: str = '', force_convert: bool = False,
     ) -> PreparedPrompt:
         cfg = self.config
         description = description.strip()
@@ -81,26 +82,32 @@ class PromptEngine:
         if model_index not in PROFILES:
             raise ConfigError('无法识别所选的梦羽模型。')
         profile = PROFILES[model_index]
+        strategy = strategy_override or profile.strategy
+        uses_tags = strategy in {'danbooru', 'pixel', 'pencil', 'illustration'}
         if level == -1:
             level = _integer(cfg.get('enhancement_level'), 2)
-        level = max(0, min(3, level)) if cfg.get('enable_conversion', True) else 0
+        level = max(0, min(3, level)) if (force_convert or strategy_override or cfg.get('enable_conversion', True)) else 0
         size = infer_size(description, model_index) if cfg.get('auto_aspect', True) else None
         prompt = description
         if level:
             chars = self.characters.match(description)
             cap = min(profile.max_tags, max(5, _integer(cfg.get('max_tags'), 50)))
-            preformatted = profile.uses_tags and cfg.get('detect_tags', True) and looks_like_tags(description)
+            preformatted = uses_tags and cfg.get('detect_tags', True) and looks_like_tags(description)
             if not preformatted:
                 prompt = await self.converter.convert(
-                    umo, description, profile.strategy, level,
-                    hints=_hints(chars, style, cap if profile.uses_tags else None),
-                    cache_key=str(model_index),
+                    umo, description, strategy, level,
+                    hints=_hints(chars, style, cap if uses_tags else None),
+                    cache_key=f'{model_index}:{strategy}',
                 )
-            if profile.uses_tags:
+            if uses_tags:
                 prompt = await self.processor.process(prompt, description, chars, cap)
         if not prompt.strip():
             raise ConfigError('没有得到有效的绘图内容，请补充描述或调整标签校验模式。')
-        prompt, negative = apply_profile(model_index, prompt, description, negative, cfg)
+        if strategy_override == 'english_natural':
+            default_neg = str(cfg.get('default_negative_prompt') or '').strip()
+            resolved_neg = default_neg if negative is None else negative
+        else:
+            prompt, resolved_neg = apply_profile(model_index, prompt, description, negative, cfg)
         if len(prompt) > 4000:
             raise ConfigError('组合后的提示词超过 4000 字符，请精简描述或模型预设。')
-        return PreparedPrompt(prompt, negative, size, profile.strategy, level)
+        return PreparedPrompt(prompt, resolved_neg, size, strategy, level)

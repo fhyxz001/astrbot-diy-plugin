@@ -7,19 +7,23 @@ from dataclasses import dataclass
 CATEGORY_ANIME = "anime"
 CATEGORY_REALISTIC = "realistic"
 CATEGORY_VIDEO = "video"
+CATEGORY_PROMPT = "prompt"
 OPERATION_IMAGE = "image"
 OPERATION_EDIT = "edit"
 OPERATION_VIDEO = "video"
+OPERATION_PROMPT = "prompt"
 
 CATEGORY_LABELS = {
     CATEGORY_ANIME: "二次元/插画系",
     CATEGORY_REALISTIC: "写实/通用系",
     CATEGORY_VIDEO: "视频系",
+    CATEGORY_PROMPT: "提示词优化",
 }
 OPERATION_LABELS = {
     OPERATION_IMAGE: "生图",
     OPERATION_EDIT: "改图",
     OPERATION_VIDEO: "出视频",
+    OPERATION_PROMPT: "提示词优化",
 }
 OFFICIAL_SITE_URL = "https://sd.exacg.cc/"
 
@@ -330,6 +334,13 @@ def parse_category_choice(text: object) -> str | None:
         return CATEGORY_REALISTIC
     if normalized in {"3", "三", "③"}:
         return CATEGORY_VIDEO
+    if normalized in {"4", "四", "④"}:
+        return CATEGORY_PROMPT
+    if any(
+        word in normalized
+        for word in ("提示词", "优化", "润色", "生词", "prompt", "optimize")
+    ):
+        return CATEGORY_PROMPT
     if "视频" in normalized or normalized in {"video", "rpwan2.2", "rpwan22"}:
         return CATEGORY_VIDEO
     if any(word in normalized for word in ("写实", "通用", "真人", "realistic", "moss")):
@@ -374,7 +385,8 @@ def format_category_menu() -> str:
             "1. 二次元/插画系：Harem、RealSkin、NoobAI、illustrious、Wainsfw、Pixel 等",
             "2. 写实/通用系：Moss Image、Z-Image",
             "3. 视频系：rpwan2.2-14B-fast（5 秒视频）",
-            "回复序号或「二次元 / 写实 / 视频」；回复「取消」退出。",
+            "4. 提示词优化：将中文描述润色为英文正负面提示词（不画图、不扣积分）",
+            "回复序号或「二次元 / 写实 / 视频 / 提示词优化」；回复「取消」退出。",
         ]
     )
 

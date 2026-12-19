@@ -860,3 +860,76 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(built[-1], ("", False))
         finally:
             MengyuAiPlugin._build_client = original_build
+
+    async def test_generate_prompt_tool_and_command(self) -> None:
+        self.enable_ai()
+        self.context.llm_generate.return_value = SimpleNamespace(
+            completion_text="1girl, solo, murasame (senren), green hair, kimono, holding lantern, night"
+        )
+        res_tool = await self.plugin.llm_generate_prompt(
+            FakeEvent("帮我生成穿和服的丛雨英文提示词"),
+            "穿和服的丛雨在夜晚提着灯笼",
+        )
+        self.assertEqual(len(self.fake.calls), 0)
+        self.assertIn("masterpiece, best quality", res_tool)
+        self.assertIn("murasame (senren)", res_tool)
+        self.assertIn("负面：", res_tool)
+
+        self.context.llm_generate.return_value = SimpleNamespace(
+            completion_text="A glowing cyberpunk feather emblem logo in neon blue and purple, minimalist geometric vector style"
+        )
+        res_natural = await self.plugin.llm_generate_prompt(
+            FakeEvent("帮我生成插件 logo 英文提示词"),
+            "赛博朋克羽毛徽章 logo",
+            prompt_format="natural",
+        )
+        self.assertEqual(len(self.fake.calls), 0)
+        self.assertIn("english_natural", res_natural)
+        self.assertIn("cyberpunk feather emblem logo", res_natural)
+
+        self.context.llm_generate.return_value = SimpleNamespace(
+            completion_text="1girl, solo, blue eyes, smiling, cherry blossoms"
+        )
+        res_cmd = await _collect(
+            self.plugin.generate_image(FakeEvent("/梦羽 生成提示词 樱花树下的蓝眼少女 --m 3"))
+        )
+        self.assertEqual(len(self.fake.calls), 0)
+        self.assertIn("NoobAIXL V1.1", res_cmd[0][1])
+        self.assertIn("absurdres", res_cmd[0][1])
+        self.assertIsNone(self.plugin._previews.get(self.plugin._pending_key(FakeEvent(""))))
+
+    async def test_wizard_option_4_prompt_optimization_flow(self) -> None:
+        self.enable_ai()
+        menu = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("梦羽")))
+        self.assertIn("4. 提示词优化", menu[0][1])
+
+        entered = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("4")))
+        self.assertIn("提示词优化", entered[0][1])
+        self.assertEqual(len(self.fake.calls), 0)
+
+        self.context.llm_generate.return_value = SimpleNamespace(
+            completion_text="1girl, solo, murasame (senren), kimono, eating, warm lighting"
+        )
+        first = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("穿和服的丛雨在吃饭")))
+        self.assertEqual(len(self.fake.calls), 0)
+        self.assertIn("murasame (senren)", first[0][1])
+        self.assertIn("回复「生成」", first[0][1])
+
+        self.context.llm_generate.return_value = SimpleNamespace(
+            completion_text="1girl, solo, murasame (senren), kimono, cherry blossoms, night, lantern"
+        )
+        tweaked = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("加上樱花，换成夜晚")))
+        self.assertEqual(len(self.fake.calls), 0)
+        self.assertIn("cherry blossoms", tweaked[0][1])
+
+        self.context.llm_generate.return_value = SimpleNamespace(
+            completion_text="A serene anime illustration of Murasame under cherry blossoms at night"
+        )
+        natural = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("自然语言")))
+        self.assertEqual(len(self.fake.calls), 0)
+        self.assertIn("english_natural", natural[0][1])
+
+        drawn = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("生成")))
+        self.assertEqual(len(self.fake.calls), 1)
+        self.assertEqual(drawn[-1][0], "chain")
+        self.assertNotIn(self.plugin._pending_key(FakeEvent("")), self.plugin._guides)

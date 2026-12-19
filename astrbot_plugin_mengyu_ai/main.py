@@ -29,9 +29,11 @@ if __package__:
     from .core.errors import ImageGenerationError
     from .core.models import (
         MODELS_BY_INDEX,
+        CATEGORY_PROMPT,
         CATEGORY_VIDEO,
         OPERATION_EDIT,
         OPERATION_IMAGE,
+        OPERATION_PROMPT,
         OPERATION_VIDEO,
         QWEN_EDIT_MODEL_INDEX,
         Z_IMAGE_MODEL_INDEX,
@@ -83,9 +85,11 @@ else:
     from core.errors import ImageGenerationError
     from core.models import (
         MODELS_BY_INDEX,
+        CATEGORY_PROMPT,
         CATEGORY_VIDEO,
         OPERATION_EDIT,
         OPERATION_IMAGE,
+        OPERATION_PROMPT,
         OPERATION_VIDEO,
         QWEN_EDIT_MODEL_INDEX,
         Z_IMAGE_MODEL_INDEX,
@@ -235,7 +239,7 @@ class PendingEdit:
 class GuideState:
     """梦羽创作向导的临时会话状态。"""
 
-    stage: str  # category | operation | model | prompt
+    stage: str  # category | operation | model | prompt | prompt_optimize
     expires_at: float
     category: str = ""
     operation: str = ""
@@ -244,6 +248,11 @@ class GuideState:
     model_index: int | None = None
     image_source: str = ""
     had_local_only_image: bool = False
+    prompt_format: str = "tags"
+    enhancement: int = -1
+    optimized_prompt: str = ""
+    optimized_negative: str = ""
+    optimized_model: int | None = None
 
 
 @dataclass
@@ -262,9 +271,10 @@ class RecentIncoming:
 
 
 HELP_TEXT = """梦羽 AI Studio 生图与改图
-/梦羽               打开创作向导：先选二次元/插画系、写实/通用系或视频系，再确认生图/改图/出视频
+/梦羽               打开创作向导：1 二次元、2 写实、3 视频、4 提示词优化（纯英文润色不扣积分）
 /梦羽 <描述>        自动选模型并绘图；/梦羽 向导 <描述> 手动选择
-/梦羽 转换 <描述>   只预览；回复生成、扩写或取消
+/梦羽 生成提示词 <描述>  只生成英文正负面提示词并直接返回（不绘图、不扣积分）
+/梦羽 转换 <描述>   预览提示词；回复生成、扩写或取消
 /梦羽 重画 / 复现 / 换模型 3 / 提示词 / 原文 / 参数 / 清除
 /梦羽 角色列表 / 角色详情 丛雨
 /梦羽 添加角色 名字 | 英文标签 | 特征标签（管理员）；删除角色 名字
@@ -571,6 +581,8 @@ class MengyuAiPlugin(Star):
             return format_operation_menu(guide.category)
         if guide.stage == "model":
             return format_model_menu(guide.category, OPERATION_IMAGE)
+        if guide.stage == "prompt_optimize":
+            return "请直接发送想优化的画面描述（或回复「扩写」「自然语言」「返回」「取消」）。"
         if guide.stage == "prompt":
             if guide.operation == OPERATION_EDIT:
                 return "请发送改图要求（并附上原图或公网图链）。"
@@ -628,10 +640,13 @@ class MengyuAiPlugin(Star):
                 guide.model_index = None
                 yield event.plain_result(format_operation_menu(guide.category))
                 return
-            if guide.stage == "operation":
+            if guide.stage in {"operation", "prompt_optimize"}:
                 guide.stage = "category"
                 guide.category = ""
                 guide.operation = ""
+                guide.optimized_prompt = ""
+                guide.optimized_negative = ""
+                guide.optimized_model = None
                 yield event.plain_result(format_category_menu())
                 return
             if guide.stage == "prompt":
@@ -645,7 +660,7 @@ class MengyuAiPlugin(Star):
             category = parse_category_choice(raw_text)
             if not category:
                 yield event.plain_result(
-                    "没识别到方向，请回复：1 二次元/插画系、2 写实/通用系、3 视频系；回复「取消」退出。"
+                    "没识别到方向，请回复：1 二次元/插画系、2 写实/通用系、3 视频系、4 提示词优化；回复「取消」退出。"
                 )
                 return
             guide.category = category
@@ -653,6 +668,22 @@ class MengyuAiPlugin(Star):
             if category == CATEGORY_VIDEO:
                 self._guides.pop(key, None)
                 yield event.plain_result(format_video_notice())
+                return
+            if category == CATEGORY_PROMPT:
+                guide.operation = OPERATION_PROMPT
+                guide.stage = "prompt_optimize"
+                if guide.prompt:
+                    async for result in self._guide_optimize_prompt(
+                        event, key, guide, guide.prompt, initial=True
+                    ):
+                        yield result
+                    return
+                yield event.plain_result(
+                    "✨ 已进入「提示词优化」模式（不画图、不扣积分）\n"
+                    "请直接发送想优化的画面、角色或 Logo 描述；"
+                    "可顺带写明画风（二次元 / 写实 / 自然语言 / 像素）或 --m 3。\n"
+                    "回复「返回」重选菜单，回复「取消」退出。"
+                )
                 return
             operation = parse_operation_choice(raw_text, allow_index=False)
             if operation:
@@ -698,6 +729,13 @@ class MengyuAiPlugin(Star):
             guide.expires_at = time.monotonic() + GUIDE_TTL
             async for result in self._guide_after_model(
                 event, key, guide, settings
+            ):
+                yield result
+            return
+
+        if guide.stage == "prompt_optimize":
+            async for result in self._guide_optimize_prompt(
+                event, key, guide, raw_text
             ):
                 yield result
             return
@@ -1006,6 +1044,29 @@ class MengyuAiPlugin(Star):
                 return
             yield event.plain_result(self.engine.characters.command(raw_prompt))
             return
+        if command in ('生成提示词', '提示词生成', '生词'):
+            inline = parse_inline_options(arg, max_count=1)
+            if inline.invalid_model:
+                yield event.plain_result(
+                    f"未知模型“{inline.invalid_model}”，请发送 /梦羽 模型 查看可用模型索引（0~14）。"
+                )
+                return
+            if not inline.prompt:
+                yield event.plain_result(
+                    "请在后面填写画面描述，例如：/梦羽 生成提示词 穿和服的丛雨在樱花树下"
+                )
+                return
+            async with self._convert_slots:
+                text = await self._generate_prompt_text(
+                    event,
+                    inline.prompt,
+                    model_index=inline.model_index if inline.model_index is not None else -1,
+                    style=inline.style,
+                    negative=inline.negative_prompt,
+                    enhancement=inline.level,
+                )
+            yield event.plain_result(text)
+            return
         preview = command in ('转换', '预览')
         manual = command == '向导'
         inline = parse_inline_options(arg if preview or manual else raw_prompt, max_count=4)
@@ -1298,9 +1359,10 @@ class MengyuAiPlugin(Star):
         enhancement: int = -1,
         count: int = 1,
     ):
-        """用户明确要求画图、壁纸、头像、插画或修改图片时直接调用一次，不用询问模型或英文标签。
+        """用户明确要求直接画图、壁纸、头像、插画或修改图片时调用一次，不用询问模型或英文标签。
 
         只需 prompt。插件自行选择模型、转换标签、配置参数并发送图片。不可重复提交或虚构链接。
+        若用户只是想“生成/写一段提示词”而不出图，请改用 mengyu_generate_prompt，不要调用本工具。
         不为讨论、评价、教程或视频请求调用。不要自行添加质量词、负面词或采样参数。
 
         Args:
@@ -1420,6 +1482,262 @@ class MengyuAiPlugin(Star):
             use_previous=editing and not attached and not explicit_url,
         ):
             yield result
+
+    @filter.llm_tool(name="mengyu_generate_prompt")
+    async def llm_generate_prompt(
+        self,
+        event: AstrMessageEvent,
+        description: str,
+        model_index: int = -1,
+        style: str = "",
+        prompt_format: str = "tags",
+        enhancement: int = -1,
+    ) -> str:
+        """用户要求帮忙生成、编写、翻译或润色 AI 绘图英文提示词（但不要求实际画图）时调用。
+
+        返回英文正面提示词、负面提示词及推荐参数，不提交生图、不消耗梦羽积分。
+
+        Args:
+            description(string): 用户的画面或主题描述（如角色、服饰、场景、构图、风格、Logo 要求等）。
+            model_index(number): 可选目标模型索引 0~14，默认 -1 自动选择。
+            style(string): 可选画风，如 anime、pixel、pencil、illustration、realistic、logo 等，默认空。
+            prompt_format(string): tags 输出 Danbooru 英文标签（默认），natural 输出英文自然语言描述（适合 Flux/SD3/Logo）。
+            enhancement(number): -1 默认（智能补全），1 忠实转换，2 补全细节，3 创意扩写。
+        """
+        settings = await self._sync_settings()
+        if not settings.enable_llm_tool:
+            return "当前插件已关闭大模型工具，请使用 `/梦羽 生成提示词 <描述>` 指令。"
+        async with self._convert_slots:
+            return await self._generate_prompt_text(
+                event,
+                description,
+                model_index=_tool_int(model_index, -1, -1, 999999),
+                style=style,
+                prompt_format=prompt_format,
+                enhancement=_tool_int(enhancement, -1, -1, 3),
+            )
+
+    async def _generate_prompt_text(
+        self,
+        event: AstrMessageEvent,
+        description: str,
+        *,
+        model_index: int = -1,
+        style: str = "",
+        prompt_format: str = "tags",
+        negative: str | None = None,
+        enhancement: int = -1,
+        state_target: GuideState | None = None,
+    ) -> str:
+        clean_desc = str(description or "").strip()
+        if not clean_desc:
+            return "生成提示词失败：请提供画面或主题描述。"
+        if len(clean_desc) > MAX_PROMPT_LENGTH:
+            return f"生成提示词失败：描述过长（{len(clean_desc)} 字符），请控制在 {MAX_PROMPT_LENGTH} 字符以内。"
+
+        persona = self._config_text("persona_character")
+        if persona:
+            clean_desc = re.sub(
+                r"(?<=画)一?张?你(?!们)|^你(?=穿|戴|坐|站|在|的|拿|抱|和|$)",
+                lambda _: persona,
+                clean_desc,
+            )
+
+        style_text = str(style or "").strip()
+        if style_text.lower() in {"auto", "自动"}:
+            style_text = ""
+        fmt = str(prompt_format or "tags").strip().lower()
+        want_natural = fmt in {"natural", "sentence", "prose", "自然语言"} or bool(
+            re.search(r"英文自然语言|自然语言提示词|flux|sd3|midjourney", f"{clean_desc} {style_text}", re.I)
+        )
+
+        if model_index >= 0:
+            if model_index not in MODELS_BY_INDEX or model_index >= QWEN_EDIT_MODEL_INDEX:
+                return f"无效的模型索引：{model_index}，请使用 0~{QWEN_EDIT_MODEL_INDEX - 1}。"
+            chosen = model_index
+        else:
+            chosen = self.engine.route(clean_desc, style_text)
+            if not want_natural and chosen in {13, Z_IMAGE_MODEL_INDEX}:
+                # 默认「tags」格式保证输出英文 Danbooru 标签，不落到 Z-Image 中文策略。
+                if re.search(r"写实|摄影|真实照片|real|photo", f"{clean_desc} {style_text}", re.I):
+                    want_natural = True
+                else:
+                    chosen = self._config_int("anime_model", 11, 0, 12)
+
+        spec = MODELS_BY_INDEX[chosen]
+        strategy_override = (
+            "english_natural"
+            if (want_natural or chosen in {13, Z_IMAGE_MODEL_INDEX})
+            else ""
+        )
+        level = (
+            max(2, self._config_int("enhancement_level", 2, 0, 3))
+            if enhancement < 0
+            else enhancement
+        )
+        try:
+            prepared = await self.engine.prepare(
+                getattr(event, "unified_msg_origin", "") or "",
+                clean_desc,
+                chosen,
+                level=level,
+                negative=negative,
+                style=style_text,
+                strategy_override=strategy_override,
+                force_convert=True,
+            )
+        except ImageGenerationError as exc:
+            return f"生成提示词失败：{exc}"
+        except Exception:
+            logger.warning("梦羽英文提示词生成异常", exc_info=True)
+            return "生成提示词失败：请检查当前会话的聊天模型是否可用。"
+
+        if state_target is not None:
+            state_target.optimized_prompt = prepared.prompt
+            state_target.optimized_negative = prepared.negative
+            state_target.optimized_model = chosen
+
+        size = prepared.size or spec.size or (832, 1216)
+        steps = spec.recommended_steps if spec.index != Z_IMAGE_MODEL_INDEX else 8
+        cfg_val = spec.cfg if spec.cfg is not None else self._config_float("cfg", 7.0, MIN_CFG, MAX_CFG)
+        lines = [
+            f"✨ 梦羽英文提示词（{format_model_name(chosen)} · {prepared.strategy}）",
+            f"正面：\n{prepared.prompt}",
+        ]
+        if prepared.negative:
+            lines.append(f"负面：\n{prepared.negative}")
+        lines.append(f"建议参数：{size[0]}×{size[1]} · {steps} 步 · CFG {cfg_val:g}")
+        return "\n".join(lines)
+
+    async def _guide_optimize_prompt(
+        self,
+        event: AstrMessageEvent,
+        key: str,
+        guide: GuideState,
+        raw_text: str,
+        *,
+        initial: bool = False,
+    ):
+        text = raw_text.strip()
+        lowered = text.strip(" \t\r\n\u3000。.!！?？,，").lower()
+        if not initial and lowered in {"好了", "完成", "够了", "谢谢", "可以了", "done", "ok"}:
+            self._guides.pop(key, None)
+            yield event.plain_result("👌 已退出提示词优化；需要时再发「梦羽」即可。")
+            return
+
+        if not initial and guide.optimized_prompt and lowered in {"生成", "出图", "画吧", "直接画", "开始画"}:
+            self._guides.pop(key, None)
+            model_idx = guide.optimized_model if guide.optimized_model is not None else 11
+            if model_idx == Z_IMAGE_MODEL_INDEX or guide.prompt_format == "natural":
+                model_idx = 13 if model_idx in {13, Z_IMAGE_MODEL_INDEX} else model_idx
+            spec = MODELS_BY_INDEX[model_idx]
+            size = spec.size or (832, 1216)
+            steps = spec.recommended_steps if model_idx != Z_IMAGE_MODEL_INDEX else 8
+            cfg_val = spec.cfg if spec.cfg is not None else self._config_float("cfg", 7.0, MIN_CFG, MAX_CFG)
+            inline = InlineOptions(
+                prompt=guide.optimized_prompt,
+                model_index=model_idx,
+                negative_prompt=guide.optimized_negative,
+                level=0,
+            )
+            snapshot = Drawing(
+                description=guide.prompt or text,
+                options=inline,
+                model=model_idx,
+                prompt=guide.optimized_prompt,
+                negative=guide.optimized_negative,
+                strategy=guide.prompt_format,
+                level=max(2, guide.enhancement if guide.enhancement >= 0 else 2),
+                width=size[0],
+                height=size[1],
+                steps=steps,
+                cfg=cfg_val,
+                seed=-1,
+                count=1,
+                source="",
+                scene=guide.prompt or text,
+            )
+            async for result in self._handle_request(
+                event,
+                guide.prompt or text,
+                inline=inline,
+                snapshot=snapshot,
+                confirmed=True,
+            ):
+                yield result
+            return
+
+        options = parse_inline_options(text, max_count=1)
+        if options.invalid_model:
+            yield event.plain_result(
+                f"未知模型“{options.invalid_model}”，请检查 --m 参数或继续描述想要的效果。"
+            )
+            return
+
+        desc = options.prompt.strip()
+        if options.model_index is not None:
+            guide.model_index = options.model_index
+        if options.level != -1:
+            guide.enhancement = options.level
+        if options.style:
+            guide.inline = replace(guide.inline, style=options.style) if guide.inline else options
+
+        if not initial and guide.optimized_prompt:
+            if lowered in {"扩写", "详细点", "丰富点", "加细节"}:
+                guide.enhancement = 3
+                desc = guide.prompt
+            elif lowered in {"精简", "忠实", "简单点", "简洁点"}:
+                guide.enhancement = 1
+                desc = guide.prompt
+            elif lowered in {"自然语言", "英文句子", "自然描述"}:
+                guide.prompt_format = "natural"
+                desc = guide.prompt
+            elif lowered in {"标签", "danbooru", "tag", "tags"}:
+                guide.prompt_format = "tags"
+                desc = guide.prompt
+            elif lowered in {"写实", "真实风"}:
+                guide.prompt_format = "natural"
+                guide.model_index = 13
+                desc = guide.prompt
+            elif lowered in {"二次元", "动漫", "插画"}:
+                guide.prompt_format = "tags"
+                guide.model_index = self._config_int("anime_model", 11, 0, 12)
+                desc = guide.prompt
+            elif lowered.startswith(("重来", "重新", "换个")):
+                cleaned = re.sub(r"^(?:重来|重新|换个)[：: ]*", "", desc).strip()
+                if not cleaned:
+                    yield event.plain_result("请发送新的画面描述。")
+                    return
+                desc = cleaned
+            elif desc and re.match(
+                r"^(?:再|多|把|给|加|加上|增加|补充|去掉|移除|不要|换成|改成|换为|改为|背景|衣服|发型|姿势|光线|视角|风格)",
+                desc,
+            ):
+                desc = f"{guide.prompt}；{desc}"
+
+        if not desc:
+            yield event.plain_result("请发送画面描述，或回复「扩写」「自然语言」「取消」。")
+            return
+
+        guide.prompt = desc
+        guide.expires_at = time.monotonic() + GUIDE_TTL
+        async with self._convert_slots:
+            output = await self._generate_prompt_text(
+                event,
+                desc,
+                model_index=guide.model_index if guide.model_index is not None else -1,
+                style=guide.inline.style if guide.inline else "",
+                prompt_format=guide.prompt_format,
+                negative=options.negative_prompt,
+                enhancement=guide.enhancement,
+                state_target=guide,
+            )
+        if output.startswith(("✨ 梦羽英文提示词",)):
+            output += (
+                "\n\n💬 可直接复制使用；继续发「扩写 / 精简 / 自然语言 / 加点樱花」可继续微调，"
+                "回复「生成」直接用这组词出图，或回复「返回」「取消」。"
+            )
+        yield event.plain_result(output)
 
     async def _handle_request(
         self, event, prompt, *args, **kwargs,
