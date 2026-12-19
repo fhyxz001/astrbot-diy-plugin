@@ -29,7 +29,8 @@ const groups=[
  ['论坛资讯','forum',{nga:'NGA 帖子',forum:'论坛推送'}],
  ['绘图工坊','paint',{gpt:'ChatGPT2API',mengyu:'梦羽 AI'}],
  ['图片搜索','image',{sharemoe:'ShareMoe'}],
- ['漫画书架','book',{linkage:'智能联动',library:'本地漫画库',copy:'拷贝漫画'}],
+ ['智能联动','heart',{linkage:'跨模块设置'}],
+ ['漫画书架','book',{library:'本地漫画库',copy:'拷贝漫画'}],
  ['资源下载','download',{azusa:'梓喵 PT',pan:'盘搜 115',gofile:'GoFile',rank:'排行榜'}],
  ['文件监听','folder',{watch:'目录与通知'}],['天气提醒','weather',{weather:'高德天气'}],
  ['配置迁移','migrate',{migration:'旧版插件'}]
@@ -55,7 +56,7 @@ function ask(question,detail){return new Promise(resolve=>{const box=$('#confirm
 function field(module,key,s,value,onEdit,prefix=''){
  const title=labelOf(key,s), name=prefix+key, id=module+'-'+name, row=el('div','row');row.dataset.field=key;const label=el('label','',title);label.htmlFor=id;row.append(label);
  if(module==='nga')label.prepend(icon(({cookie:'lock',hot_count:'heart',pages:'pages',font_path:'font'})[key]));
- if(s.hint&&!s.secret)label.title=s.hint;
+ if(s.hint&&!s.secret){label.title=s.hint;if(module==='linkage')label.append(el('p','hint',s.hint));}
  const write=v=>{invalid.delete(id);onEdit(v);};
  const invalidInput=()=>{invalid.set(id,true);summary()};
  let control;
@@ -114,8 +115,9 @@ function render(key,keep=false){
  }
  $('#tabs [aria-selected=true]').scrollIntoView({block:'nearest',inline:'nearest'});
  const spec=data.schema[key].items;$('#enable').replaceChildren();
- if(spec.enabled){const label=el('span','',draft[key].enabled?'已启用':'未启用');$('#enable').append(label,toggle(draft[key].enabled,'启用'+tabs[key],v=>{label.textContent=v?'已启用':'未启用';mark(key,'enabled',v)}));}
- scroller.replaceChildren();for(const [id,s] of Object.entries(spec))if(id!=='enabled')scroller.append(field(key,id,s,draft[key][id],v=>mark(key,id,v)));
+ const moduleToggle=key!=='linkage'&&spec.enabled;
+ if(moduleToggle){const label=el('span','',draft[key].enabled?'已启用':'未启用');$('#enable').append(label,toggle(draft[key].enabled,'启用'+tabs[key],v=>{label.textContent=v?'已启用':'未启用';mark(key,'enabled',v)}));}
+ scroller.replaceChildren();for(const [id,s] of Object.entries(spec))if(id!=='enabled'||!moduleToggle)scroller.append(field(key,id,s,draft[key][id],v=>mark(key,id,v)));
  scroller.scrollTop=keep?top:0;$('#panel').setAttribute('aria-busy','false');summary();
 }
 function load(payload){data=payload;revision=data.revision;draft=structuredClone(data.values);changes.clear();invalid.clear();$('#version').textContent='版本 '+data.version+'　·　13 个模块';render(current,true)}

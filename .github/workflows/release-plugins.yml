@@ -31,6 +31,11 @@ jobs:
           python -m pip install -r murasame/requirements.txt
           python murasame/check_modules.py
           python murasame/check_settings.py
+          python murasame/check_linkage.py
+          python murasame/check_transfer.py
+          python murasame/check_images.py
+          python murasame/check_forum_bridge.py
+          python murasame/check_library_bridge.py
           mv dist/丛雨工具箱.zip dist/astrbot_plugin_murasame.zip
 
       - name: 保存唯一安装包

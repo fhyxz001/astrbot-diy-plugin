@@ -181,6 +181,7 @@ class MangaPlugin(Star):
         self.config = config if config is not None else {}
         self._session: aiohttp.ClientSession | None = None
         self._cache: FolderCache | None = None
+        self._cache_generation = 0
         self._views: dict[str, ViewContext] = {}
 
     async def terminate(self) -> None:
@@ -234,6 +235,13 @@ class MangaPlugin(Star):
             return True
         return False
 
+    async def refresh_after_download(self, title: str) -> int:
+        """旧快照立即失效；仅返回相似目录数，不推断章节完整性。"""
+        self._cache_generation += 1
+        self._cache = None
+        data = await self._fetch_folders(force_refresh=True)
+        return len(search_folders(data.get('folders') or [], title))
+
     async def _fetch_folders(self, *, force_refresh: bool = False) -> dict:
         """调用远程接口获取漫画库数据（支持短时缓存与 HTTP 连接复用）。"""
         baseurl = normalize_base_url(self.config.get("baseurl", ""))
@@ -241,6 +249,7 @@ class MangaPlugin(Star):
             raise RuntimeError("baseurl 未配置或格式无效，请先在插件配置页填写")
 
         cache_ttl = self._cfg_int("cache_ttl", 60, 0, 600)
+        generation = self._cache_generation
         now = time.monotonic()
         if (
             not force_refresh
@@ -279,7 +288,8 @@ class MangaPlugin(Star):
         if not isinstance(data, dict) or not data.get("ok"):
             raise RuntimeError("接口返回数据异常（ok 不为 true）")
 
-        if cache_ttl > 0:
+        # 下载之前发起的慢查询不能覆盖新快照。
+        if cache_ttl > 0 and generation == self._cache_generation:
             self._cache = FolderCache(baseurl=baseurl, data=data, fetched_at=now)
         return data
 

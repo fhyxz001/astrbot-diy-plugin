@@ -351,7 +351,13 @@ class ChatGpt2ApiImagePlugin(Star):
 
         images = await self._collect_images(event)
         if not images:
-            last_bytes = await self._load_last_generated(key)
+            bridge = getattr(self, '_image_bridge', None)
+            previous = bridge.previous(event) if bridge else None
+            last_bytes = (await previous.read() if previous is not None
+                          else await self._load_last_generated(key))
+            if previous is not None and not last_bytes:
+                yield event.plain_result('上一张成图已不可用，请重新发送原图。')
+                return
             if last_bytes:
                 images = [last_bytes]
             else:
@@ -660,6 +666,9 @@ class ChatGpt2ApiImagePlugin(Star):
 
         if paths:
             self._remember_last_generated(key, paths[0], settings.last_image_ttl)
+            bridge = getattr(self, '_image_bridge', None)
+            if bridge:
+                bridge.generated(event, paths[0], results[0].source, settings.last_image_ttl)
 
         try:
             await self.store.maybe_cleanup()

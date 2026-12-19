@@ -1,8 +1,7 @@
-"""Private, read-only manga discovery. Only the winning source owns follow-ups."""
+"""Private manga discovery. Transfers require explicit, focused admin replies."""
 import asyncio
 import re
 import time
-from collections import OrderedDict
 from dataclasses import dataclass
 
 from astrbot.api import logger
@@ -11,6 +10,7 @@ SEARCH = re.compile(r'^(?:请)?(?:帮我|给我)?(?:搜(?:索)?|找|查)(?:一�
 SWITCH = {'换源', '换个源', '下一个源', '换个来源'}
 LABEL = {'azusa': '梓喵 Azusa', 'copy': '拷贝漫画', 'pan': '盘搜'}
 TTL = 600
+TRANSFER = re.compile(r'/?(?:转存(目录)?[ ]*([0-9]{1,6})|取消转存)')
 
 
 @dataclass
@@ -24,21 +24,84 @@ class Search:
 class MangaRouter:
     def __init__(self, bot):
         self.bot = bot
-        self.sessions = OrderedDict()
 
     @property
     def options(self):
         return self.bot.settings.get('linkage') or {}
 
     def forget(self, event):
-        self.sessions.pop(self.bot._session(event), None)
+        key = self.bot._session(event)
+        self.bot.contexts.drop(key, 'manga')
+        self.bot.contexts.drop(key, 'pan_preview')
+        self.bot.contexts.drop(key, 'pan_directory')
 
     def current(self, event):
         key = self.bot._session(event)
-        s = self.sessions.get(key)
-        if s and s.expires > time.monotonic() and self.bot._owners.get(key, (None,))[0] == s.owner:
+        s = self.bot.contexts.get(key, 'manga')
+        if s and s.expires > time.monotonic() and self.bot.contexts.get(key, 'focus') == s.owner:
             return s
-        self.sessions.pop(key, None)
+        self.forget(event)
+
+    def matches_transfer(self, text):
+        return self.options.get('pan_transfer', False) and TRANSFER.fullmatch(text.strip()) is not None
+
+    def _can_transfer(self, event):
+        return (all(self.options.get(k, False) is True for k in ('enabled', 'pan_fallback', 'pan_transfer'))
+                and event.is_private_chat() and event.is_admin() and 'pan' in self.bot.active)
+
+    async def transfer(self, event, text):
+        match = TRANSFER.fullmatch(text.strip())
+        if not match:
+            return
+        event.stop_event()
+        if not self._can_transfer(event):
+            yield event.plain_result('转存需启用漫画盘搜联动及直接转存，仅管理员私聊可用。')
+            return
+        key = self.bot._session(event)
+        state = self.current(event)
+        items = self.bot.contexts.get(key, 'pan_preview')
+        if not state or state.owner != 'pan_preview' or not items:
+            yield event.plain_result('没有有效的盘搜结果，可能已过期或切换任务，请重新搜漫画。')
+            return
+        if not match[2]:
+            self.bot.contexts.drop(key, 'pan_directory')
+            yield event.plain_result('已取消本次转存。')
+            return
+        from .modules.pan.main import get_configured_dirs, format_dir_prompt
+        module = self.bot.active['pan']
+        dirs = get_configured_dirs(module.config)
+        index = int(match[2])
+        if match[1]:
+            pending = self.bot.contexts.get(key, 'pan_directory')
+            if not pending or pending[1] != dirs:
+                yield event.plain_result('目录选择已失效，请重新回复「转存序号」。')
+                return
+            if not 1 <= index <= len(dirs):
+                yield event.plain_result(f'请回复「转存目录1」至「转存目录{len(dirs)}」。')
+                return
+            item, directory = pending[0], dirs[index - 1]
+        else:
+            self.bot.contexts.drop(key, 'pan_directory')
+            if not 1 <= index <= len(items):
+                yield event.plain_result('资源序号超出范围。')
+                return
+            item = items[index - 1]
+            if not item.is_115_transferable:
+                yield event.plain_result('仅支持 115 分享或 magnet/ed2k 离线链接。')
+                return
+            if len(dirs) > 1:
+                timeout = min(module._get_int_config('select_timeout', 60, minimum=10),
+                              max(1, int(state.expires - time.monotonic())))
+                self.bot.contexts.put(key, 'pan_directory', (item, dirs), ttl=timeout)
+                yield event.plain_result(format_dir_prompt(1, dirs, timeout,
+                    header=f'已选第 {index} 项：{item.title}，请选择 115 目录：',
+                    instruction=f'请在 {timeout} 秒内回复「转存目录2」等，或「取消转存」。'))
+                return
+            directory = dirs[0]
+        # Consume the snapshot before yielding control; duplicate messages cannot replay it.
+        self.forget(event)
+        self.bot.contexts.drop(key, 'focus')
+        yield event.plain_result(await module.run_transfer([item], directory))
 
     async def local_hint(self, event, query, tool):
         library = self.bot.active.get('library')
@@ -71,8 +134,7 @@ class MangaRouter:
         return await client.search(query, max_results=module._get_int_config('max_results', 10, minimum=1),
                                    cloud_types=get_configured_cloud_types(module.config) or None)
 
-    @staticmethod
-    def present(source, module, event, query, data):
+    def present(self, source, module, event, query, data):
         if source == 'copy':
             return module.present_search(event, query, 1, data)
         if source == 'azusa':
@@ -89,11 +151,17 @@ class MangaRouter:
             return ''
         lines = [f'{i}. {item.title}\n{item.url}' + (f' 提取码：{item.password}' if item.password else '')
                  for i, item in enumerate(data, 1)]
+        if self._can_transfer(event):
+            first = next((i for i, item in enumerate(data, 1) if item.is_115_transferable), None)
+            if first:
+                self.bot.contexts.put(self.bot._session(event), 'pan_preview', tuple(data), ttl=TTL)
+                return '\n'.join(lines + [f'10 分钟内回复「转存{first}」等转存至 115（仅配置一个目录时直接执行）。'])
+            return '\n'.join(lines + ['本次没有可转存至 115 的资源。'])
         return '\n'.join(lines + [f'仅展示链接。需要转存请发送 /盘搜 {query}'])
 
     async def search(self, event, keyword='', preference='auto', *, tool=False, switch=False):
         if not self.options.get('enabled'):
-            return '请先在漫画书架中启用智能联动。'
+            return '请先在「智能联动」中开启私聊漫画联动。'
         if not event.is_private_chat():
             return '漫画联动仅支持私聊。'
         key = self.bot._session(event)
@@ -117,9 +185,7 @@ class MangaRouter:
         order = tuple(k for k in order if k in self.bot.active)
         self.bot._focus(event, 'searching')
         state = Search(query, order, expires=time.monotonic() + TTL)
-        self.sessions[key] = state
-        if len(self.sessions) > 1024:
-            self.sessions.popitem(last=False)
+        self.bot.contexts.put(key, 'manga', state, ttl=TTL)
         hint = ''
         if not switch:
             try:
@@ -148,13 +214,14 @@ class MangaRouter:
             state.remaining = order[i+1:]
             state.owner = source if source != 'pan' else 'pan_preview'
             state.expires = time.monotonic() + TTL
+            self.bot.contexts.put(key, 'manga', state, ttl=TTL)
             self.bot._focus(event, state.owner, keep_search=True)
             tip = '\n回复「换个源」继续找。' if state.remaining else ''
             return f'{hint}【{LABEL[source]}】{text}{tip}'
         if self.current(event) is not state:
             return '已切换任务，忽略旧搜索。'
         self.forget(event)
-        self.bot._owners.pop(key, None)
+        self.bot.contexts.drop(key, 'focus')
         if not order:
             return hint + '没有启用的漫画搜索源，请开启梓喵或拷贝漫画。'
         reason = '；暂不可用或未授权：' + '、'.join(unavailable) if unavailable else ''

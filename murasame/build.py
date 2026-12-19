@@ -60,6 +60,11 @@ def wrapper(key, method, decorator, folder, tree):
     guard = ''
     if decorator.startswith('filter.regex('):
         guard += '\n        if command_word(event.get_message_str() or "") in COMMANDS:\n            return'
+        if key == 'forum' and name == 'author_subscribe_reply':
+            guard += '''
+        if (self.contexts.get(self._session(event), 'focus') and
+                not (event.get_message_str() or '').strip().lstrip('/!！').startswith('关注作者')):
+            return'''
     if not is_tool and decorator.startswith(('filter.command(', 'cp.command(', 'filter.regex(')) and key in {'library', 'copy', 'azusa', 'gpt', 'mengyu', 'pan', 'nga', 'sharemoe'}:
         guard += f'\n        self._focus(event, {key!r})'
     body = (f'async for result in {call}:\n            yield result' if generator
@@ -108,11 +113,21 @@ def adapt(folder, key, text):
 
 def build(dist):
     modules, schema, handlers = {}, {}, []
-    schema['linkage'] = {'type': 'object', 'description': '智能联动 · 漫画', 'items': {
+    schema['linkage'] = {'type': 'object', 'description': '智能联动', 'items': {
         'enabled': {'type': 'bool', 'default': False, 'description': '启用私聊漫画联动'},
         'local_check': {'type': 'bool', 'default': True, 'description': '提示本地相似目录'},
         'copy_first': {'type': 'bool', 'default': False, 'description': '默认优先拷贝漫画（关闭则优先梓喵）'},
-        'pan_fallback': {'type': 'bool', 'default': False, 'description': '最后查询盘搜（仅展示，不转存）'},
+        'pan_fallback': {'type': 'bool', 'default': False, 'description': '漫画搜索最后查询盘搜'},
+        'pan_transfer': {'type': 'bool', 'default': False, 'description': '允许管理员私聊直接转存盘搜结果',
+                         'hint': '需开启私聊漫画联动和盘搜兜底。转存1 使用原编号，只有一个目标目录时直接执行。'},
+        'refresh_library': {'type': 'bool', 'default': False, 'description': '拷贝漫画下载后刷新本地漫画库',
+                            'hint': '需要拷贝漫画和本地漫画库。重新读取目录，不触发服务端扫描。'},
+        'forum_expand': {'type': 'bool', 'default': False, 'description': '按编号展开 NGA 热帖',
+                         'hint': '需要论坛推送和 NGA 帖子。在绑定会话发送「展开2」，群聊限管理员。'},
+        'image_bridge': {'type': 'bool', 'default': False, 'description': '搜图编号改图与跨引擎微调',
+                         'hint': '改图3 描述、梦羽改图2 描述；微调使用上次生成图。图片会发送给所选引擎。'},
+        'publish_image': {'type': 'bool', 'default': False, 'description': '允许梦羽通过公开图床中转本地图',
+                          'hint': '仅私聊管理员。需图片联动及 ShareMoe 的 RangPic 配置。将生成公开直链，请求有效期 1 小时，实际由图床决定。'},
     }}
     schema['migration'] = {'type': 'object', 'description': '配置迁移', 'items': {
         'import_once': {'type': 'bool', 'default': False, 'description': '导入旧插件配置',
@@ -165,7 +180,8 @@ def build(dist):
     for asset in sorted((HERE / 'views' / '设置').iterdir()):
         if asset.is_file() and asset.suffix in {'.html', '.css', '.js', '.svg', '.png', '.webp', '.woff2', '.txt'}:
             files[asset.relative_to(HERE).as_posix()] = asset.read_bytes()
-    for name in ('metadata.yaml', 'requirements.txt', 'README.md', 'settings_view.py', 'linkage.py'):
+    for name in ('metadata.yaml', 'requirements.txt', 'README.md', 'settings_view.py', 'linkage.py',
+                 'contexts.py', 'images.py', 'forum_bridge.py', 'library_bridge.py'):
         files[name] = (HERE / name).read_text('utf-8')
     for path, source in files.items():
         if path.endswith('.py'):

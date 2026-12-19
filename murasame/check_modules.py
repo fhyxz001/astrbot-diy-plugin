@@ -8,7 +8,7 @@ import tempfile
 import types
 import zipfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from check_rank import Event, Star, register
 
@@ -78,6 +78,71 @@ async def check_routes(bot):
     print('Explicit commands, follow-ups, image prompts and group separation OK')
 
 
+async def check_contexts(bot):
+    from astrbot_plugin_murasame.contexts import ContextStore
+    from astrbot_plugin_murasame.modules.sharemoe.main import RangPicClient
+    from io import BytesIO
+    from PIL import Image
+
+    now = 0
+    store = ContextStore(2, lambda: now)
+    store.put('u', 'image', 1, ttl=1)
+    store.put('u', 'forum', 2)
+    assert store.get('u', 'image') == 1
+    store.put('v', 'image', 3)
+    assert store.get('u', 'forum') is None
+    now = 1
+    assert store.get('u', 'image') is None and store.get('v', 'image') == 3
+
+    e = Event('1')
+    e.is_private_chat = lambda: True
+    e.is_admin = lambda: True
+    session = bot._session(e)
+    forum = bot.active['forum']
+    nga = bot.active['nga']
+    assert bot.active['copy'].on_chapters_saved == bot.library_bridge.refresh
+    assert bot.active['sharemoe']._image_bridge is bot.images
+    bot._focus(e, 'rank')
+    async def subscribe(event):
+        yield 'subscribed'
+    with patch.object(forum, 'author_subscribe_reply', subscribe):
+        assert not [r async for r in bot.forum_author_subscribe_reply(e)]
+        assert [r async for r in bot.forum_author_subscribe_reply(Event('关注作者1'))] == ['subscribed']
+    with patch.object(nga, 'preview_tid', AsyncMock()) as preview:
+        forum.state.bound_umos.append(e.unified_msg_origin)
+        forum.on_nga_list(e.unified_msg_origin, ('https://bbs.nga.cn/read.php?tid=123',))
+        e.text = e.message_str = '展开1'
+        assert not [r async for r in bot.route_message(e)] and e.stopped
+        preview.assert_awaited_once_with(e, '123')
+        assert bot.contexts.get(session, 'focus') == 'rank'
+
+    buf = BytesIO()
+    Image.new('RGB', (1, 1)).save(buf, 'PNG')
+    data = buf.getvalue()
+    batch = bot.images.begin(e)
+    bot.images.sent(batch, 2, data, '')
+    bot._focus(e, 'copy')
+    async def request(event, prompt, **kw):
+        assert not kw['settings'].show_progress_hint
+        assert kw['images'] == [data] and prompt == '夜景'
+        yield 'edited'
+    with patch.object(bot.active['gpt'], '_handle_request', request):
+        assert [r async for r in bot.route_message(Event('改图2 夜景'))] == ['edited']
+    source = bot.active['sharemoe']
+    with patch.object(source, '_settings') as settings, patch.object(RangPicClient, 'upload_bytes', return_value='https://example.org/a.png') as upload:
+        settings.return_value.allowed_user_ids = []
+        settings.return_value.rangpic_use_proxy = False
+        assert not await bot.publish_image(e, data)
+        bot.settings['linkage']['publish_image'] = True
+        e.is_admin = lambda: False
+        assert not await bot.publish_image(e, data)
+        upload.assert_not_called()
+        e.is_admin = lambda: True
+        assert await bot.publish_image(e, data) == 'https://example.org/a.png'
+        assert upload.call_count == 1 and upload.call_args.kwargs['expires_hours'] == 1
+    print('Packaged context isolation, numeric dispatch, bridge binding and opt-in uploads OK')
+
+
 async def run(root):
     archive = Path(__file__).resolve().parents[1] / 'dist' / '丛雨工具箱.zip'
     sys.path.insert(0, str(archive))
@@ -93,6 +158,7 @@ async def run(root):
     settings['watch']['watch_items'] = []
     settings['weather']['daily_push_enabled'] = False
     settings['weather']['evening_forecast_enabled'] = False
+    settings['linkage'] = dict(image_bridge=True, forum_expand=True, refresh_library=True)
     bot = Murasame(MagicMock(), settings)
     try:
         await bot.initialize()
@@ -100,6 +166,7 @@ async def run(root):
         for instance in bot.active.values():
             assert instance.context is bot.context and instance.logger
         await check_routes(bot)
+        await check_contexts(bot)
     finally:
         await bot.terminate()
     assert not bot.active

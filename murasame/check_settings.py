@@ -35,6 +35,9 @@ async def check(folder):
     await config.save_config_async({})
     view = SettingsView(config)
     snap = view.snapshot()
+    assert snap['version'] == '1.3.0'
+    switches = ('refresh_library','forum_expand','image_bridge','publish_image','pan_transfer')
+    assert all(snap['values']['linkage'][key] is False for key in switches)
     assert marker not in json.dumps(snap)
     rev = snap['revision']
     for bad in [{'nga': {'hot_count': 0}}, {'nga': {'hot_count': True}}, {'weather': {'missing': 1}},
@@ -43,9 +46,11 @@ async def check(folder):
         result = await view.apply({'revision': rev, 'patch': bad})
         assert result['status'] == 'error' and view.revision() == rev
     valid = {'nga': {'hot_count': 10}, 'weather': {'city': '杭州'},
+             'linkage': {key: True for key in switches},
              'watch': {'watch_items': [{'__template_key': 'folder', 'folder_path': '/demo', 'enabled': True}]}}
     result = await view.apply({'revision': rev, 'patch': valid})
     assert result['status'] == 'ok' and config['nga']['cookie'] == marker
+    assert all(config['linkage'][key] is True for key in switches)
     assert config['weather']['city'] == '杭州' and config['nga']['hot_count'] == 10
     assert marker not in json.dumps(result)
     assert (await view.apply({'revision': rev, 'patch': valid}))['status'] == 'error'

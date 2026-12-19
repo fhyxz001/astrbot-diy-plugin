@@ -813,7 +813,7 @@ _SOURCE_ICONS = {"nga": "🏛️", "xhh": "🎮", "xiaoheihe": "🎮", "nanplus"
 _NUMBER_EMOJI = ["0️⃣","1️⃣","2️⃣","3️⃣","4️⃣","5️⃣","6️⃣","7️⃣","8️⃣","9️⃣","🔟"]
 
 
-def build_text_list_text(parsed: ParsedTextName, body_text: str) -> str:
+def build_text_list_text(parsed: ParsedTextName, body_text: str, *, links: list[str] | None = None) -> str:
     """拼纯文字清单推送文字（卡片版）：图标标题 + 分隔线 + 每条空行分隔。
 
     清单格式不变（序号. 标题 / 链接行 / （总结）行），只改微信呈现：
@@ -836,6 +836,9 @@ def build_text_list_text(parsed: ParsedTextName, body_text: str) -> str:
     header = f"{icon} {parsed.batch_label} · {len(entries)}条"
     out = [header, "━━━━━━━━"]
     for i, e in enumerate(entries, 1):
+        if links is not None:
+            # 与实际发送编号对齐，缺链不能让后续帖子前移。
+            links.append(e["link"])
         num = _NUMBER_EMOJI[i] if i < len(_NUMBER_EMOJI) else f"{i}."
         out.append(f"{num} {e['title']}")
         if e["summary"]:
@@ -1081,8 +1084,8 @@ _APPENDIX_PREFIXES = ("实况图附带", "原帖附带", "关注提示")
 # 第一张图 COM 末尾，插件推送成功后存档，用户在绑定会话回复纯数字
 # 即可订阅对应作者。旧批次没有此行时不报错、数字回复不处理。
 AUTHOR_MAP_PREFIX = "作者映射："
-# 纯数字回复（订阅作者）：工具箱构建层要求 regex 模式是模块级常量。
-AUTHOR_REPLY_RE = r"^\s*\d{1,2}(?:[\s,，、]+\d{1,2})*\s*$"
+# 兼容纯数字回复及明确订阅指令，供工具箱构建层提取。
+AUTHOR_REPLY_RE = r"^\s*(?:关注作者\s*)?(\d{1,2}(?:[\s,，、]+\d{1,2})*)\s*$"
 _NUMBERED_LINE_RE = re.compile(r"^\d{1,2}\s*[.、)]\s*(.+)$")
 
 
@@ -1909,6 +1912,7 @@ class ForumPosterPlugin(Star):
         if umo in self.state.bound_umos:
             self.state.bound_umos.remove(umo)
             self.state.save()
+            self._notify_nga_list(umo, ())
             yield event.plain_result("已解绑本会话，不再推送论坛热帖图。")
         else:
             yield event.plain_result("本会话还没有绑定过论坛推送。")
@@ -1961,9 +1965,9 @@ class ForumPosterPlugin(Star):
     # -------------------------------------------------------- 作者订阅
     @filter.regex(AUTHOR_REPLY_RE)
     async def author_subscribe_reply(self, event: AstrMessageEvent):
-        """绑定会话回复纯数字（如「1 3 5」）订阅对应作者。
+        """绑定会话回复「关注作者1 3」或纯数字「1 3」订阅对应作者。
 
-        防误触发：只认绑定会话、纯数字格式、最近一批推送在时间窗内、
+        防误触发：只认绑定会话、编号列表、最近一批推送在时间窗内、
         且编号全部在该批作者映射里；任一不满足就静默放行不处理。
         """
         settings = self._settings()
@@ -1980,7 +1984,10 @@ class ForumPosterPlugin(Star):
             hours=settings.author_subscribe_window_hours
         ):
             return
-        numbers = re.findall(r"\d{1,2}", event.get_message_str() or "")
+        match = re.fullmatch(AUTHOR_REPLY_RE, event.get_message_str() or "")
+        if not match:
+            return
+        numbers = re.findall(r"\d{1,2}", match[1])
         # 去重保序
         numbers = list(dict.fromkeys(str(int(n)) for n in numbers))
         result = self.author_store.subscribe(
@@ -2009,7 +2016,7 @@ class ForumPosterPlugin(Star):
         ]
         if not authors:
             yield event.plain_result(
-                "还没有订阅作者。推送后回复笔记编号（如「1 3」）即可关注对应作者。"
+                "还没有订阅作者。推送后回复「关注作者1 3」即可关注对应作者。"
             )
             return
         lines = [f"已订阅作者（{len(authors)} 位）："]
@@ -2713,6 +2720,15 @@ class ForumPosterPlugin(Star):
         )
         return True, len(paths)
 
+    def _notify_nga_list(self, umo, links):
+        callback = getattr(self, "on_nga_list", None)
+        if callback:
+            try:
+                callback(umo, links)
+            except Exception as exc:
+                # 可选联动失败不应导致已推送清单重发。
+                logger.warning("NGA 清单联动失败：%s", type(exc).__name__)
+
     async def _push_text_list(
         self, text_list: TextList, settings: Settings
     ) -> tuple[bool, int]:
@@ -2724,8 +2740,9 @@ class ForumPosterPlugin(Star):
         """
         local = text_list.local
         record = self.state.seen.setdefault(local.key, {})
+        links = [] if text_list.parsed.source == "nga" else None
         chunks = split_body_chunks(
-            build_text_list_text(text_list.parsed, text_list.body_text)
+            build_text_list_text(text_list.parsed, text_list.body_text, links=links)
         )
         already_sent = set(record.get("pushed_umos") or [])
         for umo in list(self.state.bound_umos):
@@ -2771,6 +2788,9 @@ class ForumPosterPlugin(Star):
             if umo not in pushed_umos:
                 pushed_umos.append(umo)
             self.state.save()
+
+            if links is not None:
+                self._notify_nga_list(umo, tuple(links))
 
         record["status"] = "pushed"
         record["pushed_at"] = datetime.now(timezone.utc).isoformat()

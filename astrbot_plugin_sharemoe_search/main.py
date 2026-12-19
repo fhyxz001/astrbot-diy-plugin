@@ -693,6 +693,7 @@ class ShareMoeClient:
         self.timeout = timeout
         self.proxy = proxy
         self._opener = build_opener(proxy)
+        self.download_urls: dict[int, str] = {}
 
     def _headers(self) -> dict:
         return {
@@ -893,6 +894,7 @@ class ShareMoeClient:
                     "%s 下载完成 id=%d host=%s size=%.1fKB 耗时=%.1fs",
                     LOG_PREFIX, illust.id, host, len(data) / 1024,
                     time.monotonic() - t0)
+                self.download_urls[illust.id] = url
                 return data, ext
             except Exception as exc:  # noqa: BLE001 - 换下一个代理候选
                 last_error = exc
@@ -1052,7 +1054,7 @@ class RangPicClient:
             raise RangPicError("图床登录失败，请检查账号密码")
         self._logged_in = True
 
-    def upload_bytes(self, data: bytes, filename: str) -> str:
+    def upload_bytes(self, data: bytes, filename: str, *, expires_hours: int = 0) -> str:
         """上传一张图，返回直链；失败抛 RangPicError。"""
         settings = self.settings
         if not settings.rangpic_configured:
@@ -1063,7 +1065,7 @@ class RangPicClient:
         boundary = f"----sharemoe-search-{uuid.uuid4().hex}"
         content_type = (mimetypes.guess_type(filename)[0]
                         or "application/octet-stream")
-        fields = {"privacy": "public", "expires_hours": "0"}  # 0=不过期
+        fields = {"privacy": "public", "expires_hours": str(expires_hours)}  # 0=不过期
         chunks: list[bytes] = []
         for name, value in fields.items():
             chunks.append((
@@ -1566,8 +1568,10 @@ class ShareMoeSearchPlugin(Star):
         # after_message_sent 阶段调用 stop_event()，框架不会再继续推进当前
         # async generator，放在 yield 之后的代码将永远不会被执行。
         session = event.unified_msg_origin
+        bridge = getattr(self, '_image_bridge', None)
+        batch = bridge.begin(event) if bridge else None
         bg_task = asyncio.create_task(
-            self._run_search_with_watchdog(session, settings, keyword, count))
+            self._run_search_with_watchdog(session, settings, keyword, count, batch))
         bg_tasks = self._get_bg_tasks()
         bg_tasks.add(bg_task)
         bg_task.add_done_callback(bg_tasks.discard)
@@ -1577,9 +1581,9 @@ class ShareMoeSearchPlugin(Star):
         await bg_task
 
     async def _run_search_with_watchdog(
-        self, session: str, settings: Settings, keyword: str, count: int
+        self, session: str, settings: Settings, keyword: str, count: int, batch=None
     ) -> None:
-        stage = {"text": "搜索虾萌接口"}
+        stage = {"text": "搜索虾萌接口", "batch": batch}
         task = asyncio.create_task(
             self._do_search(session, settings, keyword, count, stage))
         try:
@@ -1837,6 +1841,9 @@ class ShareMoeSearchPlugin(Star):
         if not settings.allow_r18 and stats.get("filtered_r18"):
             manifest += ("\n（另有成人向结果被 allow_r18 关闭过滤，"
                          "开启后 R18 图会传图床回直链）")
+        batch = stage.get('batch')
+        if batch:
+            manifest += '\n可按清单编号编辑已发送的普通图片：改图3 描述 / 梦羽改图2 描述。'
         await self._send_text(session, manifest)
         logger.info("%s 清单已发送 keyword=%r 共 %d 张，开始并发下载",
                     LOG_PREFIX, keyword, len(illusts))
@@ -1857,12 +1864,12 @@ class ShareMoeSearchPlugin(Star):
 
         out_dir = self._data_dir / "downloads" / uuid.uuid4().hex[:12]
         out_dir.mkdir(parents=True, exist_ok=True)
-        image_items: list[tuple[Illust, Path]] = []
+        image_items: list[tuple[int, Illust, Path, bytes]] = []
         r18_jobs: list[tuple[Illust, bytes, str]] = []
         failures: list[str] = []
         sent_ids: list[int] = []
         try:
-            for illust, result in zip(illusts, results):
+            for number, (illust, result) in enumerate(zip(illusts, results), 1):
                 if isinstance(result, Exception):
                     logger.warning("%s id=%d 下载最终失败：%s",
                                    LOG_PREFIX, illust.id, result)
@@ -1875,7 +1882,7 @@ class ShareMoeSearchPlugin(Star):
                     continue
                 path = out_dir / f"pixiv_{illust.id}{ext}"
                 path.write_bytes(data)
-                image_items.append((illust, path))
+                image_items.append((number, illust, path, data))
 
             # 先发非 R18 图，每成功发送一张立即记录去重历史。
             stage["text"] = "发送图片"
@@ -1883,7 +1890,7 @@ class ShareMoeSearchPlugin(Star):
                 getattr(self._send_image, "__func__", None)
                 is ShareMoeSearchPlugin._send_image
             )
-            for idx, (illust, path) in enumerate(image_items):
+            for idx, (number, illust, path, data) in enumerate(image_items):
                 if idx > 0 and is_real_sender:
                     await asyncio.sleep(0.6)
                 send_res = await self._send_image(session, path)
@@ -1892,6 +1899,8 @@ class ShareMoeSearchPlugin(Star):
                         f"{illust.title}：图片发送失败（平台上传异常，可稍后再试）")
                 else:
                     sent_ids.append(illust.id)
+                    if batch:
+                        self._image_bridge.sent(batch, number, data, client.download_urls.get(illust.id, ''))
             logger.info("%s 图片发送完成 %d/%d 张",
                         LOG_PREFIX, len(sent_ids), len(image_items))
         finally:

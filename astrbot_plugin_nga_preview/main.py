@@ -26,6 +26,18 @@ class NgaPreview(Star):
         if not tid:
             return
         event.stop_event()
+        await self.preview_tid(event, tid)
+
+    @staticmethod
+    def topic_id(url):
+        if re.fullmatch(nga.LINK, url):
+            return nga.extract_tid(url)
+        return None
+
+    async def preview_tid(self, event, tid):
+        """原始链接与清单编号共用相同的凭证检查、限流和发送逻辑。"""
+        if not re.fullmatch(r'[1-9][0-9]{0,14}', tid):
+            return
         cookie = re.sub(r'^cookie:\s*', '', str(self.config.get('cookie') or '').strip(), flags=re.I)
         if not cookie or '=' not in cookie or '\n' in cookie or '\r' in cookie:
             await self.send_text(event, '请先在 NGA 帖子预览的插件设置中填写单行 Cookie。')

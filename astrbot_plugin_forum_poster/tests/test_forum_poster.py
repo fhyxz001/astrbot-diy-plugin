@@ -195,7 +195,7 @@ async def run_v122_tests() -> None:
         and len(merged.chain) == 1
         and len(merged.chain[0].nodes) == 3
         and merged.chain[0].nodes[0].content[0].text == "清单文字"
-        and merged.chain[0].nodes[1].content[0].file == "/tmp/a.jpg",
+        and merged.chain[0].nodes[1].content[0].file == str(Path("/tmp/a.jpg")),
         "合并转发链：文字节点+图片节点装进一个 Nodes",
     )
     check(
@@ -796,7 +796,7 @@ async def run_v180_tests() -> None:
         (data_dir / "state.json").write_text(
             "{"
             '"version": 2, "baseline_done": true, "baseline_dir": "'
-            + str(watch)
+            + watch.as_posix()
             + '", "bound_umos": ["test:private:1"], "seen": {},'
             ' "email_seen": {"a": {"status": "pending"}},'
             ' "email_bodies": {"b": {"text": "x"}},'
@@ -1039,12 +1039,16 @@ async def run_v1100_tests() -> None:
         )
         event, out = await reply("1")
         check(out and "已在关注列表：作者甲" in out[0], "重复订阅不重复建档")
+        event, out = await reply("关注作者1 2")
+        check(event.stopped and "已在关注列表：作者甲、作者乙" in out[0], "明确订阅指令解析多个编号")
+        event, out = await reply("关注作者123")
+        check(not event.stopped and not out, "不拆分超长编号")
         event, out = await reply("9")
         check(not event.stopped and not out, "编号不在映射里静默放行")
         event, out = await reply("1", umo="other:private:9")
         check(not event.stopped and not out, "非绑定会话数字不处理")
         check(
-            len(plugin.author_store.data["queue"]) == 2
+            [entry["numbers"] for entry in plugin.author_store.data["queue"]] == [["1", "2"], ["1"], ["1", "2"]]
             and plugin.author_store.data["authors"]["a1"]["status"] == "active",
             "订阅事件进同步队列、作者库落盘",
         )

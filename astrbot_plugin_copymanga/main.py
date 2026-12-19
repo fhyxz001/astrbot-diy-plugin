@@ -227,6 +227,7 @@ class CopyMangaPlugin(Star):
         self._catalog_cache: dict[str, CachedCatalog] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._task_progress: dict[str, TaskProgress] = {}
+        self.on_chapters_saved = None  # 可选的宿主回调，独立运行时不依赖漫画库。
 
         logger.info("拷贝漫画插件已加载，下载目录：%s", self.download_root)
 
@@ -742,6 +743,7 @@ class CopyMangaPlugin(Star):
         group_override: str = "",
     ) -> None:
         progress: TaskProgress | None = None
+        cancelled = False
         try:
             path_word, chapter_uuid = await self._resolve_target(key, target)
             path_word, comic_data = await self._load_comic(path_word, target)
@@ -868,6 +870,7 @@ class CopyMangaPlugin(Star):
             )
             await self._send(umo, "\n".join(lines))
         except asyncio.CancelledError:
+            cancelled = True
             if progress is not None and progress.cancelled_by_user:
                 await self._send(
                     umo,
@@ -882,6 +885,17 @@ class CopyMangaPlugin(Star):
             await self._send(umo, f"下载中止：{exc}")
         finally:
             self._task_progress.pop(key, None)
+            # 每批只刷新一次，包括部分成功后中止的任务。插件卸载时不再访问其他服务。
+            callback = getattr(self, 'on_chapters_saved', None)
+            if callback and progress and progress.downloaded > 0 and (
+                not cancelled or progress.cancelled_by_user
+            ):
+                try:
+                    note = await callback(progress.comic_title)
+                    if note:
+                        await self._send(umo, note)
+                except Exception as exc:
+                    logger.warning('下载后联动异常：%s', type(exc).__name__)
 
     async def _load_comic(
         self, path_word: str, target: str

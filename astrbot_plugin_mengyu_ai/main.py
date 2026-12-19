@@ -426,12 +426,22 @@ class MengyuAiPlugin(Star):
             return
 
         source_url = inline.image_source or ""
+        components = []
         if not source_url:
             components = self._extract_image_components(event)
             if components:
                 source_url, _ = self._pick_url_from_components(
                     components, settings.base_url
                 )
+        bridge = getattr(self, '_image_bridge', None)
+        previous = bridge.previous(event) if bridge and not source_url and not components else None
+        if previous is not None:
+            async for result in self._handle_request(
+                event, inline.prompt, require_image=True, bridge_image=previous,
+                inline=inline, settings=settings,
+            ):
+                yield result
+            return
         if not source_url:
             source_url = self._get_last_generated_url(key)
 
@@ -623,6 +633,7 @@ class MengyuAiPlugin(Star):
         require_image: bool = False,
         image_source: str = "",
         *,
+        bridge_image=None,
         inline: InlineOptions | None = None,
         settings: RuntimeSettings | None = None,
         fallback_notice: str = "",
@@ -662,7 +673,7 @@ class MengyuAiPlugin(Star):
                 self._pick_url_from_components(components, settings.base_url)
             )
 
-        if require_image and not resolved_source and not had_local_only_image:
+        if bridge_image is None and require_image and not resolved_source and not had_local_only_image:
             recent_url, recent_local_only = self._consume_recent_incoming_url(
                 key, settings.base_url
             )
@@ -701,7 +712,7 @@ class MengyuAiPlugin(Star):
             return
 
         needs_source = is_edit_mode or spec.requires_image_source
-        if needs_source and not resolved_source:
+        if bridge_image is None and needs_source and not resolved_source:
             if had_local_only_image:
                 yield event.plain_result(
                     "未能从附带图片中获取到可公网访问的图片 URL（仅收到本地/内网图片）。\n"
@@ -734,6 +745,15 @@ class MengyuAiPlugin(Star):
         if remaining:
             yield event.plain_result(f"冷却中，请 {remaining} 秒后再试。")
             return
+
+        if bridge_image is not None:
+            resolved_source = await self._image_bridge.public_url(
+                event, bridge_image, self, settings.base_url,
+            )
+            if not resolved_source:
+                await self._restore_cooldown(cooldown_key, prev_cooldown)
+                yield event.plain_result('梦羽需要有效的公网图片链接。请改用 ChatGPT2API，或指定 --img 公网图链。')
+                return
 
         req_count = (
             inline.count
@@ -867,6 +887,9 @@ class MengyuAiPlugin(Star):
             self._remember_last_generated(
                 key, paths[0], last_url, settings.last_image_ttl
             )
+            bridge = getattr(self, '_image_bridge', None)
+            if bridge:
+                bridge.generated(event, paths[0], generated[0].source, settings.last_image_ttl)
 
         try:
             await self.store.maybe_cleanup()
@@ -1023,6 +1046,10 @@ class MengyuAiPlugin(Star):
                         item for item in chain if isinstance(item, Image)
                     )
         return components
+
+    @classmethod
+    def bridge_url_allowed(cls, url: str, base_url: str) -> bool:
+        return is_public_http_url(url) and cls._is_acceptable_image_url(url, base_url)
 
     @staticmethod
     def _is_acceptable_image_url(url: str, base_url: str) -> bool:

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator
 
@@ -256,6 +258,7 @@ def format_dir_prompt(
     dirs: list[TargetDirEntry],
     timeout_sec: int,
     header: str | None = None,
+    *, instruction: str | None = None,
 ) -> str:
     """Format configured 115 directories for interactive user selection."""
     title = header or f"📁 请选择要转存到的 115 目录（已选 {selected_count} 项资源）："
@@ -268,7 +271,7 @@ def format_dir_prompt(
 
     lines.append("")
     lines.append(
-        f"👉 请在 {timeout_sec} 秒内回复目录序号（如 `1`），或直接输入以 `/` 开头的自定义路径，回复「取消」退出。"
+        instruction or f"👉 请在 {timeout_sec} 秒内回复目录序号（如 `1`），或直接输入以 `/` 开头的自定义路径，回复「取消」退出。"
     )
     return "\n".join(lines)
 
@@ -341,6 +344,22 @@ def format_transfer_results(
     return "\n".join(lines)
 
 
+@dataclass
+class RoutedSelection:
+    dirs: list[TargetDirEntry]
+    timeout: int
+    items: list[PanSouResource] | None = None
+    selected: list[PanSouResource] | None = None
+    links: list[str] | None = None
+    expires: float = 0
+
+    def prompt(self, header=None):
+        return format_dir_prompt(
+            len(self.selected or self.links or []), self.dirs, self.timeout, header,
+            instruction=f"👉 请在 {self.timeout} 秒内回复目录序号或「目录 /自定义路径」，回复「取消」退出。",
+        )
+
+
 class Pansou115Plugin(Star):
     """AstrBot plugin for searching 115 resources via PanSou and saving to 115 Cloud."""
 
@@ -349,6 +368,90 @@ class Pansou115Plugin(Star):
         self.config = config
         self._pansou_client: PanSouClient | None = None
         self._pansou_cfg_key: tuple[str, str, str, str, int] | None = None
+        # Standalone installs keep the AstrBot waiter. The toolbox dispatches
+        # only focused replies so a waiter cannot consume another command.
+        self.use_routed_selection = False
+        self._selections = OrderedDict()
+
+    @staticmethod
+    def _selection_key(event):
+        return event.unified_msg_origin, str(event.get_sender_id())
+
+    def clear_selection(self, event):
+        self._selections.pop(self._selection_key(event), None)
+
+    def _abort_selection(self, event, state):
+        if state and self._selections.get(self._selection_key(event)) is state:
+            self.clear_selection(event)
+
+    def _begin_selection(self, event, dirs, timeout):
+        if not self.use_routed_selection:
+            return None
+        self.clear_selection(event)
+        state = RoutedSelection(dirs, timeout)
+        self._selections[self._selection_key(event)] = state
+        if len(self._selections) > 1024:
+            self._selections.popitem(last=False)
+        return state
+
+    async def run_transfer(self, items, directory):
+        try:
+            outcomes = await self._transfer_selected(items, directory.target)
+            return format_transfer_results(outcomes, directory.label)
+        except Cloud115Error as exc:
+            return f"❌ 115 转存失败：{exc}"
+        except Exception as exc:
+            logger.error("115 transfer failed: %s", type(exc).__name__)
+            return "❌ 转存结果未确认，请检查 115 网盘。"
+
+    async def handle_selection(self, event, text):
+        state = self._selections.get(self._selection_key(event))
+        if state is None:
+            return
+        text = text.strip()
+        path = re.fullmatch(r"目录\s+(/[^\r\n]*)", text)
+        cancel = is_cancel_command(text)
+        if not (cancel or path or re.fullmatch(r"[0-9][0-9 ,，、;；]*", text)):
+            return
+        if not state.expires and not cancel:
+            return
+        event.stop_event()
+        if cancel or time.monotonic() >= state.expires:
+            self.clear_selection(event)
+            yield event.plain_result("已取消盘搜操作。" if cancel else "盘搜选择已过期，请重新发起。")
+            return
+        try:
+            if state.selected is None and state.items:
+                if path:
+                    raise ValueError("请先选择资源序号。")
+                chosen = [state.items[n - 1] for n in parse_selection(text, len(state.items))]
+                if not any(item.is_115_transferable for item in chosen):
+                    raise ValueError("请选择 115 分享或 magnet/ed2k 离线链接。")
+                state.selected = chosen
+                if len(state.dirs) > 1:
+                    state.expires = time.monotonic() + state.timeout
+                    yield event.plain_result(state.prompt())
+                    return
+                directory = state.dirs[0]
+            else:
+                directory = parse_dir_choice(path[1] if path else text, state.dirs)
+        except ValueError:
+            tip = "目录序号或「目录 /自定义路径」" if state.selected or state.links else "可转存的资源序号"
+            yield event.plain_result(f"请选择有效的{tip}，或回复「取消」。")
+            return
+        self.clear_selection(event)  # consume before network I/O
+        if state.links:
+            try:
+                result = await self._submit_offline_links(state.links, directory.target)
+                reply = format_offline_results(result, directory.label)
+            except Cloud115Error as exc:
+                reply = f"❌ 115 云上传失败：{exc}"
+            except Exception as exc:
+                logger.error("115 offline upload failed: %s", type(exc).__name__)
+                reply = "❌ 云上传结果未确认，请检查 115 网盘。"
+        else:
+            reply = await self.run_transfer(state.selected, directory)
+        yield event.plain_result(reply)
 
     async def terminate(self) -> None:
         """Release cached HTTP client resources when AstrBot unloads the plugin."""
@@ -529,16 +632,28 @@ class Pansou115Plugin(Star):
         self, event: AstrMessageEvent, links: list[str]
     ) -> AsyncGenerator[object, None]:
         """Handle magnet/ed2k cloud upload, prompting for folder when > 1 configured."""
+        dirs = get_configured_dirs(self.config)
+        select_timeout = self._get_int_config("select_timeout", 60, minimum=10)
+        state = self._begin_selection(event, dirs, select_timeout)
         try:
             client_check = self._create_115_client()
             await client_check.close()
         except Cloud115Error as exc:
+            self._abort_selection(event, state)
             yield event.plain_result(f"❌ 115 云上传失败：{exc}")
             event.stop_event()
             return
 
-        dirs = get_configured_dirs(self.config)
-        select_timeout = self._get_int_config("select_timeout", 60, minimum=10)
+        if state:
+            if self._selections.get(self._selection_key(event)) is not state:
+                return
+            if len(dirs) > 1:
+                state.links = links
+                state.expires = time.monotonic() + select_timeout
+                event.stop_event()
+                yield event.plain_result(state.prompt(f"☁️ 检测到 {len(links)} 条离线链接，请选择要云上传到的 115 目录："))
+                return
+            self.clear_selection(event)
 
         if len(dirs) <= 1:
             chosen_dir = dirs[0]
@@ -677,6 +792,7 @@ class Pansou115Plugin(Star):
         show_source = bool(self.config.get("show_source", True))
         cloud_types = get_configured_cloud_types(self.config)
         dirs = get_configured_dirs(self.config)
+        state = self._begin_selection(event, dirs, select_timeout)
 
         try:
             pansou = await self._get_pansou_client()
@@ -686,15 +802,26 @@ class Pansou115Plugin(Star):
                 cloud_types=cloud_types or None,
             )
         except PanSouError as exc:
+            self._abort_selection(event, state)
             yield event.plain_result(f"❌ 盘搜搜索失败：{exc}")
             event.stop_event()
             return
         except Exception as exc:  # pragma: no cover - defensive guard
+            self._abort_selection(event, state)
             logger.error(f"Unexpected error during PanSou search: {exc}")
             yield event.plain_result(f"❌ 搜索发生异常：{exc}")
             event.stop_event()
             return
 
+        if state:
+            if self._selections.get(self._selection_key(event)) is not state:
+                return
+            if any(item.is_115_transferable for item in items):
+                state.items = items
+                state.expires = time.monotonic() + select_timeout
+            else:
+                self.clear_selection(event)
+            event.stop_event()
         if not items:
             yield event.plain_result(f"未在盘搜中找到「{keyword}」相关的资源。")
             event.stop_event()
@@ -709,7 +836,7 @@ class Pansou115Plugin(Star):
             )
         )
 
-        if not any(item.is_115_transferable for item in items):
+        if state or not any(item.is_115_transferable for item in items):
             event.stop_event()
             return
 
@@ -722,21 +849,8 @@ class Pansou115Plugin(Star):
             chosen_dir: TargetDirEntry,
         ) -> None:
             try:
-                outcomes = await self._transfer_selected(chosen_items, chosen_dir.target)
-                await reply_event.send(
-                    reply_event.plain_result(
-                        format_transfer_results(outcomes, chosen_dir.label)
-                    )
-                )
-            except Cloud115Error as exc:
-                await reply_event.send(
-                    reply_event.plain_result(f"❌ 115 转存失败：{exc}")
-                )
-            except Exception as exc:  # pragma: no cover - defensive guard
-                logger.error(f"Unexpected error during 115 transfer: {exc}")
-                await reply_event.send(
-                    reply_event.plain_result(f"❌ 转存过程发生异常：{exc}")
-                )
+                reply = await self.run_transfer(chosen_items, chosen_dir)
+                await reply_event.send(reply_event.plain_result(reply))
             finally:
                 controller.stop()
 

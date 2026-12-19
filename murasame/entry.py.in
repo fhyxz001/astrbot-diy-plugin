@@ -1,7 +1,7 @@
 """丛雨工具箱。模块注册方法由 build.py 从原始命令声明生成。"""
+import asyncio
 import re
-import time
-from collections import OrderedDict
+from uuid import uuid4
 from importlib import import_module
 
 from astrbot.api import AstrBotConfig, logger
@@ -10,6 +10,10 @@ from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, register
 
 from .linkage import MangaRouter, SEARCH, SWITCH
+from .contexts import ContextStore
+from .images import ImageBridge
+from .forum_bridge import ForumBridge
+from .library_bridge import LibraryBridge
 
 MODULES = __MODULES__
 COMMANDS = frozenset(__COMMANDS__)
@@ -23,7 +27,7 @@ def command_word(text):
     return words[0].lower() if words else ''
 
 
-@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.2.0')
+@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.3.0')
 class Murasame(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -31,7 +35,10 @@ class Murasame(Star):
         self.settings = config
         self.active = {}
         self.failed = set()
-        self._owners = OrderedDict()
+        self.contexts = ContextStore()
+        self.images = ImageBridge(self)
+        self.forum_bridge = ForumBridge(self)
+        self.library_bridge = LibraryBridge(self)
         self.manga_router = MangaRouter(self)
         self._settings_view = None
 
@@ -61,8 +68,13 @@ class Murasame(Star):
                 if hasattr(instance, 'initialize'):
                     await instance.initialize()
                 self.active[key] = instance
+                if key == 'pan':
+                    instance.use_routed_selection = True
+                for bridge in (self.images, self.forum_bridge, self.library_bridge):
+                    bridge.bind(key, instance)
                 self.failed.discard(key)
             except Exception as exc:
+                self.active.pop(key, None)
                 self.failed.add(key)
                 logger.error('丛雨工具箱 | %s 启动失败：%s', label, type(exc).__name__)
                 if instance is not None:
@@ -83,6 +95,32 @@ class Murasame(Star):
         while self.active:
             key, instance = self.active.popitem()
             await self._close(key, instance)
+        await self.images.close()
+        self.contexts.clear()
+
+    async def publish_image(self, event, data: bytes) -> str:
+        """Optional private-admin fallback when the editor requires a public link."""
+        try:
+            opts = self.settings.get('linkage') or {}
+            source = self.active.get('sharemoe')
+            if not (opts.get('image_bridge') and opts.get('publish_image') and source
+                    and event.is_private_chat() and event.is_admin() and data):
+                return ''
+            settings = source._settings()
+            if not source._allowed(settings, event) or not settings.rangpic_configured:
+                return ''
+            from .modules.sharemoe.main import RangPicClient
+            from io import BytesIO
+            from PIL import Image
+            with Image.open(BytesIO(data)) as image:
+                ext = {'PNG': 'png', 'JPEG': 'jpg', 'WEBP': 'webp'}.get(image.format)
+            if not ext:
+                return ''
+            client = RangPicClient(settings, proxy=settings.proxy_config())
+            return await asyncio.to_thread(client.upload_bytes, data, f'{uuid4().hex}.{ext}', expires_hours=1)
+        except Exception as exc:
+            logger.warning('丛雨改图中转失败：%s', type(exc).__name__)
+            return ''
 
     @staticmethod
     def _session(event):
@@ -90,12 +128,13 @@ class Murasame(Star):
 
     def _focus(self, event, key, *, keep_search=False):
         session = self._session(event)
+        if self.contexts.get(session, 'focus') == 'pan':
+            clear = getattr(self.active.get('pan'), 'clear_selection', None)
+            if clear:
+                clear(event)
         if not keep_search:
             self.manga_router.forget(event)
-        self._owners[session] = (key, time.monotonic())
-        self._owners.move_to_end(session)
-        if len(self._owners) > 1024:
-            self._owners.popitem(last=False)
+        self.contexts.put(session, 'focus', key, ttl=3600)
         # Switching tasks cancels stale image prompts, not the cached input images.
         for editor in EDITORS:
             target = self.active.get(editor)
@@ -125,6 +164,18 @@ class Murasame(Star):
         """Explicit commands and links have their own handlers. Never try a stale second task."""
         text = (event.get_message_str() or '').strip()
         word = command_word(text)
+        if self.images.matches(text):
+            async for result in self.images.handle(event, text):
+                yield result
+            return
+        if self.forum_bridge.matches(text):
+            async for result in self.forum_bridge.handle(event, text):
+                yield result
+            return
+        if self.manga_router.matches_transfer(text):
+            async for result in self.manga_router.transfer(event, text):
+                yield result
+            return
         if word == '天气' and 'weather' in self.active:
             async for result in self.active['weather'].on_bare_private_command(event):
                 yield result
@@ -147,9 +198,7 @@ class Murasame(Star):
             from .modules.pan.main import NATURAL_SEARCH_RE, OFFLINE_LINK_RE
             if NATURAL_SEARCH_RE.match(text) or OFFLINE_LINK_RE.match(text):
                 return
-        owner, since = self._owners.get(self._session(event), (None, 0))
-        if time.monotonic() - since > 3600:
-            owner = None
+        owner = self.contexts.get(self._session(event), 'focus')
         rank = self.active.get('rank')
         if 'library' in self.active:
             from .modules.library.main import MANGA_TRIGGER_RE
@@ -171,15 +220,20 @@ class Murasame(Star):
             async for result in handler(event):
                 handled = True
                 if text.lower() in ('取消', '结束', '0', 'cancel'):
-                    self._owners.pop(self._session(event), None)
+                    self.contexts.drop(self._session(event), 'focus')
                 else:
                     current = self.manga_router.current(event)
                     self._focus(event, owner, keep_search=bool(current and current.owner == owner))
                 yield result
             if handled:
                 return
-        if 'pan' == owner and text and re.fullmatch(r'[0-9,， ]+|取消|确认', text):
-            return
+        if owner == 'pan' and 'pan' in self.active and text:
+            handled = False
+            async for result in self.active['pan'].handle_selection(event, text):
+                handled = True
+                yield result
+            if handled:
+                return
         for key in EDITORS:
             target = self.active.get(key)
             if target is None:

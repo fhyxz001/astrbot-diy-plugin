@@ -310,6 +310,41 @@ def test_manifest_before_download_and_concurrent(monkeypatch=None):
     assert stage["text"] == "完成"
 
 
+def test_image_bridge_preserves_manifest_numbers():
+    import tempfile
+    from unittest.mock import patch
+    plugin = _fake_plugin([])
+    items = [m.parse_illust(raw(i, artist=i)) for i in range(1, 4)]
+    delivered = []
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            self.download_urls = {3: 'https://example.org/3.jpg'}
+
+        def search(self, *args, **kwargs):
+            return items
+
+        def download_image(self, item, size):
+            if item.id == 1:
+                raise ValueError('missing image')
+            return bytes([item.id]), '.jpg'
+
+    async def send_image(session, path):
+        return path.stem == 'pixiv_3'
+
+    class Bridge:
+        def sent(self, *args):
+            delivered.append(args)
+
+    plugin._image_bridge = Bridge()
+    plugin._send_image = send_image
+    with tempfile.TemporaryDirectory() as tmp, patch.object(m, 'ShareMoeClient', Client):
+        plugin._data_dir = Path(tmp)
+        asyncio.run(plugin._do_search(_FakeEvent(), m.Settings(sharemoe_token='tok'),
+                                      '丛雨', 3, {'batch': 'fixture'}))
+    assert delivered == [('fixture', 3, b'\x03', 'https://example.org/3.jpg')]
+
+
 def test_watchdog_reports_stage():
     """整体超时兜底：超过阈值先回报当前阶段，不无限沉默。"""
     sent = []
