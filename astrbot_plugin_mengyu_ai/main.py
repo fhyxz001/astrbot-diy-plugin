@@ -190,6 +190,8 @@ def _tool_optional_float(value, minimum: float, maximum: float) -> float | None:
 class RuntimeSettings:
     base_url: str
     api_key: str
+    proxy_url: str
+    proxy_follow_env: bool
     default_negative_prompt: str
     width: int
     height: int
@@ -211,8 +213,14 @@ class RuntimeSettings:
     enable_llm_tool: bool
 
     @property
-    def client_signature(self) -> tuple[str, str, int]:
-        return (self.base_url, self.api_key, self.request_timeout)
+    def client_signature(self) -> tuple[str, str, int, str, bool]:
+        return (
+            self.base_url,
+            self.api_key,
+            self.request_timeout,
+            self.proxy_url,
+            self.proxy_follow_env,
+        )
 
 
 @dataclass
@@ -370,6 +378,8 @@ class MengyuAiPlugin(Star):
         return RuntimeSettings(
             base_url=self._config_text("base_url") or DEFAULT_BASE_URL,
             api_key=self._config_text("api_key"),
+            proxy_url=self._config_text("proxy_url"),
+            proxy_follow_env=self._config_bool("proxy_follow_env", True),
             default_negative_prompt=self._config_text(
                 "default_negative_prompt"
             ),
@@ -409,6 +419,8 @@ class MengyuAiPlugin(Star):
             base_url=settings.base_url,
             api_key=settings.api_key,
             timeout=float(settings.request_timeout),
+            trust_env=None if settings.proxy_url else settings.proxy_follow_env,
+            proxy=settings.proxy_url,
         )
 
     async def _sync_settings(self) -> RuntimeSettings:
@@ -1910,9 +1922,9 @@ class MengyuAiPlugin(Star):
         if hasattr(self.client, "check_proxy"):
             report = await self.client.check_proxy()
             ok, conn_msg = report.api_ok, report.short_status()
-            proxy_line = report.proxy_env or (
-                "跟随系统/容器环境（未设代理变量）" if report.trust_env else "已关闭（直连）"
-            )
+            proxy_line = report.mode_label()
+            if not report.configured_proxy and report.proxy_env:
+                proxy_line = f"{proxy_line}（{report.proxy_env}）"
         else:
             ok, conn_msg = await self.client.check_connection()
         conn_icon = "✅" if ok else "❌"

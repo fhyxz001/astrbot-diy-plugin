@@ -283,3 +283,35 @@ class MengyuApiClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(blocked_report.api_probe.cf_blocked)
         self.assertIn("Cloudflare", blocked_report.format_report())
         self.assertIn("NRT", blocked_report.format_report())
+
+    async def test_explicit_proxy_config_and_invalid_proxy_handling(self) -> None:
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "huggingface.co":
+                return httpx.Response(200, text="ok")
+            return httpx.Response(400, json={"error": "empty"})
+
+        client = MengyuApiClient(
+            BASE_URL,
+            "my-secret-key",
+            transport=httpx.MockTransport(ok_handler),
+            proxy="192.168.1.13:7890",
+        )
+        try:
+            self.assertEqual(client.proxy_url, "http://192.168.1.13:7890")
+            self.assertFalse(client.trust_env_active)
+            self.assertEqual(client.proxy_error, "")
+            report = await client.check_proxy()
+            self.assertIn("插件指定代理（http://192.168.1.13:7890）", report.format_report())
+        finally:
+            await client.close()
+
+        bad_client = MengyuApiClient(BASE_URL, "my-secret-key", proxy="ftp://bad-proxy:21")
+        try:
+            self.assertTrue(bad_client.proxy_error)
+            bad_report = await bad_client.check_proxy()
+            self.assertFalse(bad_report.api_ok)
+            self.assertIn("无效", bad_report.api_probe.summary)
+            with self.assertRaises(ConfigError):
+                await bad_client.generate("cat")
+        finally:
+            await bad_client.close()

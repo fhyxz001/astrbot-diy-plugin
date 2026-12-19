@@ -12,6 +12,19 @@
     "secret": true,
     "hint": "在 https://sd.exacg.cc/userinfo 获取；对应请求头 Authorization: Bearer <API Key>，只填 Key 本身即可。"
   },
+  "proxy_url": {
+    "description": "出站代理地址（可空）",
+    "type": "string",
+    "default": "",
+    "secret": true,
+    "hint": "填写后优先走此代理，如 http://192.168.1.13:7890 或 http://user:pass@host:port（支持热更新，无需重启；SOCKS 需环境装有 socksio）。留空按下方开关决定。"
+  },
+  "proxy_follow_env": {
+    "description": "未填代理地址时跟随环境变量",
+    "type": "bool",
+    "default": true,
+    "hint": "开启（默认）会在未填出站代理时自动读取系统或容器的 HTTP_PROXY/HTTPS_PROXY；关闭则强制直连，不读环境变量代理。"
+  },
   "enable_llm_tool": {
     "description": "对话 · 允许 AI 调用梦羽",
     "type": "bool",

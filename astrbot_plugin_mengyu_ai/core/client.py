@@ -33,6 +33,7 @@ from .utils import (
     is_http_url,
     normalize_api_key,
     normalize_base_url,
+    normalize_proxy_url,
     sniff_image_mime,
     truncate,
 )
@@ -75,6 +76,7 @@ class ProxyCheckReport:
     api_probe: ProbeItem
     hf_probe: ProbeItem
     fallback_reason: str = ""
+    configured_proxy: str = ""
 
     @property
     def cf_node(self) -> str:
@@ -91,6 +93,16 @@ class ProxyCheckReport:
         hf = "HF 图床通畅" if self.hf_ok else f"HF 图床异常（{self.hf_probe.summary}）"
         return f"{self.api_probe.summary}{node}；{hf}"
 
+    def mode_label(self) -> str:
+        if self.configured_proxy:
+            return f"插件指定代理（{self.configured_proxy}）"
+        if self.trust_env:
+            return "跟随系统/容器环境变量"
+        label = "强制直连（已忽略环境变量代理）"
+        if self.fallback_reason:
+            label += f"；{self.fallback_reason}"
+        return label
+
     def format_report(self) -> str:
         if self.api_probe.cf_blocked:
             node = f"（节点 {self.cf_node}）" if self.cf_node else ""
@@ -103,10 +115,6 @@ class ProxyCheckReport:
             node = f"（CF 节点 {self.cf_node}）" if self.cf_node else ""
             verdict = f"✅ 代理通道可用{node}，接口与成图下载链路均正常"
 
-        env_mode = "开启（跟随系统/容器环境变量）" if self.trust_env else "关闭（强制直连）"
-        if self.fallback_reason:
-            env_mode += f"；{self.fallback_reason}"
-
         node_line = f"｜节点 {self.cf_node}" if self.cf_node else ""
         api_ms = f"（{self.api_probe.elapsed_ms}ms{node_line}）" if self.api_probe.elapsed_ms else ""
         hf_ms = f"（{self.hf_probe.elapsed_ms}ms）" if self.hf_probe.elapsed_ms else ""
@@ -114,8 +122,8 @@ class ProxyCheckReport:
         lines = [
             "🌐 梦羽代理可用性检测（0 积分）",
             f"· 结论：{verdict}",
-            f"· 环境代理：{env_mode}",
-            f"· 代理变量：{self.proxy_env or '（未配置）'}",
+            f"· 代理模式：{self.mode_label()}",
+            f"· 环境变量：{self.proxy_env or '（未配置）'}",
             f"· 生图接口：{'✅' if self.api_ok else '❌'} {self.api_probe.summary}{api_ms}",
             f"· 成图下载：{'✅' if self.hf_ok else '❌'} {self.hf_probe.summary}{hf_ms}",
         ]
@@ -126,7 +134,7 @@ class ProxyCheckReport:
             )
         else:
             lines.append(
-                "💡 建议更换干净节点后重新发送 `/梦羽 代理` 验证，通过后再实测出图。"
+                "💡 建议在插件设置修改「出站代理地址」或更换干净节点后，重新发送 `/梦羽 代理` 验证。"
             )
         return "\n".join(lines)
 
@@ -141,12 +149,20 @@ class MengyuApiClient:
         timeout: float = 120.0,
         transport: httpx.AsyncBaseTransport | None = None,
         trust_env: bool | None = None,
+        proxy: str = "",
     ) -> None:
         self.base_url = normalize_base_url(base_url or DEFAULT_BASE_URL)
         self.api_key = normalize_api_key(api_key)
         self.timeout = max(10.0, float(timeout))
+        self.proxy_url = normalize_proxy_url(proxy)
+        self.proxy_error = ""
 
-        use_trust_env = (transport is None) if trust_env is None else trust_env
+        # 显式配置了插件代理时关闭 trust_env，避免环境变量混用导致漏走直连或错走代理。
+        use_trust_env = (
+            False
+            if self.proxy_url
+            else ((transport is None) if trust_env is None else trust_env)
+        )
         self.trust_env_active = bool(use_trust_env)
         self.proxy_fallback_reason = ""
 
@@ -159,6 +175,38 @@ class MengyuApiClient:
 
         timeout_config = httpx.Timeout(self.timeout, connect=10.0)
         download_timeout = httpx.Timeout(min(self.timeout, 60.0), connect=10.0)
+        if self.proxy_url:
+            if not _valid_proxy_url(self.proxy_url):
+                self.proxy_error = (
+                    f"代理地址格式无效：{_mask_proxy_url(self.proxy_url)}，"
+                    "请使用 http://host:port 或 socks5://host:port。"
+                )
+            else:
+                try:
+                    self._http = httpx.AsyncClient(
+                        headers=headers,
+                        timeout=timeout_config,
+                        follow_redirects=True,
+                        transport=transport,
+                        trust_env=False,
+                        proxy=self.proxy_url,
+                    )
+                    self._download_http = httpx.AsyncClient(
+                        timeout=download_timeout,
+                        follow_redirects=True,
+                        transport=transport,
+                        trust_env=False,
+                        proxy=self.proxy_url,
+                    )
+                    return
+                except ImportError:
+                    self.proxy_error = (
+                        "使用 SOCKS 代理需要安装 socksio（pip install httpx[socks]），"
+                        "或改用 http:// 代理地址。"
+                    )
+                except (httpx.InvalidURL, ValueError):
+                    self.proxy_error = f"代理地址格式无效：{_mask_proxy_url(self.proxy_url)}"
+
         try:
             self._http = httpx.AsyncClient(
                 headers=headers,
@@ -208,6 +256,18 @@ class MengyuApiClient:
     async def check_proxy(self) -> ProxyCheckReport:
         """无损探测代理环境、Cloudflare 穿透、API 鉴权与 HF 下载链路（0 积分）。"""
         proxy_env = _format_proxy_env()
+        configured = _mask_proxy_url(self.proxy_url) if self.proxy_url else ""
+        if self.proxy_error:
+            return ProxyCheckReport(
+                api_ok=False,
+                hf_ok=False,
+                trust_env=self.trust_env_active,
+                proxy_env=proxy_env,
+                api_probe=ProbeItem(False, self.proxy_error),
+                hf_probe=ProbeItem(False, "未探测"),
+                fallback_reason=self.proxy_fallback_reason,
+                configured_proxy=configured,
+            )
         if not self.base_url:
             missing = ProbeItem(False, "未配置服务地址")
             return ProxyCheckReport(
@@ -218,6 +278,7 @@ class MengyuApiClient:
                 api_probe=missing,
                 hf_probe=ProbeItem(False, "未探测"),
                 fallback_reason=self.proxy_fallback_reason,
+                configured_proxy=configured,
             )
         if not self.api_key:
             missing = ProbeItem(False, "未配置 API Key")
@@ -229,6 +290,7 @@ class MengyuApiClient:
                 api_probe=missing,
                 hf_probe=ProbeItem(False, "未探测"),
                 fallback_reason=self.proxy_fallback_reason,
+                configured_proxy=configured,
             )
 
         api_probe, hf_probe = await asyncio.gather(
@@ -243,6 +305,7 @@ class MengyuApiClient:
             api_probe=api_probe,
             hf_probe=hf_probe,
             fallback_reason=self.proxy_fallback_reason,
+            configured_proxy=configured,
         )
 
     async def _probe_api_endpoint(self) -> ProbeItem:
@@ -329,6 +392,8 @@ class MengyuApiClient:
         image_source: str = "",
     ) -> list[GeneratedImage]:
         """调用 /api/v1/generate_image 生成或编辑图片。"""
+        if self.proxy_error:
+            raise ConfigError(self.proxy_error)
         clean_prompt = str(prompt or "").strip()
         if not clean_prompt:
             raise ConfigError("提示词不能为空。")
@@ -801,6 +866,14 @@ def _is_cloudflare_challenge(response: httpx.Response) -> bool:
         marker in snippet
         for marker in ("Just a moment...", "challenges.cloudflare.com", "_cf_chl_opt")
     )
+
+
+def _valid_proxy_url(raw: str) -> bool:
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return False
+    return parts.scheme.lower() in {"http", "https", "socks5", "socks5h", "socks4"} and bool(parts.hostname)
 
 
 def _mask_proxy_url(raw: str) -> str:

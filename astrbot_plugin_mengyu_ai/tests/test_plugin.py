@@ -839,3 +839,24 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.fake.calls), 1)
         self.assertIn("Cloudflare", res_blocked[0][1])
         self.assertIn("NRT", res_blocked[0][1])
+
+    async def test_proxy_settings_trigger_client_hot_reload(self) -> None:
+        built = []
+        original_build = MengyuAiPlugin._build_client
+
+        def capture(settings):
+            built.append((settings.proxy_url, settings.proxy_follow_env))
+            return FakeClient()
+
+        MengyuAiPlugin._build_client = staticmethod(capture)
+        try:
+            self.config["proxy_url"] = "http://192.168.1.13:7890"
+            self.config["proxy_follow_env"] = False
+            await self.plugin._sync_settings()
+            self.assertEqual(built[-1], ("http://192.168.1.13:7890", False))
+
+            self.config["proxy_url"] = ""
+            await self.plugin._sync_settings()
+            self.assertEqual(built[-1], ("", False))
+        finally:
+            MengyuAiPlugin._build_client = original_build

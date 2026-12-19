@@ -117,6 +117,16 @@ def normalize_base_url(value: object) -> str:
     return urlunsplit((parts.scheme.lower(), parts.netloc, path, "", ""))
 
 
+def normalize_proxy_url(value: object) -> str:
+    """规范化出站代理地址；省略协议时默认补 http://。"""
+    text = str(value or "").strip().strip(_TRIM_CHARS)
+    if not text:
+        return ""
+    if "://" not in text:
+        text = f"http://{text}"
+    return text
+
+
 def build_generate_endpoint(base_url: object) -> str:
     """拼接梦羽 AI Studio 生图接口 `/api/v1/generate_image`。"""
     base = normalize_base_url(base_url)

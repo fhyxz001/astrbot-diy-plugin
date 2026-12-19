@@ -168,7 +168,7 @@
 
 ## 配置项摘要
 
-- **基础**：`base_url`、`api_key`、`default_negative_prompt`、`request_timeout`、`max_concurrency`、`cooldown_seconds`、`allow_group`、`image_count`、`image_retention_hours`、`last_image_ttl`。
+- **基础**：`base_url`、`api_key`、`proxy_url`（插件独立出站代理，支持热更新）、`proxy_follow_env`（留空时是否跟随环境变量代理）、`default_negative_prompt`、`request_timeout`、`max_concurrency`、`cooldown_seconds`、`allow_group`、`image_count`、`image_retention_hours`、`last_image_ttl`。
 - **模型预设**：`use_model_presets`、`width`、`height`、`steps`、`cfg`、`seed`、`z_image_auto_steps`。
 - **AI 转换**：`enable_conversion`、`converter_provider`（留空跟随当前会话聊天模型；需填 AstrBot 的聊天提供商 ID，不是梦羽 Key）、`enhancement_level`、`detect_tags`、`convert_timeout`、`convert_retries`、`convert_cache`、`template_*`。
 - **绘图策略**：`auto_route`、`anime_model`、`realistic_model`、`auto_aspect`、`auto_quality`、`auto_style`、`auto_negative`。
