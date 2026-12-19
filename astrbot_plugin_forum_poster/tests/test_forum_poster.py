@@ -1050,6 +1050,64 @@ async def run_v1100_tests() -> None:
         )
 
 
+async def run_v1123_tests() -> None:
+    """v1.12.3：单图失败不挡后面的图；退避轮不把最近结果记成成功。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        watch = root / "photos"
+        watch.mkdir()
+        config = {"watch_dir": str(watch), "poll_interval_seconds": 60}
+        context = FakeContext()
+        plugin = main.ForumPosterPlugin(context, dict(config), data_dir=root / "data")
+        result = await plugin.poll_once()
+        check("基线" in result, "v1.12.3 基线建立")
+        plugin.state.bound_umos.append("test:private:1")
+        plugin.state.save()
+        for i in (1, 2, 3):
+            put(watch, f"forum_x_20261219_0831_0{i}of03.jpg", f"img-{i}".encode())
+        # 第 2 张发送失败：第 3 张仍应发出，整批记失败走退避。
+        context.fail_image_at = 2
+        result = await plugin.poll_once()
+        sent_images = [
+            Path(v).name
+            for _, chain in context.sent
+            for kind, v in chain
+            if kind == "image"
+        ]
+        check(
+            len(sent_images) == 2
+            and any("01of03" in n for n in sent_images)
+            and any("03of03" in n for n in sent_images),
+            f"单图失败不挡后面的图：{sent_images}",
+        )
+        check("失败" in result, f"有图失败整批记失败：{result}")
+        last = plugin.state.data.get("last_push_result") or {}
+        check(last.get("ok") is False, f"最近推送记失败：{last}")
+        # 退避中的普通轮次不尝试推送，也不能把最近结果改成成功。
+        sent_before = len(context.sent)
+        result = await plugin.poll_once()
+        last = plugin.state.data.get("last_push_result") or {}
+        check(
+            len(context.sent) == sent_before and last.get("ok") is False,
+            f"退避轮不假报成功：{result} / {last}",
+        )
+        # 强制重试只补失败的第 2 张，不重发已成功的。
+        context.fail_image_at = 0
+        result = await plugin.poll_once(force=True)
+        sent_images = [
+            Path(v).name
+            for _, chain in context.sent
+            for kind, v in chain
+            if kind == "image"
+        ]
+        check(
+            "已推送 1 批" in result
+            and len(sent_images) == 3
+            and sum("02of03" in n for n in sent_images) == 1,
+            f"重试只补失败图：{result} / {sent_images}",
+        )
+
+
 async def run() -> None:
     # 1. 文件名解析
     parsed = main.parse_filename("forum_nga_20261211_1351_01of02.jpg", "forum_")
@@ -1191,6 +1249,7 @@ async def run() -> None:
     await run_v180_tests()
     await run_v190_tests()
     await run_v1100_tests()
+    await run_v1123_tests()
     print("全部测试通过")
 
 

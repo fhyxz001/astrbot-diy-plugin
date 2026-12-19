@@ -97,6 +97,7 @@ SOURCE_LABELS = {
     "ins": "Instagram",
     "instagram": "Instagram",
     "nanplus": "南+ 茶馆",
+    "x": "X",
 }
 
 # forum_nga_20261211_1351_01of02.jpg
@@ -808,7 +809,7 @@ def count_text_entries(body_text: str) -> int:
     )
 
 
-_SOURCE_ICONS = {"nga": "🏛️", "xhh": "🎮", "xiaoheihe": "🎮", "nanplus": "🍵"}
+_SOURCE_ICONS = {"nga": "🏛️", "xhh": "🎮", "xiaoheihe": "🎮", "nanplus": "🍵", "x": "🐦"}
 _NUMBER_EMOJI = ["0️⃣","1️⃣","2️⃣","3️⃣","4️⃣","5️⃣","6️⃣","7️⃣","8️⃣","9️⃣","🔟"]
 
 
@@ -848,11 +849,14 @@ def build_text_list_text(parsed: ParsedTextName, body_text: str) -> str:
 
 
 # ------------------------------------------------- 小红书原图落盘拼接推送
+# 原图组：xhs=小红书、xraw=X 巡查，巡查侧只传原图+说明 txt，
+# 插件拼接压缩后推微信（2026-12-19 主人定 X 也走此路）。
 XHS_RAW_RE = re.compile(
-    r"^xhs_(?P<batch>\d{8}_\d{4})_(?P<note>[A-Za-z0-9]+)_(?P<idx>\d{1,2})"
+    r"^(?P<source>xhs|xraw)_(?P<batch>\d{8}_\d{4})_(?P<note>[A-Za-z0-9]+)_(?P<idx>\d{1,2})"
     r"\.(?:jpg|jpeg|png|webp)$", re.IGNORECASE)
 XHS_SIDECAR_RE = re.compile(
-    r"^xhs_(?P<batch>\d{8}_\d{4})_(?P<note>[A-Za-z0-9]+)\.txt$", re.IGNORECASE)
+    r"^(?P<source>xhs|xraw)_(?P<batch>\d{8}_\d{4})_(?P<note>[A-Za-z0-9]+)\.txt$", re.IGNORECASE)
+RAW_SOURCE_LABELS = {"xhs": "小红书", "xraw": "🐦 X"}
 
 
 def scan_xhs_raw(settings: Settings) -> list[dict]:
@@ -876,15 +880,17 @@ def scan_xhs_raw(settings: Settings) -> list[dict]:
         except OSError:
             continue
         if m:
-            key = f"xhs_{m.group('batch')}_{m.group('note')}"
-            g = groups.setdefault(key, {"key": key, "batch": m.group("batch"),
+            key = f"{m.group('source')}_{m.group('batch')}_{m.group('note')}"
+            g = groups.setdefault(key, {"key": key, "source": m.group("source"),
+                "batch": m.group("batch"),
                 "note": m.group("note"), "images": [], "sidecar": None, "newest": 0.0})
             g["images"].append((int(m.group("idx")), LocalFile(
                 path=entry, name=entry.name, size=stat.st_size, mtime=stat.st_mtime)))
             g["newest"] = max(g["newest"], stat.st_mtime)
         elif sm:
-            key = f"xhs_{sm.group('batch')}_{sm.group('note')}"
-            g = groups.setdefault(key, {"key": key, "batch": sm.group("batch"),
+            key = f"{sm.group('source')}_{sm.group('batch')}_{sm.group('note')}"
+            g = groups.setdefault(key, {"key": key, "source": sm.group("source"),
+                "batch": sm.group("batch"),
                 "note": sm.group("note"), "images": [], "sidecar": None, "newest": 0.0})
             g["sidecar"] = LocalFile(path=entry, name=entry.name,
                 size=stat.st_size, mtime=stat.st_mtime)
@@ -924,7 +930,11 @@ def stitch_xhs_images(images: list[LocalFile], out: Path) -> Path | None:
             canvas.paste(im, (0, y)); y += im.height
         out.parent.mkdir(parents=True, exist_ok=True)
         tmp = out.with_suffix(".jpg.tmp")
-        canvas.save(tmp, format="JPEG", quality=85, optimize=True)
+        # 压缩到 ≤700KB 方便微信发送：quality 85 起逐档降，最低 60。
+        for quality in (85, 80, 75, 70, 65, 60):
+            canvas.save(tmp, format="JPEG", quality=quality, optimize=True)
+            if tmp.stat().st_size <= 700 * 1024:
+                break
         os.replace(tmp, out)
         return out
     except Exception:
@@ -963,8 +973,9 @@ def scan_all(settings: Settings):
         sm = XHS_SIDECAR_RE.match(stripped)
         if m or sm:
             mm = m or sm
-            key = f"xhs_{mm.group('batch')}_{mm.group('note')}"
-            g = groups.setdefault(key, {"key": key, "batch": mm.group("batch"),
+            key = f"{mm.group('source')}_{mm.group('batch')}_{mm.group('note')}"
+            g = groups.setdefault(key, {"key": key, "source": mm.group("source"),
+                "batch": mm.group("batch"),
                 "note": mm.group("note"), "images": [], "sidecar": None, "newest": 0.0})
             if m:
                 g["images"].append((int(m.group("idx")), lf))
@@ -2295,13 +2306,26 @@ class ForumPosterPlugin(Star):
                 failed_batches += 1
                 self._record_push_failure(batch, settings, now)
         for group in xhs_groups:
+            grec = self.state.seen.get(group["key"]) or {}
+            retry_at = parse_iso_time(grec.get("next_retry_at"))
+            if not force and retry_at is not None and retry_at > now:
+                deferred += 1
+                continue
             ok = await self._push_xhs_group(group, settings)
             if ok:
                 pushed_batches += 1
                 pushed_images += 1
             else:
                 failed_batches += 1
-        if batches or text_lists or xhs_groups:
+                grec = self.state.seen.setdefault(group["key"], {})
+                attempts = int(grec.get("push_attempts") or 0) + 1
+                grec["push_attempts"] = attempts
+                backoff = min(settings.poll_interval_seconds * (2 ** attempts), 3600)
+                grec["next_retry_at"] = (now + timedelta(seconds=backoff)).isoformat()
+                self.state.save()
+        # 只有真正尝试过推送才更新最近结果；整批都在退避等待时
+        # 不要覆盖上次的失败记录，更不能记成成功。
+        if pushed_batches or failed_batches:
             self._record_push_result(
                 ok=failed_batches == 0,
                 label="本轮巡查",
@@ -2790,13 +2814,15 @@ class ForumPosterPlugin(Star):
             except OSError:
                 pass
         batch = group["batch"]
-        label = f"小红书 · {batch[4:6]}-{batch[6:8]} {batch[9:11]}:{batch[11:13]}"
-        out = settings.archive_path / "xhs_stitched" / f"{group['key']}_stitched.jpg"
+        source = group.get("source", "xhs")
+        label = (f"{RAW_SOURCE_LABELS.get(source, source)} · "
+                 f"{batch[4:6]}-{batch[6:8]} {batch[9:11]}:{batch[11:13]}")
+        out = settings.archive_path / f"{source}_stitched" / f"{group['key']}_stitched.jpg"
         loop = asyncio.get_running_loop()
         stitched = await loop.run_in_executor(
             None, stitch_xhs_images, group["images"], out)
         if stitched is None:
-            logger.warning("小红书拼接失败，跳过本组：%s", group["key"])
+            logger.warning("原图组拼接失败，跳过本组：%s", group["key"])
             return False
         parts = await loop.run_in_executor(
             None, prepare_send_parts, stitched,
@@ -2823,7 +2849,7 @@ class ForumPosterPlugin(Star):
                     if sent is False:
                         return False
             except Exception:
-                logger.exception("小红书拼接图推送失败：%s -> %s", group["key"], umo)
+                logger.exception("原图组拼接图推送失败：%s -> %s", group["key"], umo)
                 return False
             pushed = record.setdefault("pushed_umos", [])
             if umo not in pushed:
@@ -2836,10 +2862,10 @@ class ForumPosterPlugin(Star):
             try:
                 sidecar.path.unlink(missing_ok=True)
             except OSError:
-                logger.exception("删除小红书说明 txt 失败：%s", sidecar.path)
+                logger.exception("删除原图组说明 txt 失败：%s", sidecar.path)
         # 原图移入 archive/xhs_raw/<日期>/ 保留，监听目录不堆积、扫描更快
         day = f"{batch[:4]}-{batch[4:6]}-{batch[6:8]}"
-        raw_dir = settings.archive_path / "xhs_raw" / day
+        raw_dir = settings.archive_path / f"{source}_raw" / day
         try:
             raw_dir.mkdir(parents=True, exist_ok=True)
             for lf in group["images"]:
@@ -2848,8 +2874,8 @@ class ForumPosterPlugin(Star):
                 except OSError:
                     shutil.move(str(lf.path), str(raw_dir / lf.name))
         except OSError:
-            logger.exception("小红书原图移入归档失败：%s", group["key"])
-        logger.info("已推送小红书拼接图：%s（原图 %d 张已归档）。",
+            logger.exception("原图组原图移入归档失败：%s", group["key"])
+        logger.info("已推送原图组拼接图：%s（原图 %d 张已归档）。",
                     group["key"], len(group["images"]))
         return True
 
@@ -2963,6 +2989,7 @@ class ForumPosterPlugin(Star):
             return True
 
         already_sent = recorded_umos("pushed_umos")
+        batch_failed = False
         for umo in list(self.state.bound_umos):
             if umo in already_sent:
                 continue
@@ -3050,7 +3077,10 @@ class ForumPosterPlugin(Star):
                 # 同步旧字段，降级回旧版也不会重发清单/标题。
                 mark_recorded("body_sent_umos", umo)
                 mark_recorded("header_sent_umos", umo)
-            # 2) 每张图/每段单独一条顺序发送，逐段记录送达
+            # 2) 每张图/每段单独一条顺序发送，逐段记录送达。
+            # 单张失败（例如被平台单独拒绝）不挡后面的图：记下失败段
+            # 继续发其余的，整批仍算失败走退避，下一轮只重试失败段。
+            failed_parts: list[str] = []
             for part in all_parts:
                 local = batch.items[part.index]
                 record = self.state.seen.get(local.key)
@@ -3100,7 +3130,8 @@ class ForumPosterPlugin(Star):
                         error=f"图片 {part.path.name} 发送失败：{exc}",
                     )
                     self.state.save()
-                    return False, 0
+                    failed_parts.append(part.path.name)
+                    continue
                 if sent is False:
                     logger.warning(
                         "未找到会话 %s 对应的平台实例，论坛图 %s 未推送：%s。"
@@ -3118,7 +3149,8 @@ class ForumPosterPlugin(Star):
                         ),
                     )
                     self.state.save()
-                    return False, 0
+                    failed_parts.append(part.path.name)
+                    continue
                 delivered[umo] = sorted(done_parts | {part.key})
                 self.state.save()
                 logger.info(
@@ -3128,7 +3160,21 @@ class ForumPosterPlugin(Star):
                     part.segment_total,
                     umo,
                 )
+            if failed_parts:
+                batch_failed = True
+                logger.warning(
+                    "论坛图批次 %s 有 %d 张发送失败（%s），其余已发，"
+                    "退避后只重试失败的。",
+                    batch.label,
+                    len(failed_parts),
+                    "、".join(failed_parts),
+                )
+                continue
             mark_recorded("pushed_umos", umo)
+
+        if batch_failed:
+            self.state.save()
+            return False, 0
 
         now = datetime.now(timezone.utc).isoformat()
         for local in batch.items.values():
