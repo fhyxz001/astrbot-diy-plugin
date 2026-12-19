@@ -108,6 +108,12 @@ def adapt(folder, key, text):
 
 def build(dist):
     modules, schema, handlers = {}, {}, []
+    schema['linkage'] = {'type': 'object', 'description': '智能联动 · 漫画', 'items': {
+        'enabled': {'type': 'bool', 'default': False, 'description': '启用私聊漫画联动'},
+        'local_check': {'type': 'bool', 'default': True, 'description': '提示本地相似目录'},
+        'copy_first': {'type': 'bool', 'default': False, 'description': '默认优先拷贝漫画（关闭则优先梓喵）'},
+        'pan_fallback': {'type': 'bool', 'default': False, 'description': '最后查询盘搜（仅展示，不转存）'},
+    }}
     schema['migration'] = {'type': 'object', 'description': '配置迁移', 'items': {
         'import_once': {'type': 'bool', 'default': False, 'description': '导入旧插件配置',
                         'hint': '保存并重载后执行一次。自动备份，跳过已启用或改动过的分组，不开启模块。完成后刷新页面。'}
@@ -159,7 +165,7 @@ def build(dist):
     for asset in sorted((HERE / 'views' / '设置').iterdir()):
         if asset.is_file() and asset.suffix in {'.html', '.css', '.js', '.svg', '.png', '.webp', '.woff2', '.txt'}:
             files[asset.relative_to(HERE).as_posix()] = asset.read_bytes()
-    for name in ('metadata.yaml', 'requirements.txt', 'README.md', 'settings_view.py'):
+    for name in ('metadata.yaml', 'requirements.txt', 'README.md', 'settings_view.py', 'linkage.py'):
         files[name] = (HERE / name).read_text('utf-8')
     for path, source in files.items():
         if path.endswith('.py'):

@@ -29,7 +29,7 @@ const groups=[
  ['论坛资讯','forum',{nga:'NGA 帖子',forum:'论坛推送'}],
  ['绘图工坊','paint',{gpt:'ChatGPT2API',mengyu:'梦羽 AI'}],
  ['图片搜索','image',{sharemoe:'ShareMoe'}],
- ['漫画书架','book',{library:'本地漫画库',copy:'拷贝漫画'}],
+ ['漫画书架','book',{linkage:'智能联动',library:'本地漫画库',copy:'拷贝漫画'}],
  ['资源下载','download',{azusa:'梓喵 PT',pan:'盘搜 115',gofile:'GoFile',rank:'排行榜'}],
  ['文件监听','folder',{watch:'目录与通知'}],['天气提醒','weather',{weather:'高德天气'}],
  ['配置迁移','migrate',{migration:'旧版插件'}]

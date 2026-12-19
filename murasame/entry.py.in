@@ -9,6 +9,8 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, register
 
+from .linkage import MangaRouter, SEARCH, SWITCH
+
 MODULES = __MODULES__
 COMMANDS = frozenset(__COMMANDS__)
 FOLLOWUPS = {'library': 'handle_private_chat', 'copy': 'handle_private_followup',
@@ -21,7 +23,7 @@ def command_word(text):
     return words[0].lower() if words else ''
 
 
-@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.0.5')
+@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.2.0')
 class Murasame(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -30,6 +32,7 @@ class Murasame(Star):
         self.active = {}
         self.failed = set()
         self._owners = OrderedDict()
+        self.manga_router = MangaRouter(self)
         self._settings_view = None
 
     async def initialize(self):
@@ -85,8 +88,10 @@ class Murasame(Star):
     def _session(event):
         return event.unified_msg_origin, str(event.get_sender_id())
 
-    def _focus(self, event, key):
+    def _focus(self, event, key, *, keep_search=False):
         session = self._session(event)
+        if not keep_search:
+            self.manga_router.forget(event)
         self._owners[session] = (key, time.monotonic())
         self._owners.move_to_end(session)
         if len(self._owners) > 1024:
@@ -97,6 +102,24 @@ class Murasame(Star):
             if target and editor != key:
                 target._pending_edits.pop(target._pending_key(event), None)
 
+    @filter.command('搜漫画', alias={'搜索漫画', '找漫画'})
+    async def search_manga(self, event: AstrMessageEvent):
+        """私聊多源搜漫画：/搜漫画 书名。"""
+        event.stop_event()
+        text = event.get_message_str().strip().lstrip('/!！')
+        keyword = re.sub(r'^(?:搜漫画|搜索漫画|找漫画)[：: ]*', '', text)
+        yield event.plain_result(await self.manga_router.search(event, keyword))
+
+    @filter.llm_tool('murasame_search_manga')
+    async def smart_manga(self, event: AstrMessageEvent, keyword: str, preference: str = 'auto'):
+        """私聊找漫画且未指定站点时优先使用此工具。保持结果编号和来源，不自动下载或重复调用其他搜索工具。
+
+        Args:
+            keyword(string): 仅提取漫画书名，不含请求措辞。换源时传空字符串。
+            preference(string): auto 默认，serial 找连载或最新话，volume 找单行本，switch 继续上次搜索换源。
+        """
+        return await self.manga_router.search(event, keyword, preference, tool=True, switch=preference == 'switch')
+
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def route_message(self, event: AstrMessageEvent):
         """Explicit commands and links have their own handlers. Never try a stale second task."""
@@ -106,8 +129,16 @@ class Murasame(Star):
             async for result in self.active['weather'].on_bare_private_command(event):
                 yield result
             return
-        if word in COMMANDS:
+        if word in COMMANDS and (text.startswith(('/', '!', '！')) or word not in {'搜漫画', '搜索漫画', '找漫画'}):
             return
+        if self.manga_router.options.get('enabled'):
+            match = SEARCH.fullmatch(text)
+            switch = text in SWITCH and self.manga_router.current(event) is not None
+            if match or switch:
+                event.stop_event()
+                reply = await self.manga_router.search(event, match[1] if match else '', switch=switch)
+                yield event.plain_result(reply)
+                return
         if 'nga' in self.active:
             from .modules.nga.nga import extract_tid
             if extract_tid(text):
@@ -142,7 +173,8 @@ class Murasame(Star):
                 if text.lower() in ('取消', '结束', '0', 'cancel'):
                     self._owners.pop(self._session(event), None)
                 else:
-                    self._focus(event, owner)
+                    current = self.manga_router.current(event)
+                    self._focus(event, owner, keep_search=bool(current and current.owner == owner))
                 yield result
             if handled:
                 return

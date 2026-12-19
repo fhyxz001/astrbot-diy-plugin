@@ -428,14 +428,16 @@ class CopyMangaPlugin(Star):
             yield event.plain_result("搜索失败：服务异常。")
             return
 
+        text = self.present_search(event, keyword, page, data)
+        if not text:
+            text = "没有找到相关漫画，换个关键词试试。" if page == 1 else f"第 {page} 页没有更多结果了。"
+        yield event.plain_result(text)
+
+    def present_search(self, event, keyword: str, page: int, data: dict) -> str:
+        """Render and cache a successful search without repeating the request."""
         results = normalize_search_results(data, limit=SEARCH_DISPLAY_LIMIT)
         if not results:
-            yield event.plain_result(
-                "没有找到相关漫画，换个关键词试试。"
-                if page == 1
-                else f"第 {page} 页没有更多结果了。"
-            )
-            return
+            return ''
 
         try:
             total = int(data.get("total") or 0)
@@ -461,7 +463,7 @@ class CopyMangaPlugin(Star):
             updated_at=now,
             results=results,
         )
-        yield event.plain_result("\n".join(lines))
+        return "\n".join(lines)
 
     @cp.command("详情")
     async def detail(self, event: AstrMessageEvent):
