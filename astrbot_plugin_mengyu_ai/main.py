@@ -62,6 +62,7 @@ if __package__:
         MIN_DIM,
         MIN_STEPS,
         MODEL_SUBCOMMANDS,
+        PROXY_SUBCOMMANDS,
         STATUS_SUBCOMMANDS,
         InlineOptions,
         clamp_float,
@@ -115,6 +116,7 @@ else:
         MIN_DIM,
         MIN_STEPS,
         MODEL_SUBCOMMANDS,
+        PROXY_SUBCOMMANDS,
         STATUS_SUBCOMMANDS,
         InlineOptions,
         clamp_float,
@@ -261,6 +263,7 @@ HELP_TEXT = """梦羽 AI Studio 生图与改图
 /梦羽改图 <提示词>  直接使用 Qwen Image Edit（模型 15）编辑图片
 /梦羽微调 <提示词>  基于上一张生成的网络图片继续修改
 /梦羽 模型          查看可用模型索引列表（0~17，按方向分组）
+/梦羽 代理          检测当前代理、Cloudflare 穿透与 HF 图床连通性（0 积分；加 实测 可真发 1 张验证额度）
 /梦羽 状态          查看当前配置、模型参数与服务连通状态
 /梦羽 帮助          查看本帮助（也可用 /my、/mengyu）
 
@@ -959,9 +962,24 @@ class MengyuAiPlugin(Star):
         if lowered in MODEL_SUBCOMMANDS:
             yield event.plain_result(format_model_list())
             return
+        if lowered in PROXY_SUBCOMMANDS:
+            yield event.plain_result(await self._build_proxy_check_text())
+            return
 
         command, *args = raw_prompt.split(maxsplit=1)
         arg = args[0] if args else ''
+        if command.lower() in PROXY_SUBCOMMANDS or command == '实测':
+            parts = arg.split()
+            if command == '实测':
+                async for result in self._run_live_proxy_probe(event, parts[0] if parts else ''):
+                    yield result
+                return
+            if parts and parts[0].lower() in {'实测', 'test', 'live'}:
+                async for result in self._run_live_proxy_probe(event, parts[1] if len(parts) > 1 else ''):
+                    yield result
+                return
+            yield event.plain_result(await self._build_proxy_check_text())
+            return
         if command in ('生成', '扩写', '取消') and not arg:
             async for result in self._answer_preview(event, command):
                 yield result
@@ -1811,13 +1829,98 @@ class MengyuAiPlugin(Star):
                 pending.extend(components)
         yield event.chain_result(pending + list(messages[-1]))
 
+    async def _build_proxy_check_text(self) -> str:
+        if hasattr(self.client, "check_proxy"):
+            report = await self.client.check_proxy()
+            return report.format_report()
+        ok, msg = await self.client.check_connection()
+        return f"🌐 梦羽代理/连通性检测：{'✅' if ok else '❌'} {msg}"
+
+    async def _run_live_proxy_probe(self, event: AstrMessageEvent, model_arg: str):
+        if event.get_group_id() and not event.is_admin():
+            yield event.plain_result(
+                "群聊中仅管理员可执行付费实测；免费代理检测请发送 `/梦羽 代理`。"
+            )
+            return
+        if not self.client.configured:
+            yield event.plain_result(
+                "尚未配置梦羽 AI Studio API Key，请先在插件配置中填写 api_key。"
+            )
+            return
+        idx = 0
+        if model_arg:
+            resolved = resolve_model_index(model_arg)
+            if resolved is None or not 0 <= resolved < QWEN_EDIT_MODEL_INDEX:
+                yield event.plain_result(
+                    f"无效的实测模型“{model_arg}”，请指定 0~{QWEN_EDIT_MODEL_INDEX - 1} 的生图模型，或留空默认用 0。"
+                )
+                return
+            idx = resolved
+
+        cf_node = ""
+        if hasattr(self.client, "check_proxy"):
+            report = await self.client.check_proxy()
+            cf_node = report.cf_node
+            if not report.api_ok:
+                yield event.plain_result(report.format_report())
+                return
+
+        await self._send_to_session(
+            event,
+            [Plain(f"🧪 正在通过当前代理实测 {format_model_name(idx)}（512×512，成功扣 1 积分，失败不扣）…")],
+        )
+        started = time.monotonic()
+        try:
+            images = await self.client.generate(
+                "a beautiful anime girl, detailed face, high quality",
+                negative_prompt="blurry, low quality, distorted",
+                width=512,
+                height=512,
+                steps=8 if idx == Z_IMAGE_MODEL_INDEX else 20,
+                cfg=7.0,
+                model_index=idx,
+                seed=-1,
+            )
+            paths = [
+                await self.store.save(img.data, img.mime_type)
+                for img in images
+            ]
+        except ImageGenerationError as exc:
+            node_hint = f"（CF 节点 {cf_node}）" if cf_node else ""
+            yield event.plain_result(
+                f"❌ 代理实测失败{node_hint}：{exc}"
+            )
+            return
+        except Exception:
+            logger.exception("梦羽代理实测异常")
+            yield event.plain_result("❌ 代理实测时发生插件内部错误，请查看 AstrBot 日志。")
+            return
+
+        if not paths:
+            yield event.plain_result("❌ 代理实测未返回图片。")
+            return
+
+        elapsed = time.monotonic() - started
+        node_hint = f"｜CF 节点 {cf_node}" if cf_node else ""
+        caption = f"✅ 代理实测成功：{format_model_name(idx)}｜耗时 {elapsed:.1f}s{node_hint}"
+        yield event.chain_result([Plain(caption + "\n"), Image.fromFileSystem(str(paths[0]))])
+
     async def _build_status_text(self, settings: RuntimeSettings) -> str:
-        ok, conn_msg = await self.client.check_connection()
+        proxy_line = ""
+        if hasattr(self.client, "check_proxy"):
+            report = await self.client.check_proxy()
+            ok, conn_msg = report.api_ok, report.short_status()
+            proxy_line = report.proxy_env or (
+                "跟随系统/容器环境（未设代理变量）" if report.trust_env else "已关闭（直连）"
+            )
+        else:
+            ok, conn_msg = await self.client.check_connection()
         conn_icon = "✅" if ok else "❌"
         lines = [
             f"⚙️ 梦羽 AI Studio 状态：{conn_icon} {conn_msg}",
             f"· 接口地址：{self.client.endpoint or '未配置'}",
             f"· API Key：{'已配置' if self.client.api_key else '未配置'}",
+            *([f"· 代理环境：{proxy_line}"] if proxy_line else []),
             f"· 自动选模：{'开' if self._config_bool('auto_route', True) else '关'}｜AI 转换：{'开' if self._config_bool('enable_conversion', True) else '关'}｜增强等级：{self._config_int('enhancement_level', 2, 0, 3)}",
             f"· 模型预设：{'开（/梦羽 模型 查看）' if settings.use_model_presets else '关'}",
             f"· 全局回退：{settings.width}x{settings.height}｜steps={settings.steps}（Z-Image 自动8步={'开' if settings.z_image_auto_steps else '关'}）｜cfg={settings.cfg:g}｜seed={settings.seed}｜数量={settings.image_count}",

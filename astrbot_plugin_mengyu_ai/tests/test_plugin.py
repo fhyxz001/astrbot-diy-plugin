@@ -137,14 +137,19 @@ class FakeEvent:
         umo: str = "aiocqhttp:PrivateMessage:1",
         sender_id: str = "u1",
         group_id: str = "",
+        admin: bool = True,
     ):
         self.message_str = text
         self.message_obj = FakeMessageObj(components)
         self.unified_msg_origin = umo
         self._sender_id = sender_id
         self._group_id = group_id
+        self._admin = admin
         self.stopped = False
         self.llm_called: bool | None = None
+
+    def is_admin(self) -> bool:
+        return self._admin
 
     def get_sender_id(self) -> str:
         return self._sender_id
@@ -784,3 +789,53 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         sent_texts = _sent_texts(self.context)
         self.assertTrue(any("已生成 2 张图片" in t for t in sent_texts))
         self.assertEqual(len(_sent_images(self.context)), 1)
+
+    async def test_proxy_check_and_live_probe_commands(self) -> None:
+        from core.client import ProbeItem, ProxyCheckReport
+
+        ok_report = ProxyCheckReport(
+            api_ok=True,
+            hf_ok=True,
+            trust_env=True,
+            proxy_env="HTTPS_PROXY=http://127.0.0.1:7890",
+            api_probe=ProbeItem(True, "可达且未被 Cloudflare 拦截（HTTP 400）", 42, cf_ray="123-SJC"),
+            hf_probe=ProbeItem(True, "可达（HTTP 200）", 85),
+        )
+        self.fake.check_proxy = AsyncMock(return_value=ok_report)
+
+        res_free = await _collect(self.plugin.generate_image(FakeEvent("/梦羽 代理")))
+        self.assertEqual(len(self.fake.calls), 0)
+        self.assertIn("SJC", res_free[0][1])
+        self.assertIn("代理通道可用", res_free[0][1])
+
+        res_status = await _collect(self.plugin.generate_image(FakeEvent("/梦羽 状态")))
+        self.assertIn("SJC", res_status[0][1])
+        self.assertIn("127.0.0.1:7890", res_status[0][1])
+
+        res_group_non_admin = await _collect(
+            self.plugin.generate_image(FakeEvent("/梦羽 代理 实测", group_id="g1", admin=False))
+        )
+        self.assertIn("仅管理员", res_group_non_admin[0][1])
+        self.assertEqual(len(self.fake.calls), 0)
+
+        res_live = await _collect(self.plugin.generate_image(FakeEvent("/梦羽 代理 实测 14")))
+        self.assertEqual(len(self.fake.calls), 1)
+        self.assertEqual(
+            (self.fake.calls[0]["model_index"], self.fake.calls[0]["width"], self.fake.calls[0]["steps"]),
+            (14, 512, 8),
+        )
+        self.assertEqual(res_live[-1][0], "chain")
+
+        blocked_report = ProxyCheckReport(
+            api_ok=False,
+            hf_ok=True,
+            trust_env=True,
+            proxy_env="",
+            api_probe=ProbeItem(False, "被 Cloudflare 人机验证拦截（HTTP 403）", 30, cf_ray="456-NRT", cf_blocked=True),
+            hf_probe=ProbeItem(True, "可达（HTTP 200）", 50),
+        )
+        self.fake.check_proxy = AsyncMock(return_value=blocked_report)
+        res_blocked = await _collect(self.plugin.generate_image(FakeEvent("/梦羽 代理 实测")))
+        self.assertEqual(len(self.fake.calls), 1)
+        self.assertIn("Cloudflare", res_blocked[0][1])
+        self.assertIn("NRT", res_blocked[0][1])

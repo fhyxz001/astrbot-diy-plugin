@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import logging
+import os
 import re
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -37,6 +40,7 @@ from .utils import (
 logger = logging.getLogger(__name__)
 
 USER_AGENT = "AstrBot-MengyuAI-Plugin/0.3.1"
+HF_PROBE_URL = "https://huggingface.co/robots.txt"
 
 
 @dataclass(frozen=True)
@@ -47,6 +51,84 @@ class GeneratedImage:
     mime_type: str = "image/png"
     source: str = ""
     seed: int | None = None
+
+
+@dataclass(frozen=True)
+class ProbeItem:
+    """单项网络连通性探测结果。"""
+
+    ok: bool
+    summary: str
+    elapsed_ms: int = 0
+    cf_ray: str = ""
+    cf_blocked: bool = False
+
+
+@dataclass(frozen=True)
+class ProxyCheckReport:
+    """梦羽服务与代理通道可用性报告（0 积分探测）。"""
+
+    api_ok: bool
+    hf_ok: bool
+    trust_env: bool
+    proxy_env: str
+    api_probe: ProbeItem
+    hf_probe: ProbeItem
+    fallback_reason: str = ""
+
+    @property
+    def cf_node(self) -> str:
+        return _cf_node(self.api_probe.cf_ray)
+
+    @property
+    def ok(self) -> bool:
+        return self.api_ok and self.hf_ok
+
+    def short_status(self) -> str:
+        if not self.api_ok:
+            return self.api_probe.summary
+        node = f"，CF 节点 {self.cf_node}" if self.cf_node else ""
+        hf = "HF 图床通畅" if self.hf_ok else f"HF 图床异常（{self.hf_probe.summary}）"
+        return f"{self.api_probe.summary}{node}；{hf}"
+
+    def format_report(self) -> str:
+        if self.api_probe.cf_blocked:
+            node = f"（节点 {self.cf_node}）" if self.cf_node else ""
+            verdict = f"❌ 当前出口被 Cloudflare 人机验证拦截{node}，请更换代理节点"
+        elif not self.api_ok:
+            verdict = f"❌ 生图接口不可达：{self.api_probe.summary}"
+        elif not self.hf_ok:
+            verdict = "⚠️ 生图接口已穿透，但 Hugging Face 成图下载链路异常"
+        else:
+            node = f"（CF 节点 {self.cf_node}）" if self.cf_node else ""
+            verdict = f"✅ 代理通道可用{node}，接口与成图下载链路均正常"
+
+        env_mode = "开启（跟随系统/容器环境变量）" if self.trust_env else "关闭（强制直连）"
+        if self.fallback_reason:
+            env_mode += f"；{self.fallback_reason}"
+
+        node_line = f"｜节点 {self.cf_node}" if self.cf_node else ""
+        api_ms = f"（{self.api_probe.elapsed_ms}ms{node_line}）" if self.api_probe.elapsed_ms else ""
+        hf_ms = f"（{self.hf_probe.elapsed_ms}ms）" if self.hf_probe.elapsed_ms else ""
+
+        lines = [
+            "🌐 梦羽代理可用性检测（0 积分）",
+            f"· 结论：{verdict}",
+            f"· 环境代理：{env_mode}",
+            f"· 代理变量：{self.proxy_env or '（未配置）'}",
+            f"· 生图接口：{'✅' if self.api_ok else '❌'} {self.api_probe.summary}{api_ms}",
+            f"· 成图下载：{'✅' if self.hf_ok else '❌'} {self.hf_probe.summary}{hf_ms}",
+        ]
+        if self.api_ok:
+            lines.append(
+                "💡 本次仅验证穿透与连通；如需确认当前节点是否被 Hugging Face ZeroGPU 限额，"
+                "可发送 `/梦羽 代理 实测`（用模型 0 试画 1 张，成功扣 1 积分，失败不扣）。"
+            )
+        else:
+            lines.append(
+                "💡 建议更换干净节点后重新发送 `/梦羽 代理` 验证，通过后再实测出图。"
+            )
+        return "\n".join(lines)
 
 
 class MengyuApiClient:
@@ -65,6 +147,8 @@ class MengyuApiClient:
         self.timeout = max(10.0, float(timeout))
 
         use_trust_env = (transport is None) if trust_env is None else trust_env
+        self.trust_env_active = bool(use_trust_env)
+        self.proxy_fallback_reason = ""
 
         headers = {
             "Accept": "application/json, image/*;q=0.9, */*;q=0.8",
@@ -93,6 +177,8 @@ class MengyuApiClient:
         except (httpx.InvalidURL, ValueError):
             # 部分环境的 NO_PROXY 含 httpx 无法解析的条目（如 [::1]），
             # 会让构造客户端直接抛异常。退回忽略环境代理，保证插件能启动。
+            self.trust_env_active = False
+            self.proxy_fallback_reason = "NO_PROXY 含无法解析条目，已退回直连"
             self._http = httpx.AsyncClient(
                 headers=headers,
                 timeout=timeout_config,
@@ -119,27 +205,115 @@ class MengyuApiClient:
         await self._http.aclose()
         await self._download_http.aclose()
 
-    async def check_connection(self) -> tuple[bool, str]:
-        """探测服务域名连通性（不调用收费生图接口，避免扣积分）。"""
+    async def check_proxy(self) -> ProxyCheckReport:
+        """无损探测代理环境、Cloudflare 穿透、API 鉴权与 HF 下载链路（0 积分）。"""
+        proxy_env = _format_proxy_env()
         if not self.base_url:
-            return False, "未配置服务地址"
+            missing = ProbeItem(False, "未配置服务地址")
+            return ProxyCheckReport(
+                api_ok=False,
+                hf_ok=False,
+                trust_env=self.trust_env_active,
+                proxy_env=proxy_env,
+                api_probe=missing,
+                hf_probe=ProbeItem(False, "未探测"),
+                fallback_reason=self.proxy_fallback_reason,
+            )
         if not self.api_key:
-            return False, "未配置 API Key"
+            missing = ProbeItem(False, "未配置 API Key")
+            return ProxyCheckReport(
+                api_ok=False,
+                hf_ok=False,
+                trust_env=self.trust_env_active,
+                proxy_env=proxy_env,
+                api_probe=missing,
+                hf_probe=ProbeItem(False, "未探测"),
+                fallback_reason=self.proxy_fallback_reason,
+            )
 
-        parts = urlsplit(self.base_url)
-        probe_url = f"{parts.scheme}://{parts.netloc}/"
+        api_probe, hf_probe = await asyncio.gather(
+            self._probe_api_endpoint(),
+            self._probe_hf_download(),
+        )
+        return ProxyCheckReport(
+            api_ok=api_probe.ok,
+            hf_ok=hf_probe.ok,
+            trust_env=self.trust_env_active,
+            proxy_env=proxy_env,
+            api_probe=api_probe,
+            hf_probe=hf_probe,
+            fallback_reason=self.proxy_fallback_reason,
+        )
+
+    async def _probe_api_endpoint(self) -> ProbeItem:
+        """用空提示词探测 POST /api/v1/generate_image，验证 CF 穿透与鉴权而不扣费。"""
+        started = time.monotonic()
         try:
-            response = await self._download_http.get(
-                probe_url, timeout=httpx.Timeout(8.0, connect=5.0)
+            response = await self._http.post(
+                self.endpoint,
+                json={"prompt": ""},
+                headers={"Content-Type": "application/json"},
+                timeout=httpx.Timeout(8.0, connect=5.0),
             )
         except httpx.TimeoutException:
-            return False, "连接超时"
+            return ProbeItem(False, "连接超时", _elapsed_ms(started))
         except httpx.HTTPError as exc:
-            return False, f"无法连接：{exc}"
+            return ProbeItem(False, f"无法连接：{exc}", _elapsed_ms(started))
 
-        if response.status_code < 500:
-            return True, f"服务可达（HTTP {response.status_code}，密钥已配置）"
-        return False, f"服务端异常（HTTP {response.status_code}）"
+        ms = _elapsed_ms(started)
+        ray = _cf_ray(response)
+        if _is_cloudflare_challenge(response):
+            return ProbeItem(
+                False,
+                f"被 Cloudflare 人机验证拦截（HTTP {response.status_code}）",
+                ms,
+                cf_ray=ray,
+                cf_blocked=True,
+            )
+        if response.status_code in {401, 403}:
+            return ProbeItem(False, "已穿透网关，但 API Key 鉴权失败", ms, cf_ray=ray)
+        if response.status_code >= 500:
+            return ProbeItem(
+                False, f"服务端异常（HTTP {response.status_code}）", ms, cf_ray=ray
+            )
+        return ProbeItem(
+            True, f"可达且未被 Cloudflare 拦截（HTTP {response.status_code}）", ms, cf_ray=ray
+        )
+
+    async def _probe_hf_download(self) -> ProbeItem:
+        """探测 Hugging Face 下载通道（梦羽成图链接多托管于 *.hf.space）。"""
+        started = time.monotonic()
+        try:
+            response = await self._download_http.get(
+                HF_PROBE_URL,
+                headers={"User-Agent": USER_AGENT},
+                timeout=httpx.Timeout(6.0, connect=4.0),
+            )
+        except httpx.TimeoutException:
+            return ProbeItem(False, "连接 huggingface.co 超时", _elapsed_ms(started))
+        except httpx.HTTPError as exc:
+            return ProbeItem(False, f"无法连接 huggingface.co：{exc}", _elapsed_ms(started))
+
+        ms = _elapsed_ms(started)
+        ray = _cf_ray(response)
+        if _is_cloudflare_challenge(response):
+            return ProbeItem(
+                False,
+                f"huggingface.co 触发验证拦截（HTTP {response.status_code}）",
+                ms,
+                cf_ray=ray,
+                cf_blocked=True,
+            )
+        if response.status_code >= 500:
+            return ProbeItem(
+                False, f"huggingface.co 异常（HTTP {response.status_code}）", ms, cf_ray=ray
+            )
+        return ProbeItem(True, f"可达（HTTP {response.status_code}）", ms, cf_ray=ray)
+
+    async def check_connection(self) -> tuple[bool, str]:
+        """探测服务与代理可用性（不调用收费生图，避免扣积分）。"""
+        report = await self.check_proxy()
+        return report.api_ok, report.short_status()
 
     async def generate(
         self,
@@ -397,8 +571,15 @@ class MengyuApiClient:
     def _http_error_message(
         response: httpx.Response, label: str = "生图"
     ) -> str:
-        detail = _response_error_detail(response)
         code = response.status_code
+        if _is_cloudflare_challenge(response):
+            node = _cf_node(_cf_ray(response))
+            node_hint = f"，节点 {node}" if node else ""
+            return (
+                f"请求被 Cloudflare 人机验证拦截（HTTP {code}{node_hint}），"
+                "当前代理或出口 IP 不可用，请更换代理节点后重试。"
+            )
+        detail = _response_error_detail(response)
         if code in {401, 403}:
             prefix = "接口鉴权失败，请检查 API Key"
         elif code == 402:
@@ -408,6 +589,11 @@ class MengyuApiClient:
         elif code == 429:
             prefix = "请求过于频繁或额度不足（HTTP 429）"
         elif code >= 500:
+            if "ZeroGPU runs limit" in detail:
+                return (
+                    f"{label}服务异常（HTTP {code}）：梦羽上游 Hugging Face ZeroGPU 算力配额已满"
+                    "（多与当前代理出口 IP 或节点负载有关），请尝试更换代理节点、切换模型或稍后再试。"
+                )
             prefix = f"{label}服务异常（HTTP {code}）"
         else:
             prefix = f"接口返回 HTTP {code}"
@@ -588,3 +774,61 @@ def _message_from_error(body: Any) -> str:
         if isinstance(message, str) and message.strip():
             return truncate(message)
     return ""
+
+
+def _elapsed_ms(started: float) -> int:
+    return max(1, int(round((time.monotonic() - started) * 1000)))
+
+
+def _cf_ray(response: httpx.Response) -> str:
+    return str(response.headers.get("cf-ray") or "").strip()
+
+
+def _cf_node(ray: str) -> str:
+    if "-" not in ray:
+        return ""
+    return ray.rsplit("-", 1)[-1].strip().upper()
+
+
+def _is_cloudflare_challenge(response: httpx.Response) -> bool:
+    if str(response.headers.get("cf-mitigated") or "").strip().lower() == "challenge":
+        return True
+    ctype = str(response.headers.get("content-type") or "").lower()
+    if "text/html" not in ctype:
+        return False
+    snippet = response.text[:4096]
+    return any(
+        marker in snippet
+        for marker in ("Just a moment...", "challenges.cloudflare.com", "_cf_chl_opt")
+    )
+
+
+def _mask_proxy_url(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return text
+    if not parts.username and not parts.password:
+        return text
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"***@{host}"
+    if parts.port is not None:
+        netloc = f"{netloc}:{parts.port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _format_proxy_env() -> str:
+    entries: list[str] = []
+    for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"):
+        val = os.environ.get(name) or os.environ.get(name.lower()) or ""
+        val = val.strip()
+        if not val:
+            continue
+        shown = val if name == "NO_PROXY" else _mask_proxy_url(val)
+        entries.append(f"{name}={shown}")
+    return "；".join(entries)

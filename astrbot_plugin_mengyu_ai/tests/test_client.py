@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -178,3 +179,107 @@ class MengyuApiClientTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(client._http, real_client)
             finally:
                 await client.close()
+
+    async def test_cloudflare_403_and_zerogpu_500_messages(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            if body.get("model_index") == 1:
+                return httpx.Response(
+                    500,
+                    json={
+                        "error": "图像生成失败: 生成失败：You have exceeded your ZeroGPU runs limit. Authenticate with a Hugging Face token for more quota"
+                    },
+                )
+            return httpx.Response(
+                403,
+                text="<html><title>Just a moment...</title></html>",
+                headers={
+                    "content-type": "text/html; charset=UTF-8",
+                    "cf-mitigated": "challenge",
+                    "cf-ray": "abc123-NRT",
+                },
+            )
+
+        client = MengyuApiClient(
+            BASE_URL,
+            "my-secret-key",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            with self.assertRaises(ApiError) as cf_ctx:
+                await client.generate("cat", model_index=0)
+            self.assertIn("Cloudflare", str(cf_ctx.exception))
+            self.assertIn("NRT", str(cf_ctx.exception))
+            self.assertNotIn("API Key", str(cf_ctx.exception))
+
+            with self.assertRaises(ApiError) as zg_ctx:
+                await client.generate("cat", model_index=1)
+            self.assertIn("ZeroGPU", str(zg_ctx.exception))
+            self.assertIn("代理", str(zg_ctx.exception))
+        finally:
+            await client.close()
+
+    async def test_check_proxy_reports_cf_block_pass_and_masks_proxy_creds(self) -> None:
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "huggingface.co":
+                return httpx.Response(200, text="User-agent: *")
+            return httpx.Response(
+                400,
+                json={"error": "prompt不能为空"},
+                headers={"cf-ray": "a6c72549ed350a83-SJC"},
+            )
+
+        with patch.dict(
+            os.environ,
+            {"HTTPS_PROXY": "http://user:secretpass@127.0.0.1:7890"},
+            clear=False,
+        ):
+            client = MengyuApiClient(
+                BASE_URL,
+                "my-secret-key",
+                transport=httpx.MockTransport(ok_handler),
+                trust_env=True,
+            )
+            try:
+                report = await client.check_proxy()
+                ok, short = await client.check_connection()
+            finally:
+                await client.close()
+
+        self.assertTrue(report.ok)
+        self.assertTrue(ok)
+        self.assertEqual(report.cf_node, "SJC")
+        self.assertIn("SJC", short)
+        formatted = report.format_report()
+        self.assertIn("***@127.0.0.1:7890", formatted)
+        self.assertNotIn("secretpass", formatted)
+
+        def cf_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "huggingface.co":
+                return httpx.Response(200, text="ok")
+            return httpx.Response(
+                403,
+                text="<html><title>Just a moment...</title></html>",
+                headers={
+                    "content-type": "text/html",
+                    "cf-mitigated": "challenge",
+                    "cf-ray": "xyz-NRT",
+                },
+            )
+
+        blocked_client = MengyuApiClient(
+            BASE_URL,
+            "my-secret-key",
+            transport=httpx.MockTransport(cf_handler),
+        )
+        try:
+            blocked_report = await blocked_client.check_proxy()
+            blocked_ok, _ = await blocked_client.check_connection()
+        finally:
+            await blocked_client.close()
+
+        self.assertFalse(blocked_report.api_ok)
+        self.assertFalse(blocked_ok)
+        self.assertTrue(blocked_report.api_probe.cf_blocked)
+        self.assertIn("Cloudflare", blocked_report.format_report())
+        self.assertIn("NRT", blocked_report.format_report())

@@ -15,6 +15,7 @@ EDIT_COMMANDS = ("梦羽改图", "myedit", "梦羽编辑")
 CONTINUE_EDIT_COMMANDS = ("梦羽微调", "梦羽继续改")
 HELP_SUBCOMMANDS = frozenset({"帮助", "help", "?", "？"})
 STATUS_SUBCOMMANDS = frozenset({"状态", "自检", "检查", "status", "check"})
+PROXY_SUBCOMMANDS = frozenset({"代理", "代理检测", "测速", "探测", "proxy"})
 MODEL_SUBCOMMANDS = frozenset({"模型", "模型列表", "列表", "models", "model"})
 EDIT_CANCEL_WORDS = frozenset(
     {"取消", "算了", "不用了", "不改了", "退出", "结束", "cancel"}
