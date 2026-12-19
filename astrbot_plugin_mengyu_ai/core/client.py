@@ -36,7 +36,7 @@ from .utils import (
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "AstrBot-MengyuAI-Plugin/0.1.0"
+USER_AGENT = "AstrBot-MengyuAI-Plugin/0.2.0"
 
 
 @dataclass(frozen=True)
@@ -151,11 +151,12 @@ class MengyuApiClient:
         spec = MODELS_BY_INDEX.get(idx)
         if spec is None:
             raise ConfigError(
-                f"无效的模型索引：{idx}，请使用 0~14（可发送 /梦羽 模型 查看列表）。"
+                f"无效的模型索引：{idx}，请使用 0~15（可发送 /梦羽 模型 查看列表）。"
             )
         if spec.is_video:
             raise ConfigError(
-                f"模型 [{spec.index}] {spec.name} 为视频模型，文档标注暂不支持 API 调用。"
+                f"模型 [{spec.index}] {spec.name} 为视频模型；"
+                "梦羽开发者 API 暂未开放视频接口，请到官网 https://sd.exacg.cc/ 使用。"
             )
 
         clean_image_source = str(image_source or "").strip()

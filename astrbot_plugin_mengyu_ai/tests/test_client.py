@@ -104,7 +104,7 @@ class MengyuApiClientTest(unittest.IsolatedAsyncioTestCase):
         try:
             images = await client.generate(
                 "make the background more colorful",
-                model_index=14,
+                model_index=15,
                 image_source="https://example.com/input.jpg",
             )
         finally:
@@ -112,7 +112,7 @@ class MengyuApiClientTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(images), 1)
         body = json.loads(self.requests[0].content)
-        self.assertEqual(body["model_index"], 14)
+        self.assertEqual(body["model_index"], 15)
         self.assertEqual(body["image_source"], "https://example.com/input.jpg")
 
     async def test_validation_and_error_handling(self) -> None:
@@ -129,9 +129,11 @@ class MengyuApiClientTest(unittest.IsolatedAsyncioTestCase):
         )
         try:
             with self.assertRaises(ConfigError):
-                await client.generate("cat", model_index=15)
+                await client.generate("cat", model_index=999)
             with self.assertRaises(ConfigError):
-                await client.generate("edit", model_index=14)
+                await client.generate("cat", model_index=16)
+            with self.assertRaises(ConfigError):
+                await client.generate("edit", model_index=15)
             with self.assertRaises(ApiError) as ctx:
                 await client.generate("cat")
             self.assertEqual(ctx.exception.status_code, 401)

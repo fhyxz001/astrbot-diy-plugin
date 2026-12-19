@@ -8,7 +8,22 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.models import format_model_list, resolve_model_index  # noqa: E402
+from core.models import (  # noqa: E402
+    CATEGORY_ANIME,
+    CATEGORY_REALISTIC,
+    CATEGORY_VIDEO,
+    OPERATION_EDIT,
+    OPERATION_IMAGE,
+    OPERATION_VIDEO,
+    format_category_menu,
+    format_model_list,
+    format_model_menu,
+    model_candidates,
+    parse_category_choice,
+    parse_operation_choice,
+    recommended_model_index,
+    resolve_model_index,
+)
 from core.utils import (  # noqa: E402
     build_generate_endpoint,
     extract_first_http_url,
@@ -61,13 +76,45 @@ class UtilsAndModelsTest(unittest.TestCase):
     def test_model_resolution_and_list(self) -> None:
         self.assertEqual(resolve_model_index("0"), 0)
         self.assertEqual(resolve_model_index("14"), 14)
-        self.assertEqual(resolve_model_index("qwen"), 14)
-        self.assertEqual(resolve_model_index("z-image"), 13)
-        self.assertEqual(resolve_model_index("pixel"), 1)
+        self.assertEqual(resolve_model_index("qwen"), 15)
+        self.assertEqual(resolve_model_index("z-image"), 14)
+        self.assertEqual(resolve_model_index("pixel"), 2)
+        self.assertEqual(resolve_model_index("moss"), 13)
+        self.assertEqual(resolve_model_index("v17"), 8)
+        self.assertEqual(resolve_model_index("harem"), 11)
+        self.assertEqual(resolve_model_index("realskin"), 0)
+        self.assertIsNone(resolve_model_index("视频"))
         self.assertIsNone(resolve_model_index("999"))
         listing = format_model_list()
         self.assertIn("Qwen Image Edit2511版", listing)
         self.assertIn("Z-Image", listing)
+        self.assertIn("Moss Image", listing)
+        self.assertIn("RealSkin Anima", listing)
+        self.assertIn("开发者 API 暂不支持", listing)
+
+    def test_wizard_helpers(self) -> None:
+        self.assertEqual(parse_category_choice("1"), CATEGORY_ANIME)
+        self.assertEqual(parse_category_choice("二次元"), CATEGORY_ANIME)
+        self.assertEqual(parse_category_choice("写实/通用系"), CATEGORY_REALISTIC)
+        self.assertEqual(parse_category_choice("视频系"), CATEGORY_VIDEO)
+        self.assertEqual(parse_operation_choice("生图"), OPERATION_IMAGE)
+        self.assertEqual(parse_operation_choice("改图"), OPERATION_EDIT)
+        self.assertEqual(parse_operation_choice("出视频"), OPERATION_VIDEO)
+
+        anime = model_candidates(CATEGORY_ANIME, OPERATION_IMAGE)
+        self.assertEqual([spec.index for spec in anime], list(range(13)))
+        realistic = model_candidates(CATEGORY_REALISTIC, OPERATION_IMAGE)
+        self.assertEqual([spec.index for spec in realistic], [13, 14])
+        edit = model_candidates(CATEGORY_ANIME, OPERATION_EDIT)
+        self.assertEqual([spec.index for spec in edit], [15])
+        video = model_candidates(CATEGORY_VIDEO, OPERATION_VIDEO)
+        self.assertEqual([spec.index for spec in video], [16, 17])
+        self.assertEqual(recommended_model_index(CATEGORY_ANIME, OPERATION_IMAGE), 11)
+        self.assertEqual(recommended_model_index(CATEGORY_REALISTIC, OPERATION_IMAGE), 13)
+        self.assertEqual(recommended_model_index(CATEGORY_ANIME, OPERATION_EDIT), 15)
+        self.assertEqual(recommended_model_index(CATEGORY_VIDEO, OPERATION_VIDEO), 16)
+        self.assertIn("二次元/插画系", format_category_menu())
+        self.assertIn("开发者 API", format_model_menu(CATEGORY_VIDEO, OPERATION_VIDEO))
 
     def test_parse_inline_options(self) -> None:
         parsed = parse_inline_options(

@@ -12,46 +12,17 @@
     "secret": true,
     "hint": "在 https://sd.exacg.cc/userinfo 获取；对应请求头 Authorization: Bearer <API Key>，只填 Key 本身即可。"
   },
-  "model_index": {
-    "description": "默认生图模型",
-    "type": "string",
-    "default": "0",
-    "options": ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"],
-    "labels": [
-      "0: Miaomiao Harem vPred Dogma 1.1",
-      "1: MiaoMiao Pixel 像素 1.0",
-      "2: NoobAIXL V1.1",
-      "3: illustrious_pencil 融合",
-      "4: [全新模型] one_obsession",
-      "5: [全新模型] MiaoMiao RealSkin EPS 1.3",
-      "6: [全新模型] MiaoMiao RealSkin vPred 1.1",
-      "7: [新服开放] MiaoMiao RealSkin vPred 1.0",
-      "8: [全新模型] Wainsfw illustrious v17",
-      "9: [全新模型] Wainsfw illustrious v16",
-      "10: [新服开放] Wainsfw illustrious v15",
-      "11: [新服开放] MiaoMiao Harem 1.75",
-      "12: [新服开放] MiaoMiao Harem 1.6G",
-      "13: [自然语言文生图] Z-Image (推荐 8 步)",
-      "14: Qwen Image Edit2511版 (改图专用，需原图 URL)"
-    ],
-    "hint": "文生图建议使用 0~13；索引 14 为改图模型（需配合 image_source）；15~18 为视频模型，API 暂不支持。"
-  },
-  "edit_model_index": {
-    "description": "默认改图模型索引",
-    "type": "int",
-    "default": 14,
-    "slider": {
-      "min": 0,
-      "max": 14,
-      "step": 1
-    },
-    "hint": "使用 /梦羽改图、/梦羽微调 或 /梦羽 带图时默认使用的模型索引，官方改图模型为 14（Qwen Image Edit2511版）。"
-  },
   "default_negative_prompt": {
     "description": "默认负面提示词",
     "type": "string",
     "default": "",
     "hint": "例如：blurry, low quality, distorted；单次可通过 --neg \"...\" 覆盖。"
+  },
+  "use_model_presets": {
+    "description": "按模型自动使用推荐参数和提示词",
+    "type": "bool",
+    "default": true,
+    "hint": "优先级：单次参数 > 模型推荐 > 下方全局默认。Qwen 会读取公网原图文件头以匹配尺寸；关闭后恢复全局配置。"
   },
   "width": {
     "description": "默认图像宽度",
@@ -84,13 +55,13 @@
       "max": 50,
       "step": 1
     },
-    "hint": "范围 1–50，文档默认 20；Z-Image（模型 13）官方建议改为 8 步。"
+    "hint": "范围 1–50，文档默认 20；Z-Image（模型 14）官方建议改为 8 步。"
   },
   "z_image_auto_steps": {
     "description": "Z-Image 自动使用 8 步",
     "type": "bool",
     "default": true,
-    "hint": "开启后，使用模型 13（Z-Image）且未显式传入 --steps 时，自动将步数设为 8 步（符合文档建议）。"
+    "hint": "开启后，使用模型 14（Z-Image）且未显式传入 --steps 时，自动将步数设为 8 步（符合文档建议）。"
   },
   "cfg": {
     "description": "默认 CFG 引导强度",
