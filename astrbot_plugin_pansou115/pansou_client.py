@@ -6,6 +6,11 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
+try:
+    from .text_encoding import repair_mojibake, repair_mojibake_tree
+except ImportError:  # pragma: no cover - fallback for direct script execution
+    from text_encoding import repair_mojibake, repair_mojibake_tree
+
 _SHARE_URL_RE = re.compile(
     r"https?://(?:www\.)?(?:115|115cdn|anxia)\.com/s/([a-zA-Z0-9]{4,32})",
     re.IGNORECASE,
@@ -182,11 +187,11 @@ def _clean_title(
     url: str = "",
 ) -> str:
     """Produce a concise, single-line display title for chat output."""
-    text = (note or "").strip()
+    text = repair_mojibake((note or "").strip())
     if not text and (url or "").strip().lower().startswith("magnet:?"):
         dn_vals = parse_qs(urlparse(url).query).get("dn")
         if dn_vals and dn_vals[0]:
-            text = unquote(dn_vals[0]).strip()
+            text = repair_mojibake(unquote(dn_vals[0]).strip())
 
     if not text:
         if share_code:
@@ -402,6 +407,7 @@ class PanSouClient:
             payload = json.loads(text) if text else {}
         except json.JSONDecodeError as exc:
             raise PanSouError(f"盘搜登录响应格式异常 (HTTP {status}): {text[:200]}") from exc
+        payload = repair_mojibake_tree(payload)
 
         if status >= 400:
             msg = payload.get("message") or payload.get("error") or f"HTTP {status}"
@@ -463,6 +469,7 @@ class PanSouClient:
             payload = json.loads(text) if text else {}
         except json.JSONDecodeError as exc:
             raise PanSouError(f"盘搜返回了非 JSON 响应 (HTTP {status}): {text[:200]}") from exc
+        payload = repair_mojibake_tree(payload)
 
         if status >= 400:
             msg = payload.get("message") or payload.get("error") or f"HTTP {status}"

@@ -6,6 +6,11 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
+try:
+    from .text_encoding import repair_mojibake_tree
+except ImportError:  # pragma: no cover - fallback for direct script execution
+    from text_encoding import repair_mojibake_tree
+
 Request115Fn = Callable[..., Awaitable[tuple[int, str]]]
 
 _DEFAULT_USER_AGENT = (
@@ -181,7 +186,7 @@ class Cloud115Client:
 
         if not isinstance(payload, dict):
             raise Cloud115Error("115 接口返回数据格式异常。")
-        return payload
+        return repair_mojibake_tree(payload)
 
     async def check_login(self) -> UserInfo115:
         """Verify that the configured 115 Cookie is active and return user info."""

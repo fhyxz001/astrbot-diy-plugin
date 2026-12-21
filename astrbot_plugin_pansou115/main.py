@@ -26,6 +26,7 @@ try:
         PanSouResource,
         format_cloud_type,
     )
+    from .text_encoding import repair_mojibake
 except ImportError:  # pragma: no cover - fallback for direct script execution
     from cloud115_client import (
         Cloud115Client,
@@ -41,6 +42,7 @@ except ImportError:  # pragma: no cover - fallback for direct script execution
         PanSouResource,
         format_cloud_type,
     )
+    from text_encoding import repair_mojibake
 
 # Matches natural phrases like:
 # "用盘搜找一下 流浪地球", "帮我用盘搜搜一下三体", "盘搜找一下 庆余年"
@@ -73,14 +75,14 @@ class TargetDirEntry:
 
 def parse_dir_entry(raw: str) -> TargetDirEntry | None:
     """Parse a directory entry ('path', 'cid', or 'alias|path') into TargetDirEntry."""
-    text = (raw or "").strip()
+    text = repair_mojibake((raw or "").strip())
     if not text:
         return None
 
     if "|" in text:
         alias, target = text.split("|", 1)
-        alias = alias.strip()
-        target = target.strip()
+        alias = repair_mojibake(alias.strip())
+        target = repair_mojibake(target.strip())
         if not target:
             return None
         return TargetDirEntry(label=alias or target, target=target)
@@ -139,7 +141,7 @@ def get_configured_cloud_types(config: Any) -> list[str]:
 
 def parse_dir_choice(text: str, dirs: list[TargetDirEntry]) -> TargetDirEntry:
     """Parse user reply for selecting a target directory."""
-    cleaned = (text or "").strip()
+    cleaned = repair_mojibake((text or "").strip())
     if not cleaned:
         raise ValueError(f"请输入目录序号（1~{len(dirs)}），或回复「取消」退出。")
 
@@ -264,10 +266,12 @@ def format_dir_prompt(
     title = header or f"📁 请选择要转存到的 115 目录（已选 {selected_count} 项资源）："
     lines = [title, ""]
     for idx, entry in enumerate(dirs, start=1):
-        if entry.label != entry.target:
-            lines.append(f"{idx}. {entry.label} ({entry.target})")
+        label = repair_mojibake(entry.label)
+        target = repair_mojibake(entry.target)
+        if label != target:
+            lines.append(f"{idx}. {label} ({target})")
         else:
-            lines.append(f"{idx}. {entry.label}")
+            lines.append(f"{idx}. {label}")
 
     lines.append("")
     lines.append(

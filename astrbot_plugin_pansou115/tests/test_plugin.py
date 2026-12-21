@@ -137,6 +137,7 @@ from main import (  # noqa: E402
     extract_command_keyword,
     extract_natural_keyword,
     extract_offline_links,
+    format_dir_prompt,
     get_configured_cloud_types,
     get_configured_dirs,
     is_cancel_command,
@@ -153,6 +154,7 @@ from pansou_client import (  # noqa: E402
     normalize_base_url,
     parse_115_link,
 )
+from text_encoding import repair_mojibake  # noqa: E402
 
 
 class TestHelpers(unittest.TestCase):
@@ -248,6 +250,35 @@ class TestHelpers(unittest.TestCase):
             parse_dir_choice("9", dirs)
         with self.assertRaises(ValueError):
             parse_dir_choice("不存在", dirs)
+
+    def test_mojibake_repair_for_config_paths_and_prompts(self):
+        def double_mojibake(text: str) -> str:
+            return text.encode("utf-8").decode("latin-1").encode("utf-8").decode("latin-1")
+
+        self.assertEqual(repair_mojibake(double_mojibake("未完结")), "未完结")
+        self.assertEqual(repair_mojibake("/Media/Ã¦ÂœÂªÃ¥Â®ÂŒÃ§Â»Â“"), "/Media/未完结")
+        self.assertEqual(repair_mojibake("FranÃ§ois"), "François")
+        self.assertEqual(repair_mojibake("/影视/电影"), "/影视/电影")
+        self.assertEqual(repair_mojibake("café"), "café")
+
+        dirs = get_configured_dirs(
+            {
+                "target_dirs": [
+                    "/9KG",
+                    "/Media/" + double_mojibake("未完结"),
+                    "/Media/" + double_mojibake("已完结"),
+                    "/Media/" + double_mojibake("电影"),
+                ]
+            }
+        )
+        self.assertEqual(
+            [entry.target for entry in dirs],
+            ["/9KG", "/Media/未完结", "/Media/已完结", "/Media/电影"],
+        )
+        prompt = format_dir_prompt(1, dirs, 360)
+        self.assertIn("2. /Media/未完结", prompt)
+        self.assertIn("4. /Media/电影", prompt)
+        self.assertNotIn("Ã", prompt)
 
     def test_extract_offline_links(self):
         msg = (
@@ -432,6 +463,35 @@ class TestPanSouClient(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(items[0].password, "xyz1")
         self.assertEqual(items[1].source, "tg:scifi")
 
+    async def test_search_repairs_mojibake_in_response(self):
+        def double_mojibake(text: str) -> str:
+            return text.encode("utf-8").decode("latin-1").encode("utf-8").decode("latin-1")
+
+        async def fake_request(method, url, json_body=None, headers=None):
+            return 200, json.dumps(
+                {
+                    "code": 200,
+                    "data": {
+                        "merged_by_type": {
+                            "115": [
+                                {
+                                    "url": "https://115.com/s/sw555?password=abcd",
+                                    "note": double_mojibake("未完结") + " 4K",
+                                    "source": double_mojibake("测试来源"),
+                                }
+                            ]
+                        }
+                    },
+                },
+                ensure_ascii=False,
+            )
+
+        client = PanSouClient(base_url="http://127.0.0.1:8888", request_fn=fake_request)
+        items = await client.search("测试", max_results=10)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].title, "未完结 4K")
+        self.assertEqual(items[0].source, "测试来源")
+
 
 class TestCloud115Client(unittest.IsolatedAsyncioTestCase):
     async def test_resolve_create_dir_and_receive_share(self):
@@ -485,6 +545,36 @@ class TestCloud115Client(unittest.IsolatedAsyncioTestCase):
     async def test_missing_cookie_raises(self):
         with self.assertRaises(Cloud115Error):
             Cloud115Client(cookie="   ")
+
+    async def test_share_snapshot_repairs_mojibake(self):
+        def double_mojibake(text: str) -> str:
+            return text.encode("utf-8").decode("latin-1").encode("utf-8").decode("latin-1")
+
+        async def fake_115(method, url, params=None, data=None, headers=None):
+            return 200, json.dumps(
+                {
+                    "state": True,
+                    "data": {
+                        "userinfo": {"user_id": "88888"},
+                        "shareinfo": {"share_title": double_mojibake("未完结合集")},
+                        "list": [
+                            {
+                                "fid": "55502",
+                                "cid": "55501",
+                                "n": double_mojibake("测试目录") + ".mkv",
+                                "s": 1024,
+                            }
+                        ],
+                        "count": 1,
+                    },
+                },
+                ensure_ascii=False,
+            )
+
+        client = Cloud115Client(cookie="UID=1; CID=2; SEID=3", request_fn=fake_115)
+        snap = await client.get_share_snap("sw111111")
+        self.assertEqual(snap.share_title, "未完结合集")
+        self.assertEqual(snap.items[0].name, "测试目录.mkv")
 
     async def test_add_offline_urls(self):
         calls = []
