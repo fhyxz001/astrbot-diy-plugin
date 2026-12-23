@@ -27,7 +27,7 @@ def command_word(text):
     return words[0].lower() if words else ''
 
 
-@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.4.4')
+@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.4.5')
 class Murasame(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -312,9 +312,10 @@ class Murasame(Star):
             reason = '启动失败' if 'rank' in self.failed else '未启用'
             yield event.plain_result('排行榜' + reason + '，请检查丛雨工具箱设置。')
             return
-        if explicit and (not word or not rank or not rank._match_trigger(word, rank.settings)):
+        rank_settings = rank._settings() if rank else None
+        if explicit and (not word or not rank or not rank._match_trigger(word, rank_settings)):
             return
-        if rank and rank._match_trigger(text, rank.settings):
+        if rank and rank._match_trigger(text, rank_settings):
             owner = 'rank'
         if owner in FOLLOWUPS and owner in self.active and text:
             handler = getattr(self.active[owner], FOLLOWUPS[owner])
