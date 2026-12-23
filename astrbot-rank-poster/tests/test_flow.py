@@ -42,6 +42,7 @@ from astrbot_plugin_rank_poster.core.image_host import (  # noqa: E402
     ImageHostClient,
     ImageHostError,
 )
+from astrbot_plugin_rank_poster.core.image_util import crop_page  # noqa: E402
 from astrbot_plugin_rank_poster.core.open_download import (  # noqa: E402
     OpenDownloadClient,
     build_target_path,
@@ -61,6 +62,52 @@ GROUPS_PER_PAGE = 3
 PAGE_HEIGHT = GROUPS_PER_PAGE * GROUP_HEIGHT + (GROUPS_PER_PAGE - 1) * GROUP_GAP
 COLORS = [(220, 40, 40), (40, 180, 60), (50, 80, 220), (200, 180, 40)]
 LABELS = {"day": "日榜", "week": "周榜", "month": "月榜", "year": "总榜"}
+
+# 服务端新版式：封面按原比例缩放，行高不固定，四周与行间留 16px 空白。
+PADDED_BG = (16, 16, 18)
+PADDED_PAD = 16
+PADDED_CELL = (288, 512)
+PADDED_ROW_HEIGHTS = (512, 430, 164, 164, 512, 384)
+
+
+def padded_row_color(index: int) -> tuple[int, int, int]:
+    return (40 + (37 * index) % 180, 40 + (53 * index) % 180, 40 + (71 * index) % 180)
+
+
+def padded_tops(heights: list[int]) -> list[int]:
+    """每一行内容的起始 y（不含该行上方的 16px 留白）。"""
+    tops = []
+    top = PADDED_PAD
+    for height in heights:
+        tops.append(top)
+        top += height + PADDED_PAD
+    return tops
+
+
+def padded_collage(groups: int, items: int | None = None) -> tuple[bytes, list[int]]:
+    """按服务端新版式拼图，返回 (JPEG 字节, 每行高度)。"""
+    count = min(items if items is not None else groups * COVERS_PER_GROUP, groups * COVERS_PER_GROUP)
+    heights = [PADDED_ROW_HEIGHTS[i % len(PADDED_ROW_HEIGHTS)] for i in range(-(-count // 2))]
+    canvas = Image.new(
+        "RGB", (2 * PADDED_CELL[0] + 3 * PADDED_PAD, PADDED_PAD + sum(h + PADDED_PAD for h in heights)),
+        PADDED_BG,
+    )
+    for index, (top, row_h) in enumerate(zip(padded_tops(heights), heights)):
+        number = index * 2
+        if index == 0:
+            # 第 1 行：左侧封面缺失（只剩底色），右侧是接近底色的暗色封面。
+            canvas.paste(Image.new("RGB", (PADDED_CELL[0], row_h), (2, 2, 2)), (320, top))
+            continue
+        canvas.paste(Image.new("RGB", (PADDED_CELL[0], row_h), padded_row_color(index)), (16, top))
+        if number + 1 < count:
+            short = (row_h * 3) // 5
+            canvas.paste(
+                Image.new("RGB", (PADDED_CELL[0], short), padded_row_color(index)),
+                (320, top + (row_h - short) // 2),
+            )
+    buffer = io.BytesIO()
+    canvas.save(buffer, format="JPEG", quality=85)
+    return buffer.getvalue(), heights
 
 
 def check(condition, message):
@@ -84,6 +131,7 @@ class MockState:
         self.open_key = "test-key"
         self.download_root = "/data/downloads"
         self.rangpic_logins: list[dict] = []
+        self.padded = False  # True 时按服务端新版式（行高不固定）出图
 
 
 def build_app(state: MockState) -> web.Application:
@@ -93,6 +141,10 @@ def build_app(state: MockState) -> web.Application:
         type_key = request.query.get("type", "day")
         groups = int(request.query.get("groups", "1"))
         state.image_calls.append((type_key, groups))
+
+        if state.padded:
+            body, _ = padded_collage(groups)
+            return web.Response(body=body, content_type="image/jpeg")
 
         height = groups * GROUP_HEIGHT + (groups - 1) * GROUP_GAP
         canvas = Image.new("RGB", (576, height), (0, 0, 0))
@@ -320,6 +372,52 @@ def test_parsing() -> None:
     check(default.image_host_expires_hours == 1, "默认图床保留时长应为 1 小时")
 
 
+def test_padded_layout() -> None:
+    """新版式行高不固定：翻页要按行间留白裁剪，不能按固定组高估算。"""
+    data, heights = padded_collage(6)
+    tops = padded_tops(heights)
+    full_height = PADDED_PAD + sum(h + PADDED_PAD for h in heights)
+    page_top = tops[15] - PADDED_PAD  # 第 16 行（序号 31）上方的留白
+
+    out, cropped = crop_page(data, 6, 2, count=60)
+    check(cropped, "新版式第 2 页未裁剪")
+    with Image.open(io.BytesIO(out)) as poster:
+        poster = poster.convert("RGB")
+        width, height = poster.size
+        check(width == 2 * PADDED_CELL[0] + 3 * PADDED_PAD, f"新版式裁剪宽度异常：{poster.size}")
+        check(abs(height - (full_height - page_top)) <= 8, f"新版式第 2 页高度异常：{height}")
+        first = poster.getpixel((40, PADDED_PAD + 24))
+        last = poster.getpixel((40, height - PADDED_PAD - 24))
+    check(close_color(first, padded_row_color(15)), f"第 2 页顶部不是序号 31 所在行：{first}")
+    check(close_color(last, padded_row_color(29)), f"第 2 页底部不是序号 59-60 所在行：{last}")
+
+    # 最后一页不满 30 个（65 个榜单条目 = 33 行）：只裁到第 33 行下方的留白
+    data, heights = padded_collage(7, items=65)
+    tops = padded_tops(heights)
+    full_height = PADDED_PAD + sum(h + PADDED_PAD for h in heights)
+    page_top = tops[30] - PADDED_PAD
+    out, cropped = crop_page(data, 7, 3, count=65)
+    check(cropped, "新版式最后一页（不满页）未裁剪")
+    with Image.open(io.BytesIO(out)) as poster:
+        poster = poster.convert("RGB")
+        height = poster.size[1]
+        check(abs(height - (full_height - page_top)) <= 8, f"新版式最后一页高度异常：{height}")
+        first = poster.getpixel((40, PADDED_PAD + 24))
+        last = poster.getpixel((40, height - PADDED_PAD - 24))
+    check(close_color(first, padded_row_color(30)), f"最后一页顶部不是序号 61 所在行：{first}")
+    check(close_color(last, padded_row_color(32)), f"最后一页底部不是序号 65 所在行：{last}")
+
+    # 行数与留白条数对不上（未知版式）：保持原图，交给提示文案说明
+    canvas = Image.new("RGB", (2 * PADDED_CELL[0] + 3 * PADDED_PAD, 3000), PADDED_BG)
+    for number, top in enumerate(range(PADDED_PAD, 3000 - PADDED_PAD, 64)):
+        canvas.paste(Image.new("RGB", (592, 48), padded_row_color(number)), (16, top))
+    buffer = io.BytesIO()
+    canvas.save(buffer, format="JPEG", quality=85)
+    unknown = buffer.getvalue()
+    out, cropped = crop_page(unknown, 6, 2, count=60)
+    check(not cropped and out == unknown, "未知版式不应裁剪")
+
+
 async def test_flow() -> None:
     state = MockState()
     app = build_app(state)
@@ -509,6 +607,24 @@ async def test_flow() -> None:
             f"rank week 2 解析失败：{state.image_calls}",
         )
 
+        # 9.1 服务端新版式（行高不固定）：翻页按行间留白裁剪后再上传图床
+        state.padded = True
+        padded_plugin = RankPosterPlugin(FakeContext(), dict(config))
+        await padded_plugin.initialize()
+        padded_plugin._image_host_endpoints = plugin._image_host_endpoints
+        padded_event = FakeEvent(umo="aiocqhttp:GroupMessage:600")
+        await say(padded_plugin, padded_event, "排行榜")
+        results = await say(padded_plugin, padded_event, "下一页")
+        state.padded = False
+        _, heights = padded_collage(6)
+        tops = padded_tops(heights)
+        expected_height = PADDED_PAD + sum(h + PADDED_PAD for h in heights) - (tops[15] - PADDED_PAD)
+        prompt = "\n".join(texts_of(results))
+        check("序号 31-60" in prompt and "未能裁剪" not in prompt, f"新版式第 2 页提示异常：{prompt}")
+        with Image.open(io.BytesIO(state.uploaded_images[state.upload_calls[-1]["url"]])) as poster:
+            check(abs(poster.size[1] - expected_height) <= 8, f"新版式第 2 页上传高度异常：{poster.size}")
+        await padded_plugin.terminate()
+
         # 10. 自检指令
         check_event = FakeEvent(umo="aiocqhttp:GroupMessage:300")
         check_results = [item async for item in plugin.rankcheck(check_event)]
@@ -571,6 +687,7 @@ async def test_flow() -> None:
 
 async def main() -> None:
     test_parsing()
+    test_padded_layout()
     await test_flow()
     print("ALL TESTS PASSED")
 

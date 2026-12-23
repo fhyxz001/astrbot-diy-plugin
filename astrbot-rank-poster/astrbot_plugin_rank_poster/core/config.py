@@ -144,7 +144,7 @@ class PluginSettings:
     image_host_username: str = "hexbkyoma"
     image_host_password: str = ""
     image_host_expires_hours: int = 1
-    user_agent: str = "AstrBot-RankPoster/2.2.0 (+https://gitee.com/hexbkyoma/astrbot-rank-poster)"
+    user_agent: str = "AstrBot-RankPoster/2.2.1 (+https://gitee.com/hexbkyoma/astrbot-rank-poster)"
 
     @classmethod
     def from_config(cls, config: Any) -> "PluginSettings":

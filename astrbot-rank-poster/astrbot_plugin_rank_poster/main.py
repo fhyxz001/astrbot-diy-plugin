@@ -402,7 +402,9 @@ class RankPosterPlugin(Star):
             return
 
         try:
-            display, cropped = crop_page(snapshot.image, snapshot.groups, page)
+            display, cropped = crop_page(
+                snapshot.image, snapshot.groups, page, count=snapshot.count
+            )
         except Exception:  # pragma: no cover - Pillow 异常时退回原图
             display, cropped = snapshot.image, False
 
