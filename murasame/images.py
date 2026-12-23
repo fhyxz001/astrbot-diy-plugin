@@ -98,6 +98,24 @@ class ImageBridge:
         session = self._session(event)
         return self.bot.contexts.get(session, 'image_last') if session else None
 
+    def can_draw_with_gpt(self):
+        return self.enabled() and 'gpt' in self.bot.active
+
+    async def draw_with_gpt(self, event, prompt):
+        if not self.enabled():
+            yield event.plain_result('请先在「智能联动」开启图片互通。')
+            return
+        gpt = self.bot.active.get('gpt')
+        if not gpt:
+            yield event.plain_result('ChatGPT2API 模块未启用或未启动。')
+            return
+        self.bot._focus(event, 'gpt')
+        settings = await gpt._sync_settings()
+        if getattr(settings, 'show_progress_hint', False):
+            settings = replace(settings, show_progress_hint=False)
+        async for result in gpt._handle_request(event, prompt, require_image=False, images=[], settings=settings):
+            yield result
+
     async def public_url(self, event, image, editor, base_url):
         def allowed(url):
             try:

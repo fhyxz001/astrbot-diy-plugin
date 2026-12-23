@@ -1625,6 +1625,19 @@ class MengyuAiPlugin(Star):
             yield event.plain_result("👌 已退出提示词优化；需要时再发「梦羽」即可。")
             return
 
+        if not initial and guide.optimized_prompt and lowered in {"gpt画", "gpt生成", "用gpt画", "用gpt生成", "chatgpt画"}:
+            bridge = getattr(self, "_image_bridge", None)
+            if not (bridge and getattr(bridge, "can_draw_with_gpt", lambda: False)()):
+                yield event.plain_result(
+                    "当前未开启「图片互通」联动或未启用 ChatGPT2API 模块；"
+                    "可回复「生成」改用梦羽出图，或先在设置开启联动。"
+                )
+                return
+            self._guides.pop(key, None)
+            async for result in bridge.draw_with_gpt(event, guide.optimized_prompt):
+                yield result
+            return
+
         if not initial and guide.optimized_prompt and lowered in {"生成", "出图", "画吧", "直接画", "开始画"}:
             self._guides.pop(key, None)
             model_idx = guide.optimized_model if guide.optimized_model is not None else 11
@@ -1733,9 +1746,12 @@ class MengyuAiPlugin(Star):
                 state_target=guide,
             )
         if output.startswith(("✨ 梦羽英文提示词",)):
+            bridge = getattr(self, "_image_bridge", None)
+            has_gpt = bool(bridge and getattr(bridge, "can_draw_with_gpt", lambda: False)())
+            draw_tip = "回复「生成」（梦羽）或「GPT画」（ChatGPT2API）直接出图" if has_gpt else "回复「生成」直接用这组词出图"
             output += (
-                "\n\n💬 可直接复制使用；继续发「扩写 / 精简 / 自然语言 / 加点樱花」可继续微调，"
-                "回复「生成」直接用这组词出图，或回复「返回」「取消」。"
+                f"\n\n💬 可直接复制使用；继续发「扩写 / 精简 / 自然语言 / 加点樱花」可继续微调，"
+                f"{draw_tip}，或回复「返回」「取消」。"
             )
         yield event.plain_result(output)
 

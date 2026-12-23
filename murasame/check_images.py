@@ -94,6 +94,19 @@ async def run(root):
     now += 1801
     assert not bridge.previous(event)
     assert '没有可用' in await one(bridge.handle(other, '改图1 换色'))
+
+    gpt_prompts = []
+
+    async def echo_draw(event, prompt, **kwargs):
+        assert not kwargs['require_image'] and kwargs['images'] == []
+        gpt_prompts.append(prompt)
+        yield 'gpt-ok'
+
+    gpt._handle_request = echo_draw
+    assert bridge.can_draw_with_gpt()
+    assert await one(bridge.draw_with_gpt(event, '1girl, solo, sunset')) == 'gpt-ok'
+    assert gpt_prompts == ['1girl, solo, sunset']
+
     await bridge.close()
     assert not bridge.cache and not bridge.timer and not bridge.previous(event)
     print('Image routing, cross-engine handoff, URL validation, permissions and isolation OK')

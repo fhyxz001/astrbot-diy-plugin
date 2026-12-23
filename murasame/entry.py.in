@@ -144,6 +144,44 @@ class Murasame(Star):
                 if clear_guide:
                     clear_guide(event)
 
+    def _clear_guides(self, event):
+        for editor in EDITORS:
+            target = self.active.get(editor)
+            clear_guide = getattr(target, 'clear_guide', None) if target else None
+            if clear_guide:
+                clear_guide(event)
+
+    def _linkage_diagnostics(self):
+        opts = self.settings.get('linkage') or {}
+        notes = []
+        if opts.get('enabled'):
+            sources = [k for k in ('copy', 'azusa') if k in self.active]
+            if opts.get('pan_fallback') and 'pan' in self.active:
+                sources.append('pan')
+            if not sources:
+                notes.append('⚠️ 漫画联动：未启用拷贝/梓喵/盘搜兜底')
+            else:
+                warns = []
+                if opts.get('local_check', True) and 'library' not in self.active:
+                    warns.append('本地查重缺本地漫画库')
+                if opts.get('pan_transfer') and not (opts.get('pan_fallback') and 'pan' in self.active):
+                    warns.append('115转存缺盘搜兜底或盘搜模块')
+                notes.append(('⚠️ 漫画联动：' + '、'.join(warns)) if warns else '✅ 漫画联动')
+        if opts.get('image_bridge'):
+            warns = []
+            if 'gpt' not in self.active and 'mengyu' not in self.active:
+                warns.append('未启用绘图模块')
+            if opts.get('publish_image') and 'sharemoe' not in self.active:
+                warns.append('图床中转缺搜图模块')
+            notes.append(('⚠️ 图像联动：' + '、'.join(warns)) if warns else '✅ 图像联动')
+        if opts.get('forum_expand'):
+            ok = 'forum' in self.active and 'nga' in self.active
+            notes.append('✅ 论坛展开' if ok else '⚠️ 论坛展开：需同时启用论坛推送与 NGA 帖子')
+        if opts.get('refresh_library'):
+            ok = 'copy' in self.active and 'library' in self.active
+            notes.append('✅ 下载刷库' if ok else '⚠️ 下载刷库：需同时启用拷贝漫画与本地漫画库')
+        return notes
+
     @filter.command('搜漫画', alias={'搜索漫画', '找漫画'})
     async def search_manga(self, event: AstrMessageEvent):
         """私聊多源搜漫画：/搜漫画 书名。"""
@@ -180,9 +218,38 @@ class Murasame(Star):
                 yield result
             return
         if word == '天气' and 'weather' in self.active:
+            self._clear_guides(event)
             async for result in self.active['weather'].on_bare_private_command(event):
                 yield result
             return
+        # 显式高确定性跨模块意图优先于旧向导等待，自动退出残留向导防截胡。
+        if self.manga_router.options.get('enabled'):
+            match = SEARCH.fullmatch(text) or DOWNLOAD.fullmatch(text) or COMIC.fullmatch(text)
+            switch = text in SWITCH and self.manga_router.current(event) is not None
+            if match or switch:
+                self._clear_guides(event)
+                event.stop_event()
+                reply = await self.manga_router.search(event, match[1] if match else '', switch=switch)
+                yield event.plain_result(reply)
+                return
+        if 'nga' in self.active:
+            from .modules.nga.nga import extract_tid
+            if extract_tid(text):
+                self._clear_guides(event)
+                return
+        if 'pan' in self.active:
+            from .modules.pan.main import OFFLINE_LINK_RE
+            if OFFLINE_LINK_RE.match(text):
+                self._clear_guides(event)
+                return
+        suread = self.active.get('suread')
+        if suread is not None and text and suread.reader.wants(text):
+            if getattr(event, 'is_private_chat', lambda: False)() and suread._allowed(event):
+                self._clear_guides(event)
+                event.stop_event()
+                self._focus(event, 'suread')
+                yield event.plain_result(await suread._run(event, text))
+                return
         if (text.strip(' \t\r\n\u3000。.!！?？') == '梦羽'
                 and not text.startswith(('/', '!', '！'))
                 and self.active.get('mengyu') is not None):
@@ -213,31 +280,12 @@ class Murasame(Star):
                 async for result in target.handle_pending_edit_image(event):
                     yield result
                 return
-        if self.manga_router.options.get('enabled'):
-            match = SEARCH.fullmatch(text) or DOWNLOAD.fullmatch(text) or COMIC.fullmatch(text)
-            switch = text in SWITCH and self.manga_router.current(event) is not None
-            if match or switch:
-                event.stop_event()
-                reply = await self.manga_router.search(event, match[1] if match else '', switch=switch)
-                yield event.plain_result(reply)
-                return
-        if 'nga' in self.active:
-            from .modules.nga.nga import extract_tid
-            if extract_tid(text):
-                return
         if 'pan' in self.active:
-            from .modules.pan.main import NATURAL_SEARCH_RE, OFFLINE_LINK_RE
-            if NATURAL_SEARCH_RE.match(text) or OFFLINE_LINK_RE.match(text):
+            from .modules.pan.main import NATURAL_SEARCH_RE
+            if NATURAL_SEARCH_RE.match(text):
                 return
         owner = self.contexts.get(self._session(event), 'focus')
         rank = self.active.get('rank')
-        suread = self.active.get('suread')
-        if suread is not None and text and suread.reader.wants(text):
-            if getattr(event, 'is_private_chat', lambda: False)() and suread._allowed(event):
-                event.stop_event()
-                self._focus(event, 'suread')
-                yield event.plain_result(await suread._run(event, text))
-                return
         if owner == 'suread' and suread is not None and text:
             pending = suread.reader.pending_title(event)
             choice = suread.reader.confirm_choice(text) if pending else ''
@@ -308,6 +356,9 @@ class Murasame(Star):
         labels = [MODULES[key][0] for key in self.active]
         lines = [f'丛雨工具箱 · {len(labels)}/{len(MODULES)}']
         lines.append('、'.join(labels) or '尚未启用功能，请在插件设置中开启所需模块。')
+        linkage_notes = self._linkage_diagnostics()
+        if linkage_notes:
+            lines.append('联动状态：' + '｜'.join(linkage_notes))
         if self.failed and event.is_admin():
             lines.append('启动失败：' + '、'.join(MODULES[k][0] for k in sorted(self.failed)))
         yield event.plain_result('\n'.join(lines))

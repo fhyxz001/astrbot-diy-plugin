@@ -60,7 +60,7 @@ class MangaRouter:
             return
         event.stop_event()
         if not self._can_transfer(event):
-            yield event.plain_result('转存需启用漫画盘搜联动及直接转存，仅管理员私聊可用。')
+            yield event.plain_result('转存需在「智能联动」开启网盘搜漫画与存进 115（仅管理员私聊可用）。')
             return
         key = self.bot._session(event)
         state = self.current(event)
@@ -167,7 +167,7 @@ class MangaRouter:
     async def search(self, event, keyword='', preference='auto', *, tool=False,
                      switch=False, first=None):
         if not self.options.get('enabled'):
-            return '请先在「智能联动」中开启私聊漫画联动。'
+            return '请先在「智能联动」打开私聊自动多源搜漫画。'
         if not event.is_private_chat():
             return '漫画联动仅支持私聊。'
         key = self.bot._session(event)

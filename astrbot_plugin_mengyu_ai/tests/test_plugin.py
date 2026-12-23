@@ -933,3 +933,27 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.fake.calls), 1)
         self.assertEqual(drawn[-1][0], "chain")
         self.assertNotIn(self.plugin._pending_key(FakeEvent("")), self.plugin._guides)
+
+        # 测试联动开启时「GPT画」直接把优化后的英文提示词交给 bridge.draw_with_gpt
+        gpt_calls = []
+
+        async def fake_draw_gpt(ev, prompt):
+            gpt_calls.append(prompt)
+            yield ev.plain_result("gpt-drawn")
+
+        self.plugin._image_bridge = SimpleNamespace(
+            can_draw_with_gpt=lambda: True,
+            draw_with_gpt=fake_draw_gpt,
+        )
+        await _collect(self.plugin.handle_pending_edit_image(FakeEvent("梦羽")))
+        await _collect(self.plugin.handle_pending_edit_image(FakeEvent("4")))
+        self.context.llm_generate.return_value = SimpleNamespace(
+            completion_text="1girl, solo, blue dress, sunset"
+        )
+        opt = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("蓝裙少女在夕阳下")))
+        self.assertIn("GPT画", opt[0][1])
+        gpt_res = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("GPT画")))
+        self.assertEqual(gpt_res[0][1], "gpt-drawn")
+        self.assertEqual(len(gpt_calls), 1)
+        self.assertIn("blue dress", gpt_calls[0])
+        self.assertNotIn(self.plugin._pending_key(FakeEvent("")), self.plugin._guides)

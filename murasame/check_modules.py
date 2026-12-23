@@ -102,6 +102,21 @@ async def check_routes(bot):
             patch.object(mengyu, 'handle_pending_edit_image', guide_reply):
         assert [r async for r in bot.route_message(my_prompt)] == ['guide-reply']
         assert my_prompt.stopped
+
+    # 梦羽向导等待期间，高确定性显式意图（搜漫画 / 阅读 / 天气）应清掉旧向导并放行到对应模块
+    escape_search = Event('搜漫画 葬送的芙莉莲')
+    escape_search.is_private_chat = lambda: True
+    with patch.dict(bot.settings['linkage'], {'enabled': True}), \
+            patch.object(mengyu, 'has_pending_guide', return_value=True), \
+            patch.object(mengyu, 'clear_guide') as cleared, \
+            patch.object(bot.manga_router, 'search', AsyncMock(return_value='漫画结果')) as search_mock:
+        assert [r async for r in bot.route_message(escape_search)] == ['漫画结果']
+        assert escape_search.stopped
+        cleared.assert_called_once_with(escape_search)
+        search_mock.assert_awaited_once()
+
+    status_out = [r async for r in bot.status(Event('/丛雨'))]
+    assert status_out and '联动状态：' in status_out[0], status_out
     group = Event('')
     group.unified_msg_origin = 'weixin:GroupMessage:fixture'
     a = rank._state_key(group)
