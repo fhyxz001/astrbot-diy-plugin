@@ -41,7 +41,7 @@ class ModelSpec:
     aliases: tuple[str, ...] = ()
     recommended: bool = False
     size: tuple[int, int] | None = (832, 1216)
-    cfg: float | None = 5.0
+    cfg: float | None = 7.0
     tags: tuple[str, ...] = ()
 
     def preset_label(self) -> str:
@@ -84,8 +84,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         "MiaoMiao Harem vPred Dogma 1.1",
         "image",
         CATEGORY_ANIME,
-        note="纯二次元，推荐标签写法，vPred 用低 CFG",
-        cfg=4.5,
+        note="纯二次元，推荐标签写法",
         aliases=("harem-dogma", "dogma", "harem-vpred", "harem1.1"),
     ),
     ModelSpec(
@@ -94,7 +93,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         "image",
         CATEGORY_ANIME,
         note="像素画风",
-        size=(512, 512), recommended_steps=25, cfg=6, tags=("pixel art",),
+        tags=("pixel art",),
         aliases=("pixel", "像素"),
     ),
     ModelSpec(
@@ -103,7 +102,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         "image",
         CATEGORY_ANIME,
         note="二次元出图质量和提示词理解强，生态成熟、LoRA 多",
-        cfg=5.5, tags=("masterpiece", "best quality", "newest", "absurdres"),
+        tags=("masterpiece", "best quality", "newest", "absurdres"),
         aliases=("noob", "noobai", "noobaixl", "noobai-xl"),
     ),
     ModelSpec(
@@ -121,7 +120,6 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         "image",
         CATEGORY_ANIME,
         note="唯美插画风，推荐标签写法",
-        cfg=5.5,
         aliases=("obsession", "one-obsession", "oneobsession"),
     ),
     ModelSpec(
@@ -130,7 +128,6 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         "image",
         CATEGORY_ANIME,
         note="RealSkin 版本，偏真实皮肤质感",
-        cfg=5.5,
         aliases=("eps", "eps1.3", "realskin-eps", "realskin-eps1.3"),
     ),
     ModelSpec(
@@ -139,7 +136,6 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         "image",
         CATEGORY_ANIME,
         note="RealSkin，vPred 预测，色彩对比更强",
-        cfg=4.5,
         aliases=("realskin-vpred", "realskin-vpred1.1", "realskin1.1", "vpred1.1"),
     ),
     ModelSpec(
@@ -173,7 +169,6 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         "image",
         CATEGORY_ANIME,
         note="Harem 纯二次元美少女",
-        cfg=5.5,
         aliases=("harem", "harem1.75", "1.75"),
         recommended=True,
     ),
@@ -183,7 +178,6 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         "image",
         CATEGORY_ANIME,
         note="Harem 1.6G 版本",
-        cfg=5.5,
         aliases=("harem1.6g", "1.6g", "harem1.6"),
     ),
     ModelSpec(
@@ -192,7 +186,6 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         "image",
         CATEGORY_REALISTIC,
         note="写实与通用场景，直接用自然语言描述",
-        size=(1024, 1024), recommended_steps=30,
         aliases=("moss", "moss-image"),
         recommended=True,
     ),
@@ -201,8 +194,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         "Z-Image",
         "image",
         CATEGORY_REALISTIC,
-        note="自然语言/中文理解好，写实和海报文字强；推荐 8 步，不附加推荐质量提示词",
-        size=(1024, 1024), recommended_steps=8, cfg=None,
+        note="自然语言/中文理解好，写实和海报文字强；不附加推荐质量提示词",
         aliases=("z-image", "zimage", "自然语言", "自然语言文生图"),
     ),
     ModelSpec(
@@ -211,7 +203,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         "image_edit",
         CATEGORY_REALISTIC,
         note="改图专用，附公网图链，写清「把 XX 改成 XX，其余不变」",
-        size=None, recommended_steps=25, cfg=4.5,
+        size=None,
         aliases=("qwen", "qwen-edit", "qwen-image-edit", "edit", "改图"),
         recommended=True,
     ),
@@ -455,7 +447,7 @@ def format_model_menu(category: str, operation: str) -> str:
         [
             "🎨 写实/通用系 · 生图选模型",
             " 13. Moss Image ⭐默认（新模型，写实和通用场景）",
-            " 14. Z-Image（中文理解好、写实和海报文字强；自动用 8 步，不附加推荐质量提示词）",
+            " 14. Z-Image（中文理解好、写实和海报文字强；不附加推荐质量提示词）",
             "回复 13 / 14 或「默认」；回复「返回」重选操作，回复「取消」退出。",
         ]
     )

@@ -40,7 +40,7 @@ from .utils import (
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "AstrBot-MengyuAI-Plugin/0.3.1"
+USER_AGENT = "AstrBot-MengyuAI-Plugin/0.3.2"
 HF_PROBE_URL = "https://huggingface.co/robots.txt"
 
 
@@ -383,12 +383,12 @@ class MengyuApiClient:
         prompt: str,
         *,
         negative_prompt: str = "",
-        width: int = 512,
-        height: int = 512,
-        steps: int = 20,
+        width: int = 832,
+        height: int = 1216,
+        steps: int = 28,
         cfg: float = 7.0,
         model_index: int = 0,
-        seed: int = -1,
+        seed: int = 0,
         image_source: str = "",
     ) -> list[GeneratedImage]:
         """调用 /api/v1/generate_image 生成或编辑图片。"""

@@ -228,53 +228,53 @@
   "width": {
     "description": "默认图像宽度",
     "type": "int",
-    "default": 512,
+    "default": 832,
     "slider": {
       "min": 64,
       "max": 2048,
       "step": 64
     },
-    "hint": "范围 64–2048，文档默认 512；单次可通过 --w 或 --size / --ar 覆盖。"
+    "hint": "范围 64–2048，默认 832；单次可通过 --w 或 --size / --ar 覆盖。"
   },
   "height": {
     "description": "默认图像高度",
     "type": "int",
-    "default": 512,
+    "default": 1216,
     "slider": {
       "min": 64,
       "max": 2048,
       "step": 64
     },
-    "hint": "范围 64–2048，文档默认 512；单次可通过 --h 或 --size / --ar 覆盖。"
+    "hint": "范围 64–2048，默认 1216；单次可通过 --h 或 --size / --ar 覆盖。"
   },
   "steps": {
     "description": "默认采样步数",
     "type": "int",
-    "default": 20,
+    "default": 28,
     "slider": {
       "min": 1,
       "max": 50,
       "step": 1
     },
-    "hint": "范围 1–50，文档默认 20；Z-Image（模型 14）官方建议改为 8 步。"
+    "hint": "范围 1–50，默认 28；单次可通过 --steps 覆盖。"
   },
   "z_image_auto_steps": {
     "description": "Z-Image 自动使用 8 步",
     "type": "bool",
-    "default": true,
-    "hint": "开启后，使用模型 14（Z-Image）且未显式传入 --steps 时，自动将步数设为 8 步（符合文档建议）。"
+    "default": false,
+    "hint": "开启后，使用模型 14（Z-Image）且未显式传入 --steps 时，自动将步数设为 8 步；默认关闭，统一使用 28 步。"
   },
   "cfg": {
     "description": "默认 CFG 引导强度",
     "type": "float",
     "default": 7.0,
-    "hint": "范围 1.0–10.0，文档默认 7.0；单次可通过 --cfg 覆盖。"
+    "hint": "范围 1.0–10.0，默认 7.0；单次可通过 --cfg 覆盖。"
   },
   "seed": {
     "description": "默认随机种子",
     "type": "int",
-    "default": -1,
-    "hint": "-1 表示随机种子；单次可通过 --seed 覆盖。"
+    "default": 0,
+    "hint": "默认 0（官网随机种子约定；-1 也表示随机）；单次可通过 --seed 覆盖。"
   },
   "image_count": {
     "description": "每次默认生成数量",

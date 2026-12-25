@@ -259,12 +259,12 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
             "base_url": "https://sd.exacg.cc",
             "api_key": "secret",
             "default_negative_prompt": "low quality",
-            "width": 512,
-            "height": 512,
-            "steps": 20,
-            "z_image_auto_steps": True,
+            "width": 832,
+            "height": 1216,
+            "steps": 28,
+            "z_image_auto_steps": False,
             "cfg": 7.0,
-            "seed": -1,
+            "seed": 0,
             "cooldown_seconds": 30,
             "show_progress_hint": True,
             "merge_multi_images": True,
@@ -284,16 +284,16 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         tags = {**{i: 'masterpiece, best quality' for i in (0, 1, 5, 6, 7, 11, 12)},
                 2: 'pixel art', 3: 'masterpiece, best quality, newest, absurdres',
                 4: 'pencil drawing, sketch, watercolor'}
-        for idx, cfg in enumerate([5, 4.5, 6, 5.5, 5, 5.5, 5.5, 4.5, 5, 5, 5, 5.5, 5.5, 5, 7]):
+        for idx in range(15):
             with self.subTest(idx=idx):
                 self.plugin._cooldowns.clear()
                 await _collect(self.plugin.generate_image(FakeEvent(f'/梦羽 cat --m {idx}')))
                 call = self.fake.calls[-1]
                 self.assertEqual(call['model_index'], idx)
-                size = (1024, 1024) if idx >= 13 else (512, 512) if idx == 2 else (832, 1216)
-                self.assertEqual((call['width'], call['height']), size)
-                self.assertEqual(call['steps'], {2: 25, 13: 30, 14: 8}.get(idx, 28))
-                self.assertEqual(call['cfg'], cfg)
+                self.assertEqual((call['width'], call['height']), (832, 1216))
+                self.assertEqual(call['steps'], 28)
+                self.assertEqual(call['cfg'], 7.0)
+                self.assertEqual(call['seed'], 0)
                 self.assertEqual(call['prompt'], tags[idx] + ', cat' if idx in tags else 'cat')
 
     async def test_presets_override_and_disable(self) -> None:
@@ -304,9 +304,10 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         self.plugin._cooldowns.clear()
         self.config['use_model_presets'] = False
         await _collect(self.plugin.generate_image(FakeEvent('/梦羽 cat --m noob')))
-        self.assertEqual(tuple(self.fake.calls[-1][k] for k in keys), ('cat', 512, 512, 20, 7))
+        self.assertEqual(tuple(self.fake.calls[-1][k] for k in keys), ('cat', 832, 1216, 28, 7.0))
 
     async def test_z_image_auto_steps_and_multi_count(self) -> None:
+        self.config["z_image_auto_steps"] = True
         ev = FakeEvent("/梦羽 可爱的猫娘 --m 14 --n 2 --ar 16:9")
         results = await _collect(self.plugin.generate_image(ev))
         self.assertEqual(len(self.fake.calls), 2)
@@ -343,7 +344,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         results = await _collect(self.plugin.edit_image(ev))
         self.probe.assert_awaited_once_with('https://example.com/origin.jpg')
         self.assertEqual(tuple(self.fake.calls[-1][k] for k in ('width', 'height', 'steps', 'cfg')),
-                         (1152, 768, 25, 4.5))
+                         (1152, 768, 28, 7.0))
         self.assertEqual(self.fake.calls[-1]["model_index"], 15)
         self.assertEqual(
             self.fake.calls[-1]["image_source"], "https://example.com/origin.jpg"

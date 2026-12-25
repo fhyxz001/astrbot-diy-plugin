@@ -306,7 +306,7 @@ HELP_TEXT = """梦羽 AI Studio 生图与改图
     PLUGIN_NAME,
     "DIY",
     "通过梦羽 AI Studio（sd.exacg.cc）API 进行文生图与 Qwen Image Edit 改图",
-    "0.3.1",
+    "0.3.2",
 )
 class MengyuAiPlugin(Star):
     def __init__(
@@ -393,13 +393,13 @@ class MengyuAiPlugin(Star):
             default_negative_prompt=self._config_text(
                 "default_negative_prompt"
             ),
-            width=self._config_int("width", 512, MIN_DIM, MAX_DIM),
-            height=self._config_int("height", 512, MIN_DIM, MAX_DIM),
-            steps=self._config_int("steps", 20, MIN_STEPS, MAX_STEPS),
-            z_image_auto_steps=self._config_bool("z_image_auto_steps", True),
+            width=self._config_int("width", 832, MIN_DIM, MAX_DIM),
+            height=self._config_int("height", 1216, MIN_DIM, MAX_DIM),
+            steps=self._config_int("steps", 28, MIN_STEPS, MAX_STEPS),
+            z_image_auto_steps=self._config_bool("z_image_auto_steps", False),
             use_model_presets=self._config_bool("use_model_presets", True),
             cfg=self._config_float("cfg", 7.0, MIN_CFG, MAX_CFG),
-            seed=self._config_int("seed", -1, -1, 2**63 - 1),
+            seed=self._config_int("seed", 0, -1, 2**63 - 1),
             image_count=self._config_int("image_count", 1, 1, 4),
             request_timeout=self._config_int("request_timeout", 120, 10, 600),
             max_concurrency=self._config_int("max_concurrency", 2, 1, 8),
@@ -1598,7 +1598,7 @@ class MengyuAiPlugin(Star):
             state_target.optimized_model = chosen
 
         size = prepared.size or spec.size or (832, 1216)
-        steps = spec.recommended_steps if spec.index != Z_IMAGE_MODEL_INDEX else 8
+        steps = 8 if (spec.index == Z_IMAGE_MODEL_INDEX and self._config_bool("z_image_auto_steps", False)) else spec.recommended_steps
         cfg_val = spec.cfg if spec.cfg is not None else self._config_float("cfg", 7.0, MIN_CFG, MAX_CFG)
         lines = [
             f"✨ 梦羽英文提示词（{format_model_name(chosen)} · {prepared.strategy}）",
@@ -1645,7 +1645,7 @@ class MengyuAiPlugin(Star):
                 model_idx = 13 if model_idx in {13, Z_IMAGE_MODEL_INDEX} else model_idx
             spec = MODELS_BY_INDEX[model_idx]
             size = spec.size or (832, 1216)
-            steps = spec.recommended_steps if model_idx != Z_IMAGE_MODEL_INDEX else 8
+            steps = 8 if (model_idx == Z_IMAGE_MODEL_INDEX and self._config_bool("z_image_auto_steps", False)) else spec.recommended_steps
             cfg_val = spec.cfg if spec.cfg is not None else self._config_float("cfg", 7.0, MIN_CFG, MAX_CFG)
             inline = InlineOptions(
                 prompt=guide.optimized_prompt,
@@ -1665,7 +1665,7 @@ class MengyuAiPlugin(Star):
                 height=size[1],
                 steps=steps,
                 cfg=cfg_val,
-                seed=-1,
+                seed=self._config_int("seed", 0, -1, 2**63 - 1),
                 count=1,
                 source="",
                 scene=guide.prompt or text,
@@ -1791,11 +1791,15 @@ class MengyuAiPlugin(Star):
         previous = self._previous(self._pending_key(event))
         if source and previous and source == previous.output_url:
             scene = f'{previous.scene}。后续修改：{description}'[-MAX_PROMPT_LENGTH:]
+        default_steps = (
+            8 if (spec.index == Z_IMAGE_MODEL_INDEX and settings.z_image_auto_steps)
+            else (spec.recommended_steps if auto_steps else settings.steps)
+        )
         return Drawing(
             description=description, options=options, model=spec.index, source=source,
             prompt=prepared.prompt, negative=prepared.negative, strategy=prepared.strategy,
             level=prepared.level, width=options.width or size[0], height=options.height or size[1],
-            steps=options.steps or (spec.recommended_steps if auto_steps else settings.steps),
+            steps=options.steps or default_steps,
             cfg=options.cfg or (presets and spec.cfg) or settings.cfg,
             seed=options.seed if options.seed is not None else settings.seed,
             count=options.count or settings.image_count, fallback=fallback, scene=scene,

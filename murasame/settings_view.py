@@ -83,7 +83,7 @@ class SettingsView:
                     value = None
                 values[module][key] = copy.deepcopy(value)
         return {'values': values, 'configured': configured, 'schema': schema,
-                'revision': self.revision(), 'version': '1.4.5'}
+                'revision': self.revision(), 'version': '1.4.6'}
 
     async def get(self):
         from astrbot.api.web import request
