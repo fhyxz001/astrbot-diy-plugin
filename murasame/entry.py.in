@@ -27,7 +27,7 @@ def command_word(text):
     return words[0].lower() if words else ''
 
 
-@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.4.7')
+@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.4.8')
 class Murasame(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)

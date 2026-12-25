@@ -473,7 +473,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
     async def test_wizard_cancel_video_and_bare_trigger(self) -> None:
         bare = FakeEvent("梦羽")
         res = await _collect(self.plugin.handle_pending_edit_image(bare))
-        self.assertIn("梦羽快速生图", res[0][1])
+        self.assertIn("🎨 梦羽（当前：", res[0][1])
         self.assertTrue(bare.stopped)
 
         res_cancel = await _collect(
@@ -499,7 +499,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         res = await _collect(
             self.plugin.llm_generate_image(FakeEvent("用梦羽画一只猫"), "一只猫")
         )
-        self.assertIn("梦羽快速生图", res[0][1])
+        self.assertIn("🎨 梦羽（当前：", res[0][1])
         self.assertEqual(len(self.fake.calls), 0)
 
     def enable_ai(self):
@@ -962,27 +962,36 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         self.config["cooldown_seconds"] = 0
         self.config["disabled_models"] = "3"
         menu = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("梦羽")))
-        self.assertIn("梦羽快速生图", menu[0][1])
-        self.assertIn("11. MiaoMiao Harem 1.75", menu[0][1])
+        self.assertIn("🎨 梦羽（当前：[11] MiaoMiao Harem 1.75）", menu[0][1])
+        self.assertIn("换模型 / 改图 / 提示词 / 取消", menu[0][1])
 
-        # 一步「模型 描述」直接出图，并记住上次成功模型 0
-        res1 = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("0 坂田银时吃火锅")))
+        # 交互式切换模型：展示全部 0~15 全称（跳过 disabled_models 中的 3）
+        switch_menu = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("换模型")))
+        self.assertIn("切换模型", switch_menu[0][1])
+        self.assertIn("11. MiaoMiao Harem 1.75 ⭐当前", switch_menu[0][1])
+        self.assertIn(" 0. MiaoMiao RealSkin Anima v1.1", switch_menu[0][1])
+        self.assertIn("15. Qwen Image Edit2511版（改图）", switch_menu[0][1])
+        self.assertNotIn(" 3. NoobAIXL V1.1", switch_menu[0][1])
+
+        # 选中模型 0 后立即记住，下次直接默认使用 [0] 全称
+        picked = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("0")))
+        self.assertIn("已选模型 [0] MiaoMiao RealSkin Anima v1.1", picked[0][1])
+        self.assertEqual(len(self.fake.calls), 0)
+        res1 = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("坂田银时吃火锅")))
         self.assertEqual(res1[-1][0], "chain")
         self.assertEqual(self.fake.calls[-1]["model_index"], 0)
         self.assertIn("坂田银时吃火锅", self.fake.calls[-1]["prompt"])
 
-        # 下次打开快速菜单，默认已切换为上次成功的 [0]
+        # 下次打开快速菜单，默认已切换为上次选择的 [0] 全称
         menu2 = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("梦羽")))
-        self.assertIn("默认：[0]", menu2[0][1])
+        self.assertIn("当前：[0] MiaoMiao RealSkin Anima v1.1", menu2[0][1])
         # 直接发描述即用 [0] 出图
         res2 = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("小猫")))
         self.assertEqual(res2[-1][0], "chain")
         self.assertEqual(self.fake.calls[-1]["model_index"], 0)
 
-        # 别名一步出图 + 「全部」查看列表但不丢失会话
+        # 别名一步出图也仍可用
         await _collect(self.plugin.handle_pending_edit_image(FakeEvent("梦羽")))
-        all_res = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("全部")))
-        self.assertIn("模型列表", all_res[0][1])
         res3 = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("moss 森林")))
         self.assertEqual(res3[-1][0], "chain")
         self.assertEqual(self.fake.calls[-1]["model_index"], 13)

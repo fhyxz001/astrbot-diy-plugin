@@ -234,16 +234,7 @@ IMAGE_MODEL_MAX_INDEX = 15
 QWEN_EDIT_MODEL_INDEX = 15
 Z_IMAGE_MODEL_INDEX = 14
 VIDEO_MODEL_INDICES = (16, 17)
-QUICK_MODEL_INDICES = (0, 11, 8, 13, 14)
-
-_QUICK_SHORT_NOTES = {
-    0: "真实皮肤质感",
-    11: "纯二次元美少女",
-    8: "NSFW 向",
-    13: "写实/通用",
-    14: "中文/海报文字",
-    15: "改图",
-}
+QUICK_MODEL_INDICES = tuple(range(QWEN_EDIT_MODEL_INDEX))
 _MEASURE_WORD_PREFIX = re.compile(
     r"^(?:个|只|位|名|张|朵|条|把|杯|碗|本|座|辆|套|种|款|次|步|秒|岁|年|月|日|天|点|分|倍|组|排|层)"
 )
@@ -335,24 +326,33 @@ def format_quick_menu(
     default_model: int,
     disabled: set[int] | frozenset[int] = frozenset(),
 ) -> str:
-    """单屏快速生图菜单：隐藏视频/旧版与禁用模型，支持 1 步直出。"""
-    default_name = format_model_name(default_model)
-    lines = [f"🎨 梦羽快速生图（默认：{default_name}）", "常用模型："]
-    shown: list[int] = [i for i in QUICK_MODEL_INDICES if i not in disabled]
-    if 0 <= default_model < QWEN_EDIT_MODEL_INDEX and default_model not in shown and default_model not in disabled:
-        shown.insert(0, default_model)
-    for idx in shown:
-        spec = MODELS_BY_INDEX[idx]
-        short = _QUICK_SHORT_NOTES.get(idx) or spec.note.split("，")[0]
-        star = " ⭐默认" if idx == default_model else ""
-        lines.append(f" {idx:>2}. {spec.name}（{short}）{star}")
-    if QWEN_EDIT_MODEL_INDEX not in disabled:
-        lines.append(" 15. Qwen Image Edit（改图）")
-    example_idx = shown[0] if shown else default_model
-    lines.append(
-        f"直接发描述即用默认模型出图，或「模型 描述」一步出图（例：{example_idx} 坂田银时吃火锅）。"
+    """极简入口：展示当前/上次所选模型全称，切换模型时再展开列表。"""
+    del disabled
+    return "\n".join(
+        [
+            f"🎨 梦羽（当前：{format_model_name(default_model)}）",
+            "直接发描述出图（或「编号 描述」指定模型）。",
+            "其他：换模型 / 改图 / 提示词 / 取消",
+        ]
     )
-    lines.append("其他：回复「改图」「提示词」「全部」「向导」「取消」。")
+
+
+def format_switch_model_menu(
+    default_model: int,
+    disabled: set[int] | frozenset[int] = frozenset(),
+) -> str:
+    """交互式切换模型菜单：全称展示全部生图模型（0~15），跳过禁用模型。"""
+    lines = [f"🎨 切换模型（当前：{format_model_name(default_model)}）"]
+    for idx in QUICK_MODEL_INDICES:
+        if idx in disabled:
+            continue
+        spec = MODELS_BY_INDEX[idx]
+        star = " ⭐当前" if idx == default_model else ""
+        lines.append(f" {idx:>2}. {spec.name}{star}")
+    if QWEN_EDIT_MODEL_INDEX not in disabled:
+        edit_spec = MODELS_BY_INDEX[QWEN_EDIT_MODEL_INDEX]
+        lines.append(f" 15. {edit_spec.name}（改图）")
+    lines.append("回复编号（或「编号 描述」直接出图）；回复「取消」退出。")
     return "\n".join(lines)
 
 

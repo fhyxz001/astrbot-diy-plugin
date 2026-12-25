@@ -43,6 +43,7 @@ if __package__:
         format_model_name,
         format_operation_menu,
         format_quick_menu,
+        format_switch_model_menu,
         format_video_notice,
         model_candidates,
         parse_category_choice,
@@ -102,6 +103,7 @@ else:
         format_model_name,
         format_operation_menu,
         format_quick_menu,
+        format_switch_model_menu,
         format_video_notice,
         model_candidates,
         parse_category_choice,
@@ -314,7 +316,7 @@ HELP_TEXT = """梦羽 AI Studio 生图与改图
     PLUGIN_NAME,
     "DIY",
     "通过梦羽 AI Studio（sd.exacg.cc）API 进行文生图与 Qwen Image Edit 改图",
-    "0.3.3",
+    "0.3.4",
 )
 class MengyuAiPlugin(Star):
     def __init__(
@@ -642,7 +644,7 @@ class MengyuAiPlugin(Star):
 
     def _guide_question(self, guide: GuideState) -> str:
         if guide.stage == "quick":
-            return "直接发送想画的内容，或「模型 描述」（例：0 坂田银时吃火锅）；回复「改图」「提示词」「全部」「取消」。"
+            return "直接发描述出图（或「编号 描述」指定模型）；其他：换模型 / 改图 / 提示词 / 取消。"
         if guide.stage == "operation":
             return format_operation_menu(guide.category)
         if guide.stage == "model":
@@ -725,10 +727,11 @@ class MengyuAiPlugin(Star):
         if guide.stage == "quick":
             lowered = normalized.lower()
             guide.expires_at = time.monotonic() + GUIDE_TTL
-            if lowered in {"全部", "模型", "列表", "完整", "models", "all"}:
+            if lowered in {"换模型", "切换", "切换模型", "选模型", "换", "全部", "模型", "列表", "完整", "models", "all", "switch"}:
                 yield event.plain_result(
-                    format_model_list()
-                    + "\n\n直接回复「模型索引 描述」一步出图，或回复「取消」退出。"
+                    format_switch_model_menu(
+                        self._default_quick_model(key), self._disabled_models()
+                    )
                 )
                 return
             if lowered in {"向导", "完整向导", "菜单", "guide"}:
@@ -773,6 +776,7 @@ class MengyuAiPlugin(Star):
                 return
             bare_model = resolve_model_index(normalized)
             if bare_model is not None and 0 <= bare_model < QWEN_EDIT_MODEL_INDEX:
+                self._last_models[key] = bare_model
                 guide.operation = OPERATION_IMAGE
                 guide.model_index = bare_model
                 async for result in self._guide_after_model(
@@ -801,6 +805,8 @@ class MengyuAiPlugin(Star):
             guide.prompt = prompt_text
             guide.inline = options
             guide.model_index = chosen
+            if 0 <= chosen < QWEN_EDIT_MODEL_INDEX:
+                self._last_models[key] = chosen
             guide.operation = OPERATION_EDIT if chosen == QWEN_EDIT_MODEL_INDEX else OPERATION_IMAGE
             async for result in self._guide_finalize(event, key, guide, settings):
                 yield result
@@ -997,6 +1003,8 @@ class MengyuAiPlugin(Star):
         guide: GuideState,
         settings: RuntimeSettings,
     ):
+        if guide.model_index is not None and 0 <= guide.model_index < QWEN_EDIT_MODEL_INDEX:
+            self._last_models[key] = guide.model_index
         if not guide.prompt:
             guide.stage = "prompt"
             if guide.operation == OPERATION_EDIT:
