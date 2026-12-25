@@ -45,10 +45,27 @@ def _route_segments(text: str) -> tuple[str, ...]:
     return (text,)
 
 
-def route_model(description: str, style: str, characters: list[dict], config) -> int:
+def _avoid_disabled(
+    index: int, disabled: set[int] | frozenset[int], anime: int
+) -> int:
+    if not disabled or index not in disabled:
+        return index
+    for candidate in (anime, 11, 0, 8, 13, 14, *range(15)):
+        if candidate not in disabled:
+            return candidate
+    return index
+
+
+def route_model(
+    description: str,
+    style: str,
+    characters: list[dict],
+    config,
+    disabled: set[int] | frozenset[int] = frozenset(),
+) -> int:
     anime = _model(config.get('anime_model', 11), 11, range(13))
     if not config.get('auto_route', True):
-        return anime
+        return _avoid_disabled(anime, disabled, anime)
     realistic = _model(config.get('realistic_model', 13), 13, range(13, 15))
     custom = json_object(config, 'custom_routes')
     for text in (style, *_route_segments(description)):
@@ -64,19 +81,20 @@ def route_model(description: str, style: str, characters: list[dict], config) ->
                 index = _model(custom[keyword], -1, range(15))
                 if index == -1:
                     raise ConfigError('梦羽 custom_routes 的目标应为文生图模型（0～14）。')
-                return index
+                return _avoid_disabled(index, disabled, anime)
         for pattern, model in _STYLES:
             if re.search(pattern, lowered):
                 if model == 'anime':
-                    return anime
+                    return _avoid_disabled(anime, disabled, anime)
                 if model == 'realistic':
-                    return realistic
-                return model
+                    return _avoid_disabled(realistic, disabled, anime)
+                return _avoid_disabled(model, disabled, anime)
     if len(characters) > 1:
-        return 3
+        return _avoid_disabled(3, disabled, anime)
     if characters:
-        return _model(characters[0].get('preferred_model'), anime, range(15))
-    return anime
+        preferred = _model(characters[0].get('preferred_model'), anime, range(15))
+        return _avoid_disabled(preferred, disabled, anime)
+    return _avoid_disabled(anime, disabled, anime)
 
 
 _ASPECTS = (

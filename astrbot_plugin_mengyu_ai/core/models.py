@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 CATEGORY_ANIME = "anime"
@@ -233,6 +234,19 @@ IMAGE_MODEL_MAX_INDEX = 15
 QWEN_EDIT_MODEL_INDEX = 15
 Z_IMAGE_MODEL_INDEX = 14
 VIDEO_MODEL_INDICES = (16, 17)
+QUICK_MODEL_INDICES = (0, 11, 8, 13, 14)
+
+_QUICK_SHORT_NOTES = {
+    0: "真实皮肤质感",
+    11: "纯二次元美少女",
+    8: "NSFW 向",
+    13: "写实/通用",
+    14: "中文/海报文字",
+    15: "改图",
+}
+_MEASURE_WORD_PREFIX = re.compile(
+    r"^(?:个|只|位|名|张|朵|条|把|杯|碗|本|座|辆|套|种|款|次|步|秒|岁|年|月|日|天|点|分|倍|组|排|层)"
+)
 
 
 def get_model_spec(index: int) -> ModelSpec | None:
@@ -271,6 +285,75 @@ def resolve_model_index(value: object) -> int | None:
     if len(matches) == 1:
         return matches[0]
     return None
+
+
+def parse_model_list(value: object, *, max_index: int = IMAGE_MODEL_MAX_INDEX) -> tuple[int, ...]:
+    """解析逗号/空格分隔的模型索引或别名列表，去重保序。"""
+    if value is None:
+        return ()
+    if isinstance(value, (list, tuple, set)):
+        tokens = [str(item).strip() for item in value]
+    else:
+        tokens = re.split(r"[,，;；、\s]+", str(value).strip())
+    result: list[int] = []
+    seen: set[int] = set()
+    for token in tokens:
+        if not token:
+            continue
+        idx = resolve_model_index(token)
+        if idx is None or not 0 <= idx <= max_index or idx in seen:
+            continue
+        seen.add(idx)
+        result.append(idx)
+    return tuple(result)
+
+
+def parse_leading_model(
+    text: object, *, allow_aliases: bool = False
+) -> tuple[int | None, str]:
+    """解析「<模型> <描述>」快捷语法。默认只认纯数字并避开「2 只猫」类量词。"""
+    raw = str(text or "").strip()
+    match = re.match(r"^(\S+)[\s\u3000]+(.+)$", raw, flags=re.DOTALL)
+    if not match:
+        return None, raw
+    head, rest = match.group(1).strip(), match.group(2).strip()
+    if not rest:
+        return None, raw
+    if head.isascii() and head.isdigit():
+        idx = int(head)
+        if 0 <= idx <= IMAGE_MODEL_MAX_INDEX and not _MEASURE_WORD_PREFIX.match(rest):
+            return idx, rest
+        return None, raw
+    if allow_aliases:
+        idx = resolve_model_index(head)
+        if idx is not None and 0 <= idx <= IMAGE_MODEL_MAX_INDEX:
+            return idx, rest
+    return None, raw
+
+
+def format_quick_menu(
+    default_model: int,
+    disabled: set[int] | frozenset[int] = frozenset(),
+) -> str:
+    """单屏快速生图菜单：隐藏视频/旧版与禁用模型，支持 1 步直出。"""
+    default_name = format_model_name(default_model)
+    lines = [f"🎨 梦羽快速生图（默认：{default_name}）", "常用模型："]
+    shown: list[int] = [i for i in QUICK_MODEL_INDICES if i not in disabled]
+    if 0 <= default_model < QWEN_EDIT_MODEL_INDEX and default_model not in shown and default_model not in disabled:
+        shown.insert(0, default_model)
+    for idx in shown:
+        spec = MODELS_BY_INDEX[idx]
+        short = _QUICK_SHORT_NOTES.get(idx) or spec.note.split("，")[0]
+        star = " ⭐默认" if idx == default_model else ""
+        lines.append(f" {idx:>2}. {spec.name}（{short}）{star}")
+    if QWEN_EDIT_MODEL_INDEX not in disabled:
+        lines.append(" 15. Qwen Image Edit（改图）")
+    example_idx = shown[0] if shown else default_model
+    lines.append(
+        f"直接发描述即用默认模型出图，或「模型 描述」一步出图（例：{example_idx} 坂田银时吃火锅）。"
+    )
+    lines.append("其他：回复「改图」「提示词」「全部」「向导」「取消」。")
+    return "\n".join(lines)
 
 
 def model_candidates(category: str, operation: str) -> list[ModelSpec]:

@@ -26,7 +26,7 @@ if __package__:
     from .core.generation_memory import Drawing, TimedStore
     from .core.prompt_engine import PromptEngine
     from .core.client import GeneratedImage, MengyuApiClient
-    from .core.errors import ImageGenerationError
+    from .core.errors import ApiError, ImageGenerationError
     from .core.models import (
         MODELS_BY_INDEX,
         CATEGORY_PROMPT,
@@ -42,9 +42,12 @@ if __package__:
         format_model_menu,
         format_model_name,
         format_operation_menu,
+        format_quick_menu,
         format_video_notice,
         model_candidates,
         parse_category_choice,
+        parse_leading_model,
+        parse_model_list,
         parse_operation_choice,
         recommended_model_index,
         resolve_model_index,
@@ -82,7 +85,7 @@ else:
     from core.generation_memory import Drawing, TimedStore
     from core.prompt_engine import PromptEngine
     from core.client import GeneratedImage, MengyuApiClient
-    from core.errors import ImageGenerationError
+    from core.errors import ApiError, ImageGenerationError
     from core.models import (
         MODELS_BY_INDEX,
         CATEGORY_PROMPT,
@@ -98,9 +101,12 @@ else:
         format_model_menu,
         format_model_name,
         format_operation_menu,
+        format_quick_menu,
         format_video_notice,
         model_candidates,
         parse_category_choice,
+        parse_leading_model,
+        parse_model_list,
         parse_operation_choice,
         recommended_model_index,
         resolve_model_index,
@@ -239,7 +245,7 @@ class PendingEdit:
 class GuideState:
     """梦羽创作向导的临时会话状态。"""
 
-    stage: str  # category | operation | model | prompt | prompt_optimize
+    stage: str  # quick | category | operation | model | prompt | prompt_optimize
     expires_at: float
     category: str = ""
     operation: str = ""
@@ -271,11 +277,13 @@ class RecentIncoming:
 
 
 HELP_TEXT = """梦羽 AI Studio 生图与改图
-/梦羽               打开创作向导：1 二次元、2 写实、3 视频、4 提示词优化（纯英文润色不扣积分）
-/梦羽 <描述>        自动选模型并绘图；/梦羽 向导 <描述> 手动选择
+/梦羽               打开精简快速菜单（直接发描述或「0 描述」1 步出图）
+/梦羽 <描述>        自动选模型并绘图；/梦羽 0 <描述> 免 --m 指定模型直出
+/梦羽 向导 [描述]   打开完整分步向导（方向 → 操作 → 模型）
 /梦羽 生成提示词 <描述>  只生成英文正负面提示词并直接返回（不绘图、不扣积分）
 /梦羽 转换 <描述>   预览提示词；回复生成、扩写或取消
-/梦羽 重画 / 复现 / 换模型 3 / 提示词 / 原文 / 参数 / 清除
+/梦羽 重画 / 复现 / 换模型 0 / 提示词 / 原文 / 参数 / 清除
+（生图 500 失败后 5 分钟内，也可直接回复「换 0」用原提示词重试）
 /梦羽 角色列表 / 角色详情 丛雨
 /梦羽 添加角色 名字 | 英文标签 | 特征标签（管理员）；删除角色 名字
 /梦羽改图 <提示词>  直接使用 Qwen Image Edit（模型 15）编辑图片
@@ -306,7 +314,7 @@ HELP_TEXT = """梦羽 AI Studio 生图与改图
     PLUGIN_NAME,
     "DIY",
     "通过梦羽 AI Studio（sd.exacg.cc）API 进行文生图与 Qwen Image Edit 改图",
-    "0.3.2",
+    "0.3.3",
 )
 class MengyuAiPlugin(Star):
     def __init__(
@@ -324,6 +332,8 @@ class MengyuAiPlugin(Star):
         self.engine = PromptEngine(context, self.config, data_dir)
         self._history = TimedStore()
         self._previews = TimedStore()
+        self._last_failed = TimedStore()
+        self._last_models: dict[str, int] = {}
         self._tool_calls = TimedStore(1024)
         self._busy = set()
         self._convert_slots = asyncio.Semaphore(4)
@@ -464,16 +474,64 @@ class MengyuAiPlugin(Star):
             " \t\r\n\u3000。.!！?？"
         )
 
+    def _disabled_models(self) -> set[int]:
+        return set(parse_model_list(self.config.get("disabled_models")))
+
+    def _fallback_models(self, failed_model: int, disabled: set[int]) -> list[int]:
+        candidates = parse_model_list(self.config.get("fallback_models"), max_index=14)
+        return [idx for idx in candidates if idx != failed_model and idx not in disabled]
+
+    def _default_quick_model(self, key: str) -> int:
+        disabled = self._disabled_models()
+        remembered = self._last_models.get(key)
+        if remembered is not None and 0 <= remembered < QWEN_EDIT_MODEL_INDEX and remembered not in disabled:
+            return remembered
+        anime = self._config_int("anime_model", 11, 0, 12)
+        if anime not in disabled:
+            return anime
+        for idx in (11, 0, 8, 13, 14, *range(15)):
+            if idx not in disabled:
+                return idx
+        return anime
+
+    def _retry_suggestions(self, failed_model: int, disabled: set[int]) -> list[int]:
+        result: list[int] = []
+        for idx in (*self._fallback_models(failed_model, disabled), 0, 11, 13, 8, 14):
+            if idx != failed_model and idx not in disabled and idx not in result:
+                result.append(idx)
+            if len(result) >= 2:
+                break
+        return result
+
+    @staticmethod
+    def _parse_retry_switch(text: object) -> int | None:
+        cleaned = str(text or "").strip(" \t\r\n\u3000。.!！?？,，")
+        match = re.match(
+            r"^(?:换|换模型|切换|改用|retry)\s*([a-zA-Z0-9_.\u4e00-\u9fff-]+)$",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            return None
+        idx = resolve_model_index(match.group(1))
+        if idx is None or not 0 <= idx < QWEN_EDIT_MODEL_INDEX:
+            return None
+        return idx
+
     def has_pending_guide(self, event: AstrMessageEvent) -> bool:
         key = self._pending_key(event)
         if self._previews.get(key) and self._preview_reply(event) in ('生成', '扩写', '取消'):
+            return True
+        if self._last_failed.get(key) and self._parse_retry_switch(event.message_str) is not None:
             return True
         guide = self._guides.get(key)
         return guide is not None and guide.expires_at > time.monotonic()
 
     def clear_guide(self, event: AstrMessageEvent) -> None:
-        self._previews.pop(self._pending_key(event))
-        self._guides.pop(self._pending_key(event), None)
+        key = self._pending_key(event)
+        self._previews.pop(key)
+        self._last_failed.pop(key)
+        self._guides.pop(key, None)
 
     async def _send_to_session(
         self, event: AstrMessageEvent, components: list
@@ -524,6 +582,7 @@ class MengyuAiPlugin(Star):
         prompt: str,
         inline: InlineOptions | None,
         settings: RuntimeSettings,
+        quick: bool = True,
     ):
         if event.get_group_id() and not settings.allow_group:
             yield event.plain_result(
@@ -567,16 +626,23 @@ class MengyuAiPlugin(Star):
                 k: v for k, v in self._guides.items() if v.expires_at > now
             }
         self._guides[key] = GuideState(
-            stage="category",
+            stage="quick" if quick else "category",
             expires_at=now + GUIDE_TTL,
             prompt=clean_prompt,
             inline=inline,
             image_source=image_source,
             had_local_only_image=had_local_only,
         )
+        if quick:
+            yield event.plain_result(
+                format_quick_menu(self._default_quick_model(key), self._disabled_models())
+            )
+            return
         yield event.plain_result(format_category_menu())
 
     def _guide_question(self, guide: GuideState) -> str:
+        if guide.stage == "quick":
+            return "直接发送想画的内容，或「模型 描述」（例：0 坂田银时吃火锅）；回复「改图」「提示词」「全部」「取消」。"
         if guide.stage == "operation":
             return format_operation_menu(guide.category)
         if guide.stage == "model":
@@ -655,6 +721,90 @@ class MengyuAiPlugin(Star):
                     "已退出提示词输入；重新发送「梦羽」可再选模型。"
                 )
                 return
+
+        if guide.stage == "quick":
+            lowered = normalized.lower()
+            guide.expires_at = time.monotonic() + GUIDE_TTL
+            if lowered in {"全部", "模型", "列表", "完整", "models", "all"}:
+                yield event.plain_result(
+                    format_model_list()
+                    + "\n\n直接回复「模型索引 描述」一步出图，或回复「取消」退出。"
+                )
+                return
+            if lowered in {"向导", "完整向导", "菜单", "guide"}:
+                guide.stage = "category"
+                yield event.plain_result(format_category_menu())
+                return
+            if lowered in {"提示词", "优化", "提示词优化", "润色", "生词", "prompt"}:
+                guide.category = CATEGORY_PROMPT
+                guide.operation = OPERATION_PROMPT
+                guide.stage = "prompt_optimize"
+                if guide.prompt:
+                    async for result in self._guide_optimize_prompt(
+                        event, key, guide, guide.prompt, initial=True
+                    ):
+                        yield result
+                    return
+                yield event.plain_result(
+                    "✨ 已进入「提示词优化」模式（不画图、不扣积分）\n"
+                    "请直接发送想优化的画面描述；可顺带写明画风（二次元 / 写实 / 自然语言 / 像素）或 --m 0。\n"
+                    "回复「返回」回菜单，回复「取消」退出。"
+                )
+                return
+            if lowered in {"视频", "出视频", "video", "16", "17"}:
+                self._guides.pop(key, None)
+                yield event.plain_result(format_video_notice())
+                return
+            if lowered in {"改图", "编辑", "修图", "edit", "qwen", "15"}:
+                guide.operation = OPERATION_EDIT
+                guide.model_index = QWEN_EDIT_MODEL_INDEX
+                async for result in self._guide_after_model(
+                    event, key, guide, settings
+                ):
+                    yield result
+                return
+            if lowered in {"默认", "default"}:
+                guide.model_index = self._default_quick_model(key)
+                guide.operation = OPERATION_IMAGE
+                async for result in self._guide_after_model(
+                    event, key, guide, settings
+                ):
+                    yield result
+                return
+            bare_model = resolve_model_index(normalized)
+            if bare_model is not None and 0 <= bare_model < QWEN_EDIT_MODEL_INDEX:
+                guide.operation = OPERATION_IMAGE
+                guide.model_index = bare_model
+                async for result in self._guide_after_model(
+                    event, key, guide, settings
+                ):
+                    yield result
+                return
+            lead_model, lead_rest = parse_leading_model(raw_text, allow_aliases=True)
+            options = parse_inline_options(
+                lead_rest if lead_model is not None else raw_text, max_count=4
+            )
+            if options.invalid_model:
+                yield event.plain_result(
+                    f"未知模型“{options.invalid_model}”，请检查 --m 参数或重试。"
+                )
+                return
+            prompt_text = options.prompt.strip()
+            if not prompt_text:
+                yield event.plain_result(self._guide_question(guide))
+                return
+            chosen = (
+                options.model_index
+                if options.model_index is not None
+                else (lead_model if lead_model is not None else self._default_quick_model(key))
+            )
+            guide.prompt = prompt_text
+            guide.inline = options
+            guide.model_index = chosen
+            guide.operation = OPERATION_EDIT if chosen == QWEN_EDIT_MODEL_INDEX else OPERATION_IMAGE
+            async for result in self._guide_finalize(event, key, guide, settings):
+                yield result
+            return
 
         if guide.stage == "category":
             category = parse_category_choice(raw_text)
@@ -1082,13 +1232,31 @@ class MengyuAiPlugin(Star):
             return
         if manual or (inline.model_index is None and not preview and not self._config_bool('auto_route', True)):
             async for result in self._begin_guide(
-                event, prompt=inline.prompt, inline=inline, settings=settings
+                event, prompt=inline.prompt, inline=inline, settings=settings,
+                quick=not manual,
             ):
                 yield result
             return
 
+        require_image = False
+        if not preview and not manual and inline.model_index is None:
+            lead_model, lead_rest = parse_leading_model(raw_prompt, allow_aliases=False)
+            if lead_model is not None:
+                lead_opts = parse_inline_options(lead_rest, max_count=4)
+                if lead_opts.invalid_model:
+                    yield event.plain_result(
+                        f"未知模型“{lead_opts.invalid_model}”，请发送 /梦羽 模型 查看可用模型索引（0~15）。"
+                    )
+                    return
+                if lead_opts.prompt:
+                    inline = replace(
+                        lead_opts,
+                        model_index=lead_opts.model_index if lead_opts.model_index is not None else lead_model,
+                    )
+                    require_image = inline.model_index == QWEN_EDIT_MODEL_INDEX
+
         async for result in self._handle_request(
-            event, inline.prompt, inline=inline, settings=settings, preview=preview
+            event, inline.prompt, require_image=require_image, inline=inline, settings=settings, preview=preview
         ):
             yield result
 
@@ -1333,6 +1501,30 @@ class MengyuAiPlugin(Star):
             ):
                 yield result
             return
+
+        failed_draft = self._last_failed.get(key)
+        if failed_draft is not None:
+            retry_model = self._parse_retry_switch(raw_message)
+            if retry_model is not None:
+                self._last_failed.pop(key)
+                event.should_call_llm(False)
+                event.stop_event()
+                settings = await self._sync_settings()
+                retry_drawing = replace(
+                    failed_draft,
+                    model=retry_model,
+                    options=replace(failed_draft.options, model_index=retry_model),
+                )
+                async for result in self._handle_request(
+                    event,
+                    retry_drawing.description,
+                    inline=retry_drawing.options,
+                    snapshot=retry_drawing,
+                    confirmed=True,
+                    settings=settings,
+                ):
+                    yield result
+                return
 
         components = self._extract_image_components(event)
         if components:
@@ -2034,6 +2226,8 @@ class MengyuAiPlugin(Star):
         entered_semaphore = False
         generated: list[GeneratedImage] = []
         partial_error = ""
+        fallback_from: int | None = None
+        disabled = self._disabled_models()
 
         try:
             async with self._semaphore:
@@ -2057,6 +2251,43 @@ class MengyuAiPlugin(Star):
                                 seed=call_seed,
                                 image_source=resolved_source,
                             )
+                        except ApiError as exc:
+                            can_fallback = (
+                                exc.status_code == 500
+                                and not resolved_source
+                                and not generated
+                                and fallback_from is None
+                                and "ZeroGPU" not in str(exc)
+                            )
+                            backups = self._fallback_models(model_index, disabled) if can_fallback else []
+                            if backups:
+                                fallback_from = model_index
+                                model_index = backups[0]
+                                drawing = replace(
+                                    drawing,
+                                    model=model_index,
+                                    options=replace(drawing.options, model_index=model_index),
+                                )
+                                logger.warning(
+                                    "梦羽模型 [%s] HTTP 500，自动回退到 [%s] 重试：%s",
+                                    fallback_from, model_index, exc,
+                                )
+                                batch = await self.client.generate(
+                                    drawing.prompt,
+                                    negative_prompt=drawing.negative,
+                                    width=req_width,
+                                    height=req_height,
+                                    steps=req_steps,
+                                    cfg=req_cfg,
+                                    model_index=model_index,
+                                    seed=call_seed,
+                                    image_source=resolved_source,
+                                )
+                            else:
+                                if generated:
+                                    partial_error = str(exc)
+                                    break
+                                raise
                         except ImageGenerationError as exc:
                             if generated:
                                 partial_error = str(exc)
@@ -2074,7 +2305,14 @@ class MengyuAiPlugin(Star):
                 self._queued_tasks = max(0, self._queued_tasks - 1)
             await self._restore_cooldown(cooldown_key, prev_cooldown)
             logger.warning("梦羽 AI %s失败：%s", action, exc)
-            yield event.plain_result(f"{action}失败：{exc}")
+            msg = f"{action}失败：{exc}"
+            if not resolved_source:
+                self._last_failed.put(key, drawing, PENDING_EDIT_TTL)
+                suggestions = self._retry_suggestions(model_index, disabled)
+                if suggestions:
+                    tips = " 或 ".join(f"「换 {idx}」" for idx in suggestions)
+                    msg += f"\n💡 已保留刚才的提示词（5 分钟内有效），可直接回复{tips}换模型重试（无需重新输入）。"
+            yield event.plain_result(msg)
             return
         except asyncio.CancelledError:
             if not entered_semaphore:
@@ -2103,6 +2341,9 @@ class MengyuAiPlugin(Star):
                 ),
                 "",
             )
+            if not resolved_source and 0 <= model_index < QWEN_EDIT_MODEL_INDEX:
+                self._last_models[key] = model_index
+                self._last_failed.pop(key)
             if self._config_bool('enable_memory', True):
                 seed = generated[0].seed if generated[0].seed is not None else req_seed
                 self._history.put(key, replace(drawing, seed=seed, output_url=last_url),
@@ -2129,6 +2370,10 @@ class MengyuAiPlugin(Star):
         )
 
         caption_lines: list[str] = []
+        if fallback_from is not None:
+            caption_lines.append(
+                f"⚠️ 原模型 {format_model_name(fallback_from)} 异常（HTTP 500），已自动改用 {format_model_name(model_index)} 生成。"
+            )
         if len(paths) > 1:
             caption_lines.append(
                 f"已{'编辑' if resolved_source else '生成'} {len(paths)} 张图片（耗时 {elapsed:.1f} 秒）"

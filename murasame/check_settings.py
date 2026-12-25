@@ -35,7 +35,7 @@ async def check(folder):
     await config.save_config_async({})
     view = SettingsView(config)
     snap = view.snapshot()
-    assert snap['version'] == '1.4.6'
+    assert snap['version'] == '1.4.7'
     switches = ('refresh_library','forum_expand','image_bridge','publish_image','pan_transfer')
     assert all(snap['values']['linkage'][key] is False for key in switches)
     assert marker not in json.dumps(snap)

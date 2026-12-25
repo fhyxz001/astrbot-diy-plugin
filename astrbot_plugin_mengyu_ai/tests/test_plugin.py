@@ -328,7 +328,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([x for x in chain if isinstance(x, StubImage)]), 2)
 
     async def test_guide_prompt_overrides_preset(self) -> None:
-        await _collect(self.plugin.generate_image(FakeEvent('/梦羽')))
+        await _collect(self.plugin.generate_image(FakeEvent('/梦羽 向导')))
         for text in ('二次元', '生图', 'dogma', 'cat --cfg 4 --steps 30'):
             await _collect(self.plugin.handle_pending_edit_image(FakeEvent(text)))
         call = self.fake.calls[-1]
@@ -430,7 +430,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res3[-1][0], "chain")
 
     async def test_wizard_without_prompt_and_default_model(self) -> None:
-        res0 = await _collect(self.plugin.generate_image(FakeEvent("/梦羽")))
+        res0 = await _collect(self.plugin.generate_image(FakeEvent("/梦羽 向导")))
         self.assertIn("梦羽创作向导", res0[0][1])
         await _collect(self.plugin.handle_pending_edit_image(FakeEvent("写实")))
         res2 = await _collect(
@@ -473,7 +473,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
     async def test_wizard_cancel_video_and_bare_trigger(self) -> None:
         bare = FakeEvent("梦羽")
         res = await _collect(self.plugin.handle_pending_edit_image(bare))
-        self.assertIn("梦羽创作向导", res[0][1])
+        self.assertIn("梦羽快速生图", res[0][1])
         self.assertTrue(bare.stopped)
 
         res_cancel = await _collect(
@@ -481,7 +481,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("已取消", res_cancel[0][1])
 
-        await _collect(self.plugin.generate_image(FakeEvent("/梦羽")))
+        await _collect(self.plugin.generate_image(FakeEvent("/梦羽 向导")))
         res_video = await _collect(
             self.plugin.handle_pending_edit_image(FakeEvent("视频"))
         )
@@ -499,7 +499,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         res = await _collect(
             self.plugin.llm_generate_image(FakeEvent("用梦羽画一只猫"), "一只猫")
         )
-        self.assertIn("梦羽创作向导", res[0][1])
+        self.assertIn("梦羽快速生图", res[0][1])
         self.assertEqual(len(self.fake.calls), 0)
 
     def enable_ai(self):
@@ -658,8 +658,8 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_wizard_log_scenario_survives_stop_event(self) -> None:
-        # 复现日志：梦羽 -> 1(二次元) -> 1(生图) -> 3(NoobAI) -> 1girl，全消息监听器会先 stop_event()
-        await _collect(self.plugin.handle_pending_edit_image(FakeEvent("梦羽")))
+        # 复现完整向导日志：梦羽 向导 -> 1(二次元) -> 1(生图) -> 3(NoobAI) -> 1girl，全消息监听器会先 stop_event()
+        await _collect(self.plugin.generate_image(FakeEvent("/梦羽 向导")))
         res_op = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("1")))
         self.assertIn("1. 生图", res_op[0][1])
         await _collect(self.plugin.handle_pending_edit_image(FakeEvent("1")))
@@ -680,7 +680,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_wizard_numeric_realistic_category_and_english_my_prompt(self) -> None:
-        await _collect(self.plugin.generate_image(FakeEvent("/梦羽")))
+        await _collect(self.plugin.generate_image(FakeEvent("/梦羽 向导")))
         res_op = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("2")))
         self.assertIn("写实/通用系", res_op[0][1])
         self.assertIn("1. 生图", res_op[0][1])
@@ -694,7 +694,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.fake.calls[-1]["prompt"], "my cat on sofa")
 
     async def test_wizard_edit_inline_url_and_bare_url_followup(self) -> None:
-        await _collect(self.plugin.generate_image(FakeEvent("/梦羽")))
+        await _collect(self.plugin.generate_image(FakeEvent("/梦羽 向导")))
         await _collect(self.plugin.handle_pending_edit_image(FakeEvent("1")))
         await _collect(self.plugin.handle_pending_edit_image(FakeEvent("2")))
         res1 = await _collect(
@@ -710,7 +710,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.fake.calls[-1]["prompt"], "把背景换成夜景")
 
         self.plugin._cooldowns.clear()
-        await _collect(self.plugin.generate_image(FakeEvent("/梦羽")))
+        await _collect(self.plugin.generate_image(FakeEvent("/梦羽 向导")))
         await _collect(self.plugin.handle_pending_edit_image(FakeEvent("2")))
         await _collect(self.plugin.handle_pending_edit_image(FakeEvent("2")))
         res3 = await _collect(
@@ -901,7 +901,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_wizard_option_4_prompt_optimization_flow(self) -> None:
         self.enable_ai()
-        menu = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("梦羽")))
+        menu = await _collect(self.plugin.generate_image(FakeEvent("/梦羽 向导")))
         self.assertIn("4. 提示词优化", menu[0][1])
 
         entered = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("4")))
@@ -946,7 +946,7 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
             can_draw_with_gpt=lambda: True,
             draw_with_gpt=fake_draw_gpt,
         )
-        await _collect(self.plugin.handle_pending_edit_image(FakeEvent("梦羽")))
+        await _collect(self.plugin.generate_image(FakeEvent("/梦羽 向导")))
         await _collect(self.plugin.handle_pending_edit_image(FakeEvent("4")))
         self.context.llm_generate.return_value = SimpleNamespace(
             completion_text="1girl, solo, blue dress, sunset"
@@ -957,4 +957,109 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gpt_res[0][1], "gpt-drawn")
         self.assertEqual(len(gpt_calls), 1)
         self.assertIn("blue dress", gpt_calls[0])
+
+    async def test_quick_menu_one_step_and_last_model_memory(self) -> None:
+        self.config["cooldown_seconds"] = 0
+        self.config["disabled_models"] = "3"
+        menu = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("梦羽")))
+        self.assertIn("梦羽快速生图", menu[0][1])
+        self.assertIn("11. MiaoMiao Harem 1.75", menu[0][1])
+
+        # 一步「模型 描述」直接出图，并记住上次成功模型 0
+        res1 = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("0 坂田银时吃火锅")))
+        self.assertEqual(res1[-1][0], "chain")
+        self.assertEqual(self.fake.calls[-1]["model_index"], 0)
+        self.assertIn("坂田银时吃火锅", self.fake.calls[-1]["prompt"])
+
+        # 下次打开快速菜单，默认已切换为上次成功的 [0]
+        menu2 = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("梦羽")))
+        self.assertIn("默认：[0]", menu2[0][1])
+        # 直接发描述即用 [0] 出图
+        res2 = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("小猫")))
+        self.assertEqual(res2[-1][0], "chain")
+        self.assertEqual(self.fake.calls[-1]["model_index"], 0)
+
+        # 别名一步出图 + 「全部」查看列表但不丢失会话
+        await _collect(self.plugin.handle_pending_edit_image(FakeEvent("梦羽")))
+        all_res = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("全部")))
+        self.assertIn("模型列表", all_res[0][1])
+        res3 = await _collect(self.plugin.handle_pending_edit_image(FakeEvent("moss 森林")))
+        self.assertEqual(res3[-1][0], "chain")
+        self.assertEqual(self.fake.calls[-1]["model_index"], 13)
+
+    async def test_leading_model_shorthand_and_measure_word_guard(self) -> None:
+        self.config["cooldown_seconds"] = 0
+        res1 = await _collect(self.plugin.generate_image(FakeEvent("/梦羽 0 坂田银时吃火锅")))
+        self.assertEqual(res1[-1][0], "chain")
+        self.assertEqual(self.fake.calls[-1]["model_index"], 0)
+        self.assertIn("坂田银时吃火锅", self.fake.calls[-1]["prompt"])
+
+        # 「2 只猫」应视为描述而非模型 2
+        res2 = await _collect(self.plugin.generate_image(FakeEvent("/梦羽 2 只猫")))
+        self.assertEqual(res2[-1][0], "chain")
+        self.assertNotEqual(self.fake.calls[-1]["model_index"], 2)
+        self.assertIn("2 只猫", self.fake.calls[-1]["prompt"])
+
+    async def test_500_retry_switch_and_has_pending_guide(self) -> None:
+        from core.errors import ApiError
+
+        self.config["cooldown_seconds"] = 0
+        self.config["disabled_models"] = "3"
+        self.enable_ai()
+
+        orig_generate = self.fake.generate
+
+        async def fail_on_3(*args, **kwargs):
+            if kwargs.get("model_index") == 3:
+                raise ApiError("生图服务异常（HTTP 500）：图像生成失败: 生成图片失败", status_code=500)
+            return await orig_generate(*args, **kwargs)
+
+        self.fake.generate = fail_on_3
+        res_fail = await _collect(self.plugin.generate_image(FakeEvent("/梦羽 小猫 --m 3")))
+        self.assertIn("生成失败", res_fail[0][1])
+        self.assertIn("「换 0」", res_fail[0][1])
+        self.assertFalse(self.plugin.has_pending_guide(FakeEvent("普通聊天")))
+        self.assertTrue(self.plugin.has_pending_guide(FakeEvent("换 0")))
+
+        calls_before = self.context.llm_generate.await_count
+        ev_retry = FakeEvent("换 0")
+        res_ok = await _collect(self.plugin.handle_pending_edit_image(ev_retry))
+        self.assertTrue(ev_retry.stopped)
+        self.assertEqual(res_ok[-1][0], "chain")
+        self.assertEqual(self.fake.calls[-1]["model_index"], 0)
+        # 重试复用已转换提示词，不额外调用聊天模型
+        self.assertEqual(self.context.llm_generate.await_count, calls_before)
+
+    async def test_disabled_models_routing_and_auto_fallback_on_500(self) -> None:
+        from core.errors import ApiError
+
+        self.config["cooldown_seconds"] = 0
+        self.config["disabled_models"] = "3"
+        self.config["fallback_models"] = "0,11"
+        # 多人/复杂场景原本会路由到 3，禁用后应跳过
+        self.assertNotEqual(self.plugin.engine.route("两个女孩合照"), 3)
+
+        orig_generate = self.fake.generate
+
+        async def fail_on_3(*args, **kwargs):
+            if kwargs.get("model_index") == 3:
+                raise ApiError("生图服务异常（HTTP 500）：图像生成失败: 生成图片失败", status_code=500)
+            return await orig_generate(*args, **kwargs)
+
+        self.fake.generate = fail_on_3
+        res = await _collect(self.plugin.generate_image(FakeEvent("/梦羽 小猫 --m 3")))
+        self.assertEqual(res[-1][0], "chain")
+        self.assertEqual(self.fake.calls[-1]["model_index"], 0)
+        caption = res[-1][1][0].text
+        self.assertIn("已自动改用", caption)
+        self.assertIn("[3]", caption)
+
+        # ZeroGPU 配额错误不应触发自动回退
+        async def fail_zerogpu(*args, **kwargs):
+            raise ApiError("生图服务异常（HTTP 500）：ZeroGPU runs limit", status_code=500)
+
+        self.fake.generate = fail_zerogpu
+        res_zg = await _collect(self.plugin.generate_image(FakeEvent("/梦羽 小猫 --m 3")))
+        self.assertIn("生成失败", res_zg[0][1])
+        self.assertNotIn("已自动改用", res_zg[0][1])
         self.assertNotIn(self.plugin._pending_key(FakeEvent("")), self.plugin._guides)

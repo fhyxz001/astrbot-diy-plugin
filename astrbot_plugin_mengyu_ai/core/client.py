@@ -40,7 +40,7 @@ from .utils import (
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "AstrBot-MengyuAI-Plugin/0.3.2"
+USER_AGENT = "AstrBot-MengyuAI-Plugin/0.3.3"
 HF_PROBE_URL = "https://huggingface.co/robots.txt"
 
 

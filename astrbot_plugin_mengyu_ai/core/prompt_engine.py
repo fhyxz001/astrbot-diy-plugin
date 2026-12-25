@@ -11,6 +11,7 @@ from .character_manager import CharacterManager
 from .errors import ConfigError
 from .llm_converter import Converter
 from .model_router import infer_size, route_model
+from .models import parse_model_list
 from .prompt_profiles import PROFILES, apply_profile
 from .tag_processor import TagProcessor
 
@@ -68,7 +69,11 @@ class PromptEngine:
         self.processor = TagProcessor(config)
 
     def route(self, description: str, style: str = '') -> int:
-        return route_model(description, style, self.characters.match(description), self.config)
+        disabled = frozenset(parse_model_list(self.config.get('disabled_models'), max_index=14))
+        return route_model(
+            description, style, self.characters.match(description), self.config,
+            disabled=disabled,
+        )
 
     async def prepare(
         self, umo: str, description: str, model_index: int, *, level: int = -1,

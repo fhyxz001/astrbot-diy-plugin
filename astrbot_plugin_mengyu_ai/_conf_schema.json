@@ -372,6 +372,18 @@
     "default": "",
     "hint": "关键词映射到文生图模型索引，例如 {\"像素小人\":2,\"淡彩插画\":4}。留空使用内置规则。"
   },
+  "disabled_models": {
+    "description": "高级 · 禁用/隐藏的故障模型",
+    "type": "string",
+    "default": "",
+    "hint": "填模型索引或别名，逗号分隔（如 3 或 3,9）。自动选模、默认菜单和自动回退会跳过这些模型；显式指定仍可用。"
+  },
+  "fallback_models": {
+    "description": "高级 · 500 失败自动回退模型",
+    "type": "string",
+    "default": "",
+    "hint": "填备用模型索引或别名，逗号分隔（如 0,11）。生图遇到 HTTP 500 时自动改用首个可用备用模型重试 1 次（失败不扣费）；留空不自动切换。"
+  },
   "custom_profiles": {
     "description": "高级 · 自定义模型词组（JSON）",
     "type": "text",
