@@ -3,7 +3,7 @@ import asyncio
 import re
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
 
@@ -30,7 +30,7 @@ WANT = re.compile(r'^(?:我)?(?:(?:要|想)看(?:一下)?|看一下)[：:\s]*(.+
 NAV = {'继续', '继续阅读', '下一页', '上一页', '下一话', '上一话', '退出阅读'}
 NEED_SEARCH = '没有有效的搜索记录，请先发送「搜索 书名」。'
 YES_WORDS = frozenset({
-    '要', '要的', '要啊', '要吧', '要呀', '要下载', '要下', '下载', '下载吧',
+    '查找下载', '要', '要的', '要啊', '要吧', '要呀', '要下载', '要下', '下载', '下载吧',
     '下吧', '下', '好', '好的', '好吧', '可以', '可以的', '行', '行的', '嗯',
     '嗯嗯', '是', '是的', '对', '对的', '同意', '需要', '来吧', '走起', '确认',
     'yes', 'yep', 'y', 'ok', 'okay', 'sure', 'download', 'dl',
@@ -152,6 +152,9 @@ class Session:
 
 
 class Reader:
+    interaction_current = staticmethod(lambda: True)
+    preview_options = None  # optional host callback: (can_search_downloads, can_check_local)
+
     def __init__(self, client, config):
         self.client = client
         self.config = config
@@ -249,10 +252,9 @@ class Reader:
         if text == '退出阅读':
             self.sessions.pop(key, None)
             return '已退出阅读并清除本次记录。'
-        state = self._current(key)
-        if state:
-            state.pending = ''
-            state.pending_until = 0
+        # Work on a private cursor. Only publish a revision that is still active.
+        original = self._current(key)
+        state = replace(original, pending='', pending_until=0) if original else None
         if len(self.busy) >= MAX_SESSIONS:
             return '阅读器繁忙，请稍后再试。'
         self.busy.add(key)
@@ -280,43 +282,49 @@ class Reader:
                 if not query or len(query) > 120 or '\n' in query:
                     return '用法：试读 书名（单行，最多 120 字）。'
                 books = await self.client.search(query)
-                if not books or self.closed:
+                if not books or self.closed or not self.interaction_current():
                     return '没有找到匹配的漫画。'
                 books = books[:self._limit('search_limit', 10, 20)]
-                state = Session(books)
-                self.sessions[key] = state
-                while len(self.sessions) > MAX_SESSIONS:
-                    victim = next(k for k in self.sessions if k not in self.busy)
-                    del self.sessions[victim]
+                candidate = Session(books)
                 if len(books) > 1:
-                    listing = await self._results(event, state)
+                    listing = await self._results(event, candidate)
+                    state = candidate
                     return listing + '\n找到多本漫画，请先用「预览1」选择要试读的作品。'
-                return await self._dispatch(event, state, '预览1')
+                # A failed lookup (e.g. a book without chapters) must not
+                # discard the previous book's cursor or claim its focus.
+                reply = await self._dispatch(event, candidate, '预览1')
+                if candidate.pages:
+                    state = candidate
+                return reply
             if not self.matches(text):
                 query = re.sub(r'^搜索(?:[：:\s]+|$)', '', text).strip()
                 if not query or len(query) > 120 or '\n' in query:
                     return '用法：搜索 书名（单行，最多 120 字）。'
-                self.sessions.pop(key, None)
+                state = None
                 books = await self.client.search(query)
-                if not books or self.closed:
+                if not books or self.closed or not self.interaction_current():
                     return '没有找到匹配的漫画。'
                 state = Session(books[:self._limit('search_limit', 10, 20)])
-                self.sessions[key] = state
-                while len(self.sessions) > MAX_SESSIONS:
-                    victim = next(k for k in self.sessions if k not in self.busy)
-                    del self.sessions[victim]
                 return await self._results(event, state)
             if not state:
                 return NEED_SEARCH
             return await self._dispatch(event, state, text)
         finally:
             self.busy.discard(key)
-            if key in self.sessions:
-                self.sessions[key].expires = time.monotonic() + TTL
-                self.sessions.move_to_end(key)
+            if (not self.closed and self.interaction_current()
+                    and self.sessions.get(key) is original):
+                if state is None:
+                    self.sessions.pop(key, None)
+                else:
+                    state.expires = time.monotonic() + TTL
+                    self.sessions[key] = state
+                    self.sessions.move_to_end(key)
+                    while len(self.sessions) > MAX_SESSIONS:
+                        victim = next(k for k in self.sessions if k not in self.busy)
+                        del self.sessions[victim]
 
     async def _send_image_bytes(self, event, data):
-        if not data or self.closed:
+        if not data or self.closed or not self.interaction_current():
             return False
         try:
             result = await event.send(event.chain_result([Image.fromBytes(data)]))
@@ -515,8 +523,10 @@ class Reader:
             note = f'第 {shown + 1}/{total} 页发送失败，回复「继续」从该页重试。'
         elif len(datas) < wanted:
             note = f'第 {len(datas) + 1}/{total} 页暂未取到，回复「继续」从该页重试。'
-        state.pending = title
-        state.pending_until = time.monotonic() + CONFIRM_TTL
+        download, local = self.preview_options(event) if self.preview_options else (True, False)
+        if download:
+            state.pending = title
+            state.pending_until = time.monotonic() + CONFIRM_TTL
         if stitched_sent:
             delivery = f'第 1–{shown}/{total} 页已拼接为一张预览图。'
         else:
@@ -524,8 +534,12 @@ class Reader:
         lines = [header, delivery]
         if note:
             lines.append(note)
-        lines.append('怎么样，要下载吗？')
-        lines.append('回复「要」自动查找下载（先梓喵，找不到再拷贝）；回复「不用」继续阅读。')
+        lines.append('回复「继续」「下一话」或「退出阅读」。')
+        if download:
+            lines.append('怎么样，要下载吗？')
+            lines.append('回复「要」或「查找下载」搜索下载资源，回复「不用」继续阅读。')
+            if local:
+                lines.append('也可回复「查看本地」核对本地书架。')
         return '\n'.join(lines)
 
     async def _batch(self, event, state, start, count):

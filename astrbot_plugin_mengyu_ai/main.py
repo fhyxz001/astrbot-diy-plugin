@@ -319,6 +319,9 @@ HELP_TEXT = """梦羽 AI Studio 生图与改图
     "0.3.4",
 )
 class MengyuAiPlugin(Star):
+    # Optional host guard; standalone calls are always current.
+    interaction_current = staticmethod(lambda: True)
+
     def __init__(
         self, context: Context, config: AstrBotConfig | None = None
     ) -> None:
@@ -545,7 +548,7 @@ class MengyuAiPlugin(Star):
         之后的代码不会继续执行。因此进度提示、拆分发送的中间消息不能再
         依赖 yield，必须主动发送；最终结果仍作为唯一的 yield 交给框架。
         """
-        if not components or MessageChain is None:
+        if not self.interaction_current() or not components or MessageChain is None:
             return False
         session = getattr(event, "unified_msg_origin", "") or ""
         context = getattr(self, "context", None)
@@ -621,6 +624,8 @@ class MengyuAiPlugin(Star):
             elif local_only:
                 had_local_only = True
 
+        if not self.interaction_current():
+            return
         self._pending_edits.pop(key, None)
         self._previews.pop(key)
         if len(self._guides) > 128:
@@ -1099,7 +1104,7 @@ class MengyuAiPlugin(Star):
                 image_source=draft.source, preview=True,
             ):
                 yield result
-            if self._previews.get(key) is None:
+            if self.interaction_current() and self._previews.get(key) is None:
                 self._previews.put(key, draft, PENDING_EDIT_TTL)
         else:
             async for result in self._handle_request(
@@ -1452,6 +1457,8 @@ class MengyuAiPlugin(Star):
                     return
 
                 settings = await self._sync_settings()
+                if not self.interaction_current():
+                    return
                 components = self._extract_image_components(event)
                 url, had_non_public = self._pick_url_from_components(
                     components, settings.base_url
@@ -1502,6 +1509,8 @@ class MengyuAiPlugin(Star):
                 )
                 return
             settings = await self._sync_settings()
+            if not self.interaction_current():
+                return
             event.should_call_llm(False)
             event.stop_event()
             async for result in self._guide_handle_message(
@@ -1792,7 +1801,7 @@ class MengyuAiPlugin(Star):
             logger.warning("梦羽英文提示词生成异常", exc_info=True)
             return "生成提示词失败：请检查当前会话的聊天模型是否可用。"
 
-        if state_target is not None:
+        if state_target is not None and self.interaction_current():
             state_target.optimized_prompt = prepared.prompt
             state_target.optimized_negative = prepared.negative
             state_target.optimized_model = chosen
@@ -2044,6 +2053,8 @@ class MengyuAiPlugin(Star):
             )
             return
 
+        if not self.interaction_current():
+            return
         key = self._pending_key(event)
         self._previews.pop(key)
         persona = self._config_text('persona_character')
@@ -2195,6 +2206,9 @@ class MengyuAiPlugin(Star):
                 logger.warning('梦羽提示词处理异常：%s', type(exc).__name__)
                 yield event.plain_result('提示词处理失败，未提交绘图。请检查模型设置或加 --raw 直出。')
             return
+        if not self.interaction_current():
+            await self._restore_cooldown(cooldown_key, prev_cooldown)
+            return
         if preview:
             self._previews.put(key, drawing, PENDING_EDIT_TTL)
             yield event.plain_result(drawing.preview())
@@ -2314,7 +2328,7 @@ class MengyuAiPlugin(Star):
             await self._restore_cooldown(cooldown_key, prev_cooldown)
             logger.warning("梦羽 AI %s失败：%s", action, exc)
             msg = f"{action}失败：{exc}"
-            if not resolved_source:
+            if self.interaction_current() and not resolved_source:
                 self._last_failed.put(key, drawing, PENDING_EDIT_TTL)
                 suggestions = self._retry_suggestions(model_index, disabled)
                 if suggestions:
@@ -2337,6 +2351,8 @@ class MengyuAiPlugin(Star):
             )
             return
 
+        if not self.interaction_current():
+            return
         if paths:
             last_url = next(
                 (
@@ -2549,6 +2565,8 @@ class MengyuAiPlugin(Star):
         preview: bool = False,
     ) -> None:
         now = time.monotonic()
+        if not self.interaction_current():
+            return
         if len(self._pending_edits) > 128:
             self._pending_edits = {
                 key: item

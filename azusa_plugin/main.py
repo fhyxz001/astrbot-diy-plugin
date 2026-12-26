@@ -68,6 +68,13 @@ class SearchContext:
     page: int
     torrent_ids: list[int] = field(default_factory=list)
     updated_at: float = field(default_factory=time.time)
+    titles: tuple[str, ...] = ()
+
+    @classmethod
+    def from_items(cls, query, page, items):
+        valid = [t for t in items if str(_get(t, "id", default="")).isdigit()]
+        return cls(query, page, [int(t["id"]) for t in valid],
+                   titles=tuple(str(_get(t, "name", "title", "small_descr", default=query)) for t in valid))
 
 
 # ---------------------------------------------------------------- 工具函数
@@ -226,6 +233,9 @@ def _fmt_pagination(data: dict) -> str:
     "1.1.0",
 )
 class AzusaPlugin(Star):
+
+    # Optional host guard; standalone calls are always current.
+    interaction_current = staticmethod(lambda: True)
 
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
@@ -701,14 +711,19 @@ class AzusaPlugin(Star):
         return resolved
 
     def _remember_search(self, umo: str, query: str, page: int, items: list[dict]) -> list[int]:
-        tids = [int(t["id"]) for t in items if str(_get(t, "id", default="")).isdigit()]
+        return self.install_search(umo, SearchContext.from_items(query, page, items))
+
+    def install_search(self, umo: str, search: SearchContext) -> list[int]:
+        if not search.torrent_ids or not self.interaction_current():
+            return []
         if len(self._search_contexts) > 128:
             cutoff = time.time() - SEARCH_CACHE_TTL
             self._search_contexts = {
                 k: v for k, v in self._search_contexts.items() if v.updated_at >= cutoff
             }
-        self._search_contexts[umo] = SearchContext(query=query, page=page, torrent_ids=tids)
-        return tids
+        self._pending.pop(umo, None)
+        self._search_contexts[umo] = search
+        return search.torrent_ids
 
     async def _cmd_search(self, event: AstrMessageEvent, args: str):
         query, page = _parse_page(args)
@@ -722,7 +737,7 @@ class AzusaPlugin(Star):
         except Exception as e:
             yield event.plain_result(self._err_text(e))
             return
-        items = _get(data, "items", default=[]) or []
+        items = [t for t in data.get("items") or [] if str(t.get("id", "")).isdigit()]
         self._remember_search(event.unified_msg_origin, query, page, items)
         lines = [f"🔎 搜索「{query}」结果："]
         if not items:
@@ -868,6 +883,8 @@ class AzusaPlugin(Star):
             )
             return
 
+        if not self.interaction_current():
+            return
         if self._confirm_before_push():
             desc = f"推送 {len(tids)} 个种子到 qBittorrent 下载：{tids}\n保存目录：{qb.savepath or 'qB 默认目录'}"
             expire = self._arm_pending(event, desc, self._exec_push_tids, {"tids": tids})
@@ -953,8 +970,7 @@ class AzusaPlugin(Star):
                 "torrent.search",
                 params={"query": query, "page": safe_page, "per_page": self._per_page()},
             )
-            items = _get(data, "items", default=[]) or []
-            self._remember_search(event.unified_msg_origin, query, safe_page, items)
+            items = [t for t in data.get("items") or [] if str(t.get("id", "")).isdigit()]
             if not items:
                 return f"「{query}」没有找到匹配的种子。"
             lines = [f"「{query}」搜索结果："]
@@ -963,6 +979,7 @@ class AzusaPlugin(Star):
             pg = _fmt_pagination(data)
             if pg:
                 lines.append(pg)
+            self._remember_search(event.unified_msg_origin, query, safe_page, items)
             lines.append("可直接回复「推送1」、「下载1」或「详情1」。")
             return "\n".join(lines)
         except Exception as e:

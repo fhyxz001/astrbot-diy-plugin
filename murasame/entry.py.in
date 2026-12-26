@@ -1,6 +1,7 @@
 """丛雨工具箱。模块注册方法由 build.py 从原始命令声明生成。"""
 import asyncio
 import re
+import time
 from uuid import uuid4
 from importlib import import_module
 
@@ -9,8 +10,10 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, register
 
-from .linkage import MangaRouter, SEARCH, DOWNLOAD, COMIC, SWITCH
+from .linkage import MangaRouter, SWITCH, WEATHER
+from .manga_tasks import LABEL, RESUME, RESTORE, TRIAL, NUMBERED, TTL
 from .contexts import ContextStore
+from .diagnostics import diagnostics
 from .images import ImageBridge
 from .forum_bridge import ForumBridge
 from .library_bridge import LibraryBridge
@@ -20,6 +23,12 @@ COMMANDS = frozenset(__COMMANDS__)
 FOLLOWUPS = {'library': 'handle_private_chat', 'copy': 'handle_private_followup',
              'azusa': 'handle_private_followup', 'rank': 'on_message'}
 EDITORS = ('gpt', 'mengyu')
+BOOK_LISTS = ('azusa', 'copy', 'library')
+MODES = {'综合': 'all', '快速': 'quick', '智能': 'smart'}
+SEARCH_COMMAND = re.compile(r'^[/!！]?(综合|快速|智能)?(?:搜漫画|搜索漫画|找漫画)(?:[：:\s]+(.*))?$')
+RESUME_READING = {'继续阅读', '继续看', '返回阅读', '返回漫画阅读'}
+# Non-matching chat may still be inspected by modules, but cannot supersede a request.
+FOLLOW_REPLY = re.compile(r'^(?:[上下]一?页|next|prev|第\d+页|目录|详情|推送|下载|确认|取消|结束|cancel|\d)', re.I)
 
 
 def command_word(text):
@@ -27,7 +36,7 @@ def command_word(text):
     return words[0].lower() if words else ''
 
 
-@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.4.8')
+@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.6.0')
 class Murasame(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -68,6 +77,10 @@ class Murasame(Star):
                 if hasattr(instance, 'initialize'):
                     await instance.initialize()
                 self.active[key] = instance
+                instance.interaction_current = self.contexts.is_current
+                if key == 'suread':
+                    instance.reader.preview_options = self.manga_router.reader_options
+                    instance.reader.interaction_current = self.contexts.is_current
                 if key == 'pan':
                     instance.use_routed_selection = True
                 for bridge in (self.images, self.forum_bridge, self.library_bridge):
@@ -126,15 +139,109 @@ class Murasame(Star):
     def _session(event):
         return event.unified_msg_origin, str(event.get_sender_id())
 
-    def _focus(self, event, key, *, keep_search=False):
+    def _begin(self, event, key):
+        target = self.active[key]
+        target.interaction_current = self.contexts.is_current
+        return self.contexts.begin(self._session(event))
+
+    def _track(self, event, key):
+        """Compare actual session objects, never guess success from reply text."""
+        target = self.active[key]
+        umo = event.unified_msg_origin
+        if key == 'azusa':
+            search = target._search_contexts.get(umo)
+            return (search if search and search.torrent_ids else None, target._pending.get(umo))
+        if key == 'library':
+            return (target._views.get(umo),)
+        if key == 'copy':
+            session = target._session_key(event)
+            return (target._search_cache.get(session), getattr(target, '_catalog_cache', {}).get(session))
+        if key == 'pan':
+            return (target._selections.get(target._selection_key(event)),)
+        if key == 'suread':
+            return (target.reader.sessions.get(self._session(event)),)
+        if key in EDITORS:
+            session = target._pending_key(event)
+            return tuple(getattr(target, name, {}).get(session) for name in
+                         ('_pending_edits', '_guides', '_previews', '_last_failed', '_last_generated'))
+        if key == 'rank':
+            return (target._states.get(target._state_key(event)),)
+        if key == 'sharemoe':
+            return (self.contexts.get(self._session(event), 'image_search'),)
+        return ()
+
+    def _commit(self, event, key, revision, before):
+        after = self._track(event, key)
+        if key == 'suread' and before[0] is not None and after[0] is None:
+            if self.contexts.get(revision.session, 'focus') == key:
+                self.contexts.drop(revision.session, 'focus')
+            return True
+        if any(value is not None and value is not old for old, value in zip(before, after)):
+            if key in BOOK_LISTS and after[0] is not before[0]:
+                self.manga_router.capture(event, key, after[0])
+            if key == 'rank':
+                self.contexts.put(revision.session, 'ranking', after[0], ttl=3600)
+            self._focus(event, key, revision=revision)
+            return True
+        return False
+
+    async def _tool_result(self, event, key, call):
+        revision = self._begin(event, key)
+        before = self._track(event, key)
+        reply = await revision.run(call)
+        if not revision.current():
+            return '已切换任务，忽略旧结果。'
+        self._commit(event, key, revision, before)
+        return reply
+
+    async def _interact(self, event, key, results, *, follow=False, passive=False):
         session = self._session(event)
-        if self.contexts.get(session, 'focus') == 'pan':
+        # A handler also sees unrelated chat. Merely inspecting it must not
+        # invalidate a real request (including a running image generation).
+        revision = self.contexts.get(session, 'revision') if passive else None
+        if revision is None:
+            revision = self._begin(event, key)
+        before = self._track(event, key) if not follow or key in BOOK_LISTS + ('rank',) else ()
+        committed = False
+        async for result in revision.stream(results):
+            if follow:
+                if (event.get_message_str() or '').strip().lower() in ('取消', '结束', '0', 'cancel'):
+                    self.contexts.drop(session, 'focus')
+                    if key == 'rank':
+                        self.contexts.drop(session, 'ranking')
+                elif self.contexts.get(session, 'focus') == key:
+                    if before:
+                        after = self._track(event, key)
+                        if after[0] is not before[0]:
+                            if key == 'rank':
+                                self.contexts.put(session, 'ranking', after[0], ttl=3600)
+                            else:
+                                self.manga_router.capture(event, key, after[0], follow=True)
+                            before = after
+                    self._focus(event, key, keep_search=True, revision=revision)
+            elif not committed:
+                committed = self._commit(event, key, revision, before)
+            yield result
+        # Some drawing engines send the final image directly instead of yielding.
+        if not follow and not committed and revision.current():
+            self._commit(event, key, revision, before)
+
+    def _focus(self, event, key, *, keep_search=False, revision=None):
+        session = self._session(event)
+        revision = revision or self.contexts.running(session) or self.contexts.begin(session)
+        if not revision.current():
+            return
+        if key != 'pan':
             clear = getattr(self.active.get('pan'), 'clear_selection', None)
             if clear:
                 clear(event)
         if not keep_search:
-            self.manga_router.forget(event)
-        self.contexts.put(session, 'focus', key, ttl=3600)
+            self.manga_router.suspend(event)
+        if key != 'azusa' and 'azusa' in self.active and self.contexts.get(session, 'focus') == 'azusa':
+            self.active['azusa']._pending.pop(event.unified_msg_origin, None)
+        state = self.manga_router.saved(event)
+        ttl = max(0, state.expires - time.monotonic()) if state and key == state.owner else 3600
+        self.contexts.put(session, 'focus', key, ttl=ttl)
         # Switching tasks cancels stale image prompts, not the cached input images.
         for editor in EDITORS:
             target = self.active.get(editor)
@@ -151,44 +258,24 @@ class Murasame(Star):
             if clear_guide:
                 clear_guide(event)
 
-    def _linkage_diagnostics(self):
-        opts = self.settings.get('linkage') or {}
-        notes = []
-        if opts.get('enabled'):
-            sources = [k for k in ('copy', 'azusa') if k in self.active]
-            if opts.get('pan_fallback') and 'pan' in self.active:
-                sources.append('pan')
-            if not sources:
-                notes.append('⚠️ 漫画联动：未启用拷贝/梓喵/盘搜兜底')
-            else:
-                warns = []
-                if opts.get('local_check', True) and 'library' not in self.active:
-                    warns.append('本地查重缺本地漫画库')
-                if opts.get('pan_transfer') and not (opts.get('pan_fallback') and 'pan' in self.active):
-                    warns.append('115转存缺盘搜兜底或盘搜模块')
-                notes.append(('⚠️ 漫画联动：' + '、'.join(warns)) if warns else '✅ 漫画联动')
-        if opts.get('image_bridge'):
-            warns = []
-            if 'gpt' not in self.active and 'mengyu' not in self.active:
-                warns.append('未启用绘图模块')
-            if opts.get('publish_image') and 'sharemoe' not in self.active:
-                warns.append('图床中转缺搜图模块')
-            notes.append(('⚠️ 图像联动：' + '、'.join(warns)) if warns else '✅ 图像联动')
-        if opts.get('forum_expand'):
-            ok = 'forum' in self.active and 'nga' in self.active
-            notes.append('✅ 论坛展开' if ok else '⚠️ 论坛展开：需同时启用论坛推送与 NGA 帖子')
-        if opts.get('refresh_library'):
-            ok = 'copy' in self.active and 'library' in self.active
-            notes.append('✅ 下载刷库' if ok else '⚠️ 下载刷库：需同时启用拷贝漫画与本地漫画库')
-        return notes
+    def _linkage_diagnostics(self, event=None):
+        return diagnostics(self, event)
 
-    @filter.command('搜漫画', alias={'搜索漫画', '找漫画'})
+    @staticmethod
+    def _search_terms(text):
+        match = SEARCH_COMMAND.fullmatch(text)
+        mode, keyword = (match[1], match[2] or '') if match else (None, text)
+        prefix, _, tail = keyword.partition(' ')
+        if not mode and prefix in MODES and tail.strip():
+            mode, keyword = prefix, tail.strip()
+        return keyword, MODES.get(mode, 'auto')
+
+    @filter.command('搜漫画', alias={'搜索漫画', '找漫画', '综合搜漫画', '综合搜索漫画', '快速搜漫画', '智能搜漫画'})
     async def search_manga(self, event: AstrMessageEvent):
-        """私聊多源搜漫画：/搜漫画 书名。"""
+        """私聊多源搜漫画：/搜漫画 [快速|综合|智能] 书名。"""
         event.stop_event()
-        text = event.get_message_str().strip().lstrip('/!！')
-        keyword = re.sub(r'^(?:搜漫画|搜索漫画|找漫画)[：: ]*', '', text)
-        yield event.plain_result(await self.manga_router.search(event, keyword))
+        keyword, mode = self._search_terms(event.get_message_str().strip())
+        yield event.plain_result(await self.manga_router.search(event, keyword, mode))
 
     @filter.llm_tool('murasame_search_manga')
     async def smart_manga(self, event: AstrMessageEvent, keyword: str, preference: str = 'auto'):
@@ -196,9 +283,149 @@ class Murasame(Star):
 
         Args:
             keyword(string): 仅提取漫画书名，不含请求措辞。换源时传空字符串。
-            preference(string): auto 默认，serial 找连载或最新话，volume 找单行本，switch 继续上次搜索换源。
+            preference(string): auto 按配置，quick 快速，all 综合分组，smart 智能，serial 找连载或最新话，volume 找单行本，switch 继续上次搜索换源。
         """
         return await self.manga_router.search(event, keyword, preference, tool=True, switch=preference == 'switch')
+
+    async def _read(self, event, text, *, preview=None, number=None):
+        event.stop_event()
+        suread = self.active['suread']
+        revision = self._begin(event, 'suread')
+        previous = suread.reader.sessions.get(revision.session)
+        reply = await revision.run(suread._run(event, text))
+        if revision.current():
+            current = suread.reader.sessions.get(revision.session)
+            if preview and (not current or (previous and previous.books is current.books)):
+                yield event.plain_result(reply)
+                return
+            if preview and self.manga_router.focused(event):
+                self.contexts.put(revision.session, 'reader_origin', (preview, current.books), ttl=TTL)
+                reply += '\n回复「返回搜索」恢复原列表。'
+                if preview.source in ('azusa', 'copy'):
+                    reply += f'也可直接按原编号回复「下载{number or preview.first}」。'
+            if suread.reader.has_session(event):
+                self._focus(event, 'suread', revision=revision)
+            elif text == '退出阅读':
+                self.contexts.drop(revision.session, 'reader_origin')
+                if self.contexts.get(revision.session, 'focus') == 'suread':
+                    self.contexts.drop(revision.session, 'focus')
+            yield event.plain_result(reply)
+
+    def _ranking(self, event):
+        rank = self.active.get('rank')
+        saved = self.contexts.get(self._session(event), 'ranking')
+        if rank and saved and rank._get_state(rank._state_key(event), rank._settings()) is saved:
+            return saved
+
+    def _task_list(self, event, can_read):
+        session = self._session(event)
+        owner = self.contexts.get(session, 'focus')
+        lines = []
+
+        def add(key, text):
+            lines.append(('当前 · ' if key == owner else '· ') + text)
+
+        search = self.manga_router.saved(event)
+        if (search and self.manga_router.options.get('enabled') and any(
+                self.manga_router.allowed(event, s, linked=search.linked) for s in search.pages)):
+            page = search.page
+            where = f'{LABEL[page.source]} 第 {page.number} 页' if page else '综合搜索'
+            add(search.owner, f'漫画《{search.keyword}》{where} · 返回搜索')
+        if can_read:
+            reader = self.active['suread'].reader
+            if reader.has_session(event):
+                state = reader.sessions[session]
+                title = reader.title(event, state.book or 1)
+                progress = ''
+                if state.pages:
+                    chapter = state.chapters[state.chapter].get('name') or f'章节 #{state.chapter + 1}'
+                    progress = f' {chapter}，已读 {state.cursor}/{len(state.pages)} 页'
+                add('suread', f'阅读《{title}》{progress} · 继续阅读')
+        ranking = self._ranking(event)
+        if ranking:
+            add('rank', f'{ranking.label} 第 {ranking.page} 页 · 返回排行榜')
+        if self.contexts.get(session, 'image_search'):
+            add('sharemoe', '搜图 · 改图3 要求')
+        if self.images.previous(event):
+            add('绘图', '最近成图 · /微调 要求')
+        return '可继续的任务：\n' + '\n'.join(lines) if lines else '当前没有可继续的任务。'
+
+    @staticmethod
+    async def _task_reply(event, reply):
+        event.stop_event()
+        yield event.plain_result(reply)
+
+    def _ambiguous_download(self, event, text, owner):
+        """Rank and manga both accept 下载1. Never dispatch it to both or guess."""
+        match = re.fullmatch(r'(下载|推送)\s*([0-9]{1,3})', text)
+        if not match or owner not in ('rank', 'azusa', 'copy'):
+            return False
+        ranking = self._ranking(event)
+        index = int(match[2])
+        if not ranking or index not in ranking.items:
+            return False
+        state = self.manga_router.saved(event)
+        if not state:
+            return False
+        chosen = self.contexts.get(self._session(event), 'numbered_choice')
+        if chosen is not None and chosen is (ranking if owner == 'rank' else state.page):
+            return False
+        sources = ('azusa', 'copy') if match[1] == '下载' else ('azusa',)
+        return any(s in sources and 1 <= index <= len(page.titles) and self.manga_router.allowed(event, s)
+                   for s, page in state.pages.items())
+
+    def _task_action(self, event, text, can_read):
+        """Return an answer stream, or let the selected module handle the original message."""
+        session = self._session(event)
+        edit = re.fullmatch(r'刚才第\s*([0-9]{1,3})\s*张图\s*(改成.+)', text)
+        if edit and self.images.enabled() and self.contexts.get(session, 'image_search'):
+            return self.images.handle(event, f'改图{edit[1]} {edit[2]}')
+        if text in ('我的任务', '当前任务', '任务列表', '查看任务'):
+            return self._task_reply(event, self._task_list(event, can_read))
+        if text in ('返回排行榜', '返回榜单'):
+            ranking = self._ranking(event)
+            if ranking:
+                self._focus(event, 'rank')
+                self.contexts.put(session, 'numbered_choice', ranking, ttl=TTL)
+                reply = f'已返回{ranking.label}第 {ranking.page} 页，请按原榜单编号选择或翻页。'
+            else:
+                reply = '没有可恢复的排行榜，请重新查榜。'
+            return self._task_reply(event, reply)
+        if can_read and (text in RESUME_READING or text == '退出阅读') and self.active['suread'].reader.has_session(event):
+            return self._read(event, '退出阅读' if text == '退出阅读' else '继续阅读')
+        router = self.manga_router
+        if router.options.get('enabled'):
+            search = router.focused(event)
+            owner = self.contexts.get(session, 'focus')
+            origin = router.origin(event) if owner == 'suread' and can_read else None
+            if (text in RESUME or text in ('上一个源', '查看所有来源', '查看全部来源')
+                    or (text in RESTORE and (text != '查看本地' or search or (origin and 'library' in origin.pages)))):
+                return self._task_reply(event, router.restore(event, text))
+            trial = TRIAL.fullmatch(text)
+            numbered = NUMBERED.fullmatch(text)
+            # 目录1 belongs to the reader while reading. Downloading must be
+            # tied to the exact page that launched this preview.
+            original_item = numbered and not text.startswith('目录')
+            if origin and (trial or (original_item and origin.source in ('azusa', 'copy')) or text in SWITCH):
+                router.restore(event, '返回搜索')
+                search = router.focused(event)
+                owner = self.contexts.get(session, 'focus')
+            if search and not search.page and (trial or numbered or text in ('下一页', '上一页')):
+                return self._task_reply(event, '请先选择来源，再按编号操作。\n' + router.restore(event, '查看所有来源'))
+            if numbered and self._ambiguous_download(event, text, owner):
+                return self._task_reply(event, '漫画和排行榜都有这个编号。请先回复「返回搜索」或「返回排行榜」，核对后再操作。')
+            if trial and search:
+                title, error = router.trial(event, trial[1])
+                if error or not can_read:
+                    return self._task_reply(event, error or '请先启用 Suwayomi 阅读并确认当前账号有阅读权限。')
+                return self._read(event, '试读 ' + title, preview=search.page, number=trial[1])
+            if trial and owner == 'suread':
+                return self._task_reply(event, '请用「预览1」选择阅读结果，或「返回搜索」后再按原编号试读。')
+            if search and search.page and search.source in BOOK_LISTS and FOLLOW_REPLY.match(text):
+                if (not router.allowed(event, search.source, linked=search.linked)
+                        or self._track(event, search.source)[0] is not search.page.native):
+                    return self._task_reply(event, '编号已变化或来源不可用，请先「返回搜索」核对列表。')
+        return None
 
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def route_message(self, event: AstrMessageEvent):
@@ -217,45 +444,78 @@ class Murasame(Star):
             async for result in self.manga_router.transfer(event, text):
                 yield result
             return
-        if word == '天气' and 'weather' in self.active:
+        session = self._session(event)
+        private = getattr(event, 'is_private_chat', lambda: False)()
+        explicit = text.startswith(('/', '!', '！'))
+        suread = self.active.get('suread')
+        can_read = private and suread and suread._allowed(event)
+        if private:
+            task = self._task_action(event, text, can_read)
+            if task is not None:
+                async for result in task:
+                    yield result
+                return
+        owner = self.contexts.get(session, 'focus')
+        weather = self.active.get('weather')
+        if word == '天气' and weather:
             self._clear_guides(event)
-            async for result in self.active['weather'].on_bare_private_command(event):
+            async for result in weather.on_bare_private_command(event):
                 yield result
             return
-        # 显式高确定性跨模块意图优先于旧向导等待，自动退出残留向导防截胡。
-        if self.manga_router.options.get('enabled'):
-            match = SEARCH.fullmatch(text) or DOWNLOAD.fullmatch(text) or COMIC.fullmatch(text)
-            switch = text in SWITCH and self.manga_router.current(event) is not None
-            if match or switch:
-                self._clear_guides(event)
-                event.stop_event()
-                reply = await self.manga_router.search(event, match[1] if match else '', switch=switch)
-                yield event.plain_result(reply)
-                return
         if 'nga' in self.active:
             from .modules.nga.nga import extract_tid
             if extract_tid(text):
                 self._clear_guides(event)
                 return
         if 'pan' in self.active:
-            from .modules.pan.main import OFFLINE_LINK_RE
-            if OFFLINE_LINK_RE.match(text):
+            from .modules.pan.main import NATURAL_SEARCH_RE, OFFLINE_LINK_RE
+            if OFFLINE_LINK_RE.match(text) or NATURAL_SEARCH_RE.match(text):
                 self._clear_guides(event)
+                return  # handled by its registered regex, not the drawing wizard
+        if private and not explicit and word not in COMMANDS:
+            match = WEATHER.fullmatch(text)
+            if match:
+                if weather:
+                    self._clear_guides(event)
+                    weather._mark_handled(event)
+                    settings = await weather._sync_settings()
+                    async for result in weather._handle_weather_query(event, match[1], settings):
+                        yield result
                 return
-        suread = self.active.get('suread')
-        if suread is not None and text and suread.reader.wants(text):
-            if getattr(event, 'is_private_chat', lambda: False)() and suread._allowed(event):
+            if 'library' in self.active:
+                from .modules.library.main import MANGA_TRIGGER_RE
+                if MANGA_TRIGGER_RE.search(text):
+                    library = self.active['library']
+                    if library._cfg_bool('enable_regex_trigger', True):
+                        self._clear_guides(event)
+                        async for result in self._interact(event, 'library', library.handle_private_chat(event)):
+                            yield result
+                    return
+        if private and self.manga_router.options.get('enabled'):
+            match = SEARCH_COMMAND.fullmatch(text) if not explicit else None
+            if match:
+                title, mode = self._search_terms(text)
+            else:
+                title, mode = self.manga_router.natural(text, owner), 'auto'
+            switch = text in SWITCH and self.manga_router.current(event) is not None
+            if title or switch:
                 self._clear_guides(event)
                 event.stop_event()
-                self._focus(event, 'suread')
-                yield event.plain_result(await suread._run(event, text))
+                reply = await self.manga_router.search(event, title or '', mode, switch=switch)
+                yield event.plain_result(reply)
+                return
+        if can_read:
+            title = self.manga_router.natural(text, owner, reading=True)
+            if title:
+                self._clear_guides(event)
+                async for result in self._read(event, '我要看 ' + title):
+                    yield result
                 return
         if (text.strip(' \t\r\n\u3000。.!！?？') == '梦羽'
                 and not text.startswith(('/', '!', '！'))
                 and self.active.get('mengyu') is not None):
             event.stop_event()
-            self._focus(event, 'mengyu')
-            async for result in self.active['mengyu'].start_guide(event):
+            async for result in self._interact(event, 'mengyu', self.active['mengyu'].start_guide(event)):
                 yield result
             return
         editor_waiting = (
@@ -270,43 +530,60 @@ class Murasame(Star):
                 for k in EDITORS
             )
         )
-        if word in COMMANDS and not editor_waiting and (text.startswith(('/', '!', '！')) or word not in {'搜漫画', '搜索漫画', '找漫画'}):
+        if word in COMMANDS and not editor_waiting:
             return
         # An active 梦羽 creation wizard owns the following plain replies.
         for key in EDITORS:
             target = self.active.get(key)
             has_guide = getattr(target, 'has_pending_guide', None) if target else None
             if has_guide and has_guide(event):
-                async for result in target.handle_pending_edit_image(event):
+                async for result in self._interact(event, key, target.handle_pending_edit_image(event)):
                     yield result
                 return
-        if 'pan' in self.active:
-            from .modules.pan.main import NATURAL_SEARCH_RE
-            if NATURAL_SEARCH_RE.match(text):
-                return
-        owner = self.contexts.get(self._session(event), 'focus')
         rank = self.active.get('rank')
-        if owner == 'suread' and suread is not None and text:
-            pending = suread.reader.pending_title(event)
-            choice = suread.reader.confirm_choice(text) if pending else ''
-            if choice:
-                event.stop_event()
-                suread.reader.clear_pending(event)
-                if choice == 'yes':
-                    reply = await self.manga_router.search(event, pending, first='azusa')
-                else:
-                    reply = '好的，继续看可回复「继续」或「下一话」。'
-                yield event.plain_result(reply)
-                return
-            if suread.reader.matches(text):
-                event.stop_event()
-                yield event.plain_result(await suread._run(event, text))
-                return
-        if 'library' in self.active:
-            from .modules.library.main import MANGA_TRIGGER_RE
-            if MANGA_TRIGGER_RE.search(text):
-                owner = 'library'
-        explicit = text.startswith(('/', '!', '！'))
+        if can_read and text:
+            reader = suread.reader
+            if owner == 'suread':
+                pending = reader.pending_title(event)
+                download, local = self.manga_router.reader_options(event) if pending else (False, False)
+                if local and text == '查看本地':
+                    event.stop_event()
+                    revision = self.contexts.begin(session)
+                    try:
+                        hint = await self.manga_router.local_hint(event, pending, False)
+                    except Exception:
+                        hint = '本地库暂时不可用。'
+                    if revision.current():
+                        yield event.plain_result(hint.strip() or '本地库未找到相似目录。')
+                    return
+                choice = reader.confirm_choice(text) if download else ''
+                if choice:
+                    event.stop_event()
+                    reader.clear_pending(event)
+                    if choice == 'yes':
+                        origin = self.manga_router.origin(event)
+                        if origin and origin.source in ('azusa', 'copy'):
+                            reply = self.manga_router.restore(event, '返回搜索')
+                        elif origin and origin.source == 'library' and origin.remaining:
+                            self.manga_router.restore(event, '返回搜索')
+                            origin.resume_reader = True
+                            reply = await self.manga_router.search(event, switch=True)
+                        else:
+                            reply = await self.manga_router.search(event, pending, resume_reader=True)
+                    else:
+                        reply = '好的，继续看可回复「继续」或「下一话」。'
+                    yield event.plain_result(reply)
+                    return
+                if reader.matches(text):
+                    async for result in self._read(event, text):
+                        yield result
+                    return
+            elif text in ('继续', '继续阅读', '下一话', '上一话', '退出阅读'):
+                search = self.manga_router.focused(event)
+                if search and reader.has_session(event):
+                    async for result in self._read(event, text):
+                        yield result
+                    return
         if explicit and word in ('日榜', '周榜', '月榜', '总榜', '排行榜', 'rank') and not rank:
             event.stop_event()
             reason = '启动失败' if 'rank' in self.failed else '未启用'
@@ -315,24 +592,22 @@ class Murasame(Star):
         rank_settings = rank._settings() if rank else None
         if explicit and (not word or not rank or not rank._match_trigger(word, rank_settings)):
             return
-        if rank and rank._match_trigger(text, rank_settings):
+        ranking = rank and rank._match_trigger(text, rank_settings)
+        if ranking:
             owner = 'rank'
         if owner in FOLLOWUPS and owner in self.active and text:
             handler = getattr(self.active[owner], FOLLOWUPS[owner])
             handled = False
-            async for result in handler(event):
+            passive = not ranking and not FOLLOW_REPLY.match(text)
+            async for result in self._interact(event, owner, handler(event), follow=not ranking, passive=passive):
                 handled = True
-                if text.lower() in ('取消', '结束', '0', 'cancel'):
-                    self.contexts.drop(self._session(event), 'focus')
-                else:
-                    current = self.manga_router.current(event)
-                    self._focus(event, owner, keep_search=bool(current and current.owner == owner))
                 yield result
             if handled:
                 return
         if owner == 'pan' and 'pan' in self.active and text:
             handled = False
-            async for result in self.active['pan'].handle_selection(event, text):
+            results = self.active['pan'].handle_selection(event, text)
+            async for result in self._interact(event, 'pan', results, follow=True, passive=not FOLLOW_REPLY.match(text)):
                 handled = True
                 yield result
             if handled:
@@ -344,7 +619,9 @@ class Murasame(Star):
             if key != owner and target._pending_key(event) in target._pending_edits:
                 continue
             handled = False
-            async for result in target.handle_pending_edit_image(event):
+            waiting = target._pending_key(event) in target._pending_edits
+            results = target.handle_pending_edit_image(event)
+            async for result in self._interact(event, key, results, passive=not waiting):
                 handled = True
                 yield result
             if handled:
@@ -356,10 +633,11 @@ class Murasame(Star):
         event.stop_event()
         labels = [MODULES[key][0] for key in self.active]
         lines = [f'丛雨工具箱 · {len(labels)}/{len(MODULES)}']
-        lines.append('、'.join(labels) or '尚未启用功能，请在插件设置中开启所需模块。')
-        linkage_notes = self._linkage_diagnostics()
+        lines.append(('已加载：' + '、'.join(labels)) if labels else '尚未启用功能，请在插件设置中开启所需模块。')
+        linkage_notes = self._linkage_diagnostics(event)
         if linkage_notes:
-            lines.append('联动状态：' + '｜'.join(linkage_notes))
+            lines.append('联动状态：')
+            lines.extend(linkage_notes)
         if self.failed and event.is_admin():
             lines.append('启动失败：' + '、'.join(MODULES[k][0] for k in sorted(self.failed)))
         yield event.plain_result('\n'.join(lines))

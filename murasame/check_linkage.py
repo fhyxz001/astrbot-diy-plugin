@@ -90,34 +90,31 @@ async def run(root):
     bot.active['pan'] = SimpleNamespace(config={}, _get_pansou_client=AsyncMock(return_value=pan_client),
                                         _get_int_config=lambda *args, **kw: 10)
     assert '仅展示链接' in await bot.smart_manga(e,'星空')
-    from astrbot_plugin_murasame.linkage import SEARCH, DOWNLOAD, COMIC
-    assert SEARCH.fullmatch('帮我搜 星空') and SEARCH.fullmatch('帮我搜漫画《星空》')
-    assert not SEARCH.fullmatch('帮我搜图 星空')
-    assert DOWNLOAD.fullmatch('帮我下 星空') and DOWNLOAD.fullmatch('帮我下载 星空')
-    assert not DOWNLOAD.fullmatch('下载1') and not DOWNLOAD.fullmatch('帮我下')
-    assert COMIC.fullmatch('漫画 星空') and COMIC.fullmatch('/漫画 星空')
-    assert not COMIC.fullmatch('漫画阅读 搜索 星空')
-    for phrase in ('漫画 星空', '/漫画 星空', '帮我搜 星空', '帮我下 星空', '帮我下载 星空'):
+    # Dispatch through the packaged entry, not a permissive prefix regex.
+    for phrase in ('漫画 星空', '/漫画 星空', '帮我搜漫画《星空》', '帮我下载漫画 星空'):
         assert '仅展示链接' in await route(phrase), phrase
+    for phrase in ('帮我搜 星空', '帮我下 星空', '帮我下载 星空', '帮我找个餐厅', '查天气',
+                   '查一下明天北京天气', '搜索图片 春风', '搜漫画', '帮我下载', '帮我下'):
+        assert not await route(phrase), phrase
+    bot.settings['linkage']['natural_mode'] = '宽松'
+    for phrase in ('帮我搜 星空', '帮我下 星空', '帮我下载 星空'):
+        assert '仅展示链接' in await route(phrase), phrase
+    for phrase in ('帮我下载', '搜漫画', '搜索图片 春风', '查天气', '帮我搜图 星空'):
+        assert not await route(phrase), phrase
     bot.settings['linkage']['enabled'] = False
     assert not await route('搜漫画 星空')
-    # A reader confirmation always searches Azusa first, even if copy_first is on.
-    bot.settings['linkage']['enabled'] = True
-    bot.settings['linkage']['copy_first'] = True
-    bot.settings['linkage']['pan_fallback'] = False
+    # Reading uses the same preference as all other entry points.
+    bot.settings['linkage'].update(enabled=True, copy_first=True, pan_fallback=False)
     bot.active.pop('pan', None)
     a._tool_guard = lambda e: None
     a._call_api = AsyncMock(return_value={'items': [{'id': 5, 'title': '星空'}]})
     c.client.search = AsyncMock(return_value={'list': [{'name': '星空', 'path_word': 'sky'}]})
-    e3 = message('确认')
-    out = await bot.manga_router.search(e3, '星空', first='azusa')
-    assert '梓喵' in out, out
-    assert a._call_api.await_count == 1
-    c.client.search.assert_not_awaited()
-    a._call_api = AsyncMock(return_value={'items': []})
-    e4 = message('确认')
-    out = await bot.manga_router.search(e4, '星空', first='azusa')
-    assert '拷贝' in out and a._call_api.await_count == 1, out
+    out = await bot.manga_router.search(e, '星空', resume_reader=True)
+    assert '拷贝' in out and '继续' in out, out
+    a._call_api.assert_not_awaited()
+    assert c.client.search.await_count == 1
+    out = await bot.smart_manga(e, '星空', 'volume')
+    assert '梓喵' in out and a._call_api.await_count == 1, out
     assert c.client.search.await_count == 1
     print('Hybrid manga integration OK')
 

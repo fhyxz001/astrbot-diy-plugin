@@ -147,6 +147,9 @@ HELP_TEXT = """ChatGPT2API 生图与改图
     "0.3.0",
 )
 class ChatGpt2ApiImagePlugin(Star):
+    # Optional host guard; standalone calls are always current.
+    interaction_current = staticmethod(lambda: True)
+
     def __init__(
         self, context: Context, config: AstrBotConfig | None = None
     ) -> None:
@@ -407,6 +410,8 @@ class ChatGpt2ApiImagePlugin(Star):
 
                 if is_use_last_image(event.message_str):
                     last_bytes = await self._load_last_generated(key)
+                    if not self.interaction_current():
+                        return
                     event.should_call_llm(False)
                     event.stop_event()
                     if not last_bytes:
@@ -428,7 +433,7 @@ class ChatGpt2ApiImagePlugin(Star):
                     return
 
                 images = await self._collect_images(event)
-                if not images:
+                if not self.interaction_current() or not images:
                     return
 
                 self._pending_edits.pop(key, None)
@@ -742,6 +747,8 @@ class ChatGpt2ApiImagePlugin(Star):
         inline: InlineOptions | None = None,
     ) -> None:
         now = time.monotonic()
+        if not self.interaction_current():
+            return
         if len(self._pending_edits) > 128:
             self._pending_edits = {
                 key: item
@@ -756,6 +763,8 @@ class ChatGpt2ApiImagePlugin(Star):
 
     def _remember_last_generated(self, key: str, path: Path, ttl: int) -> None:
         now = time.monotonic()
+        if not self.interaction_current():
+            return
         if len(self._last_generated) > 256:
             self._last_generated = {
                 k: v for k, v in self._last_generated.items() if v.expires_at > now

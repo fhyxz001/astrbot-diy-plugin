@@ -178,6 +178,9 @@ class _ProgressReporter:
 
 @register(PLUGIN_NAME, "DIY", "拷贝漫画搜索与章节下载", "0.2.0")
 class CopyMangaPlugin(Star):
+    # Optional host guard; standalone calls are always current.
+    interaction_current = staticmethod(lambda: True)
+
     def __init__(
         self, context: Context, config: AstrBotConfig | None = None
     ) -> None:
@@ -436,9 +439,19 @@ class CopyMangaPlugin(Star):
 
     def present_search(self, event, keyword: str, page: int, data: dict) -> str:
         """Render and cache a successful search without repeating the request."""
+        if not self.interaction_current():
+            return ''
+        text, search = self.prepare_search(keyword, page, data)
+        if search:
+            self._search_cache[self._session_key(event)] = search
+        return text
+
+    @staticmethod
+    def prepare_search(keyword: str, page: int, data: dict) -> tuple[str, CachedSearch | None]:
+        """Prepare the numbered page without changing the active selection."""
         results = normalize_search_results(data, limit=SEARCH_DISPLAY_LIMIT)
         if not results:
-            return ''
+            return '', None
 
         try:
             total = int(data.get("total") or 0)
@@ -456,7 +469,7 @@ class CopyMangaPlugin(Star):
         lines.append("💡 快捷回复：详情1 / 目录1 / 下载1" + (" / 下一页" if page < total_pages else ""))
 
         now = time.monotonic()
-        self._search_cache[self._session_key(event)] = CachedSearch(
+        search = CachedSearch(
             query=keyword,
             page=page,
             total=total,
@@ -464,7 +477,7 @@ class CopyMangaPlugin(Star):
             updated_at=now,
             results=results,
         )
-        return "\n".join(lines)
+        return "\n".join(lines), search
 
     @cp.command("详情")
     async def detail(self, event: AstrMessageEvent):
@@ -583,6 +596,8 @@ class CopyMangaPlugin(Star):
             return
 
         now = time.monotonic()
+        if not self.interaction_current():
+            return
         self._catalog_cache[key] = CachedCatalog(
             target=comic.path_word,
             path_word=comic.path_word,
@@ -658,8 +673,18 @@ class CopyMangaPlugin(Star):
             yield event.plain_result("当前会话已有下载任务，请先等待完成或发送 /cp 取消。")
             return
 
+        # Resolve a displayed number before giving control back to the user:
+        # a new search may replace the page before the worker first runs.
+        selected_path = None
+        if target.isdigit():
+            try:
+                selected_path, _ = await self._resolve_target(key, target)
+            except CopyMangaError as exc:
+                yield event.plain_result(str(exc))
+                return
         task = asyncio.create_task(
-            self._run_download(umo, key, target, selector, group_override=group_override)
+            self._run_download(umo, key, target, selector, group_override=group_override,
+                               selected_path=selected_path)
         )
         self._tasks[key] = task
 
@@ -702,6 +727,8 @@ class CopyMangaPlugin(Star):
             event.stop_event()
             event.should_call_llm(False)
             await self._sync_settings()
+            if not self.interaction_current():
+                return
             delta = 1 if low in _NEXT_PAGE_WORDS else -1
             # 哪个上下文更近就翻哪个的页
             if catalog_ctx is not None and (
@@ -722,6 +749,11 @@ class CopyMangaPlugin(Star):
             event.stop_event()
             event.should_call_llm(False)
             await self._sync_settings()
+            if not self.interaction_current():
+                return
+            if self._search_cache.get(key) is not search_ctx:
+                yield event.plain_result("搜索结果已变化，请核对最新编号。")
+                return
             action_word, idx_str = m.group(1), m.group(2)
             if action_word == "详情":
                 async for msg in self._do_detail(event, idx_str):
@@ -741,11 +773,15 @@ class CopyMangaPlugin(Star):
         selector: str,
         *,
         group_override: str = "",
+        selected_path: str | None = None,
     ) -> None:
         progress: TaskProgress | None = None
         cancelled = False
         try:
-            path_word, chapter_uuid = await self._resolve_target(key, target)
+            if selected_path is not None:
+                path_word, chapter_uuid = selected_path, None
+            else:
+                path_word, chapter_uuid = await self._resolve_target(key, target)
             path_word, comic_data = await self._load_comic(path_word, target)
             comic = normalize_comic(comic_data, path_word)
 

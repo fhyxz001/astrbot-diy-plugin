@@ -21,7 +21,7 @@ PAIRED_QUOTE_RE = re.compile(
     r'“([^“”\n]{1,100})”|"([^"\n]{1,100})"|\'([^\'\n]{1,100})\''
 )
 NL_TAIL_RE = re.compile(
-    r"(?:本地漫画|漫画库|漫画列表)(?:里|中)?(?:有没有|有|包含|搜索|搜|找|查一下|查)?\s*(.+)"
+    r"(?:本地漫画库|本地漫画|漫画库|漫画列表)(?:里|中)?(?:有没有|有|包含|搜索|搜|找|查一下|查)?\s*(.+)"
 )
 
 _GENERIC_NL_WORDS = frozenset(
@@ -42,6 +42,8 @@ class ViewContext:
     keyword: str
     page: int
     updated_at: float = field(default_factory=time.time)
+    titles: tuple[str, ...] = ()
+    first: int = 1
 
 
 @dataclass
@@ -69,6 +71,26 @@ def human_size(num_bytes: object) -> str:
             return f"{size:.2f} {unit}"
         size /= 1024
     return f"{size:.2f} TB"
+
+
+def folder_page(matches: list[dict], keyword: str, page: int, per_page: int) -> tuple[str, ViewContext]:
+    """Build the same numbered snapshot for standalone and linked searches."""
+    total_pages = max(1, math.ceil(len(matches) / per_page))
+    page = max(1, min(total_pages, page))
+    start = (page - 1) * per_page
+    items = matches[start : start + per_page]
+    titles = tuple(str(f.get("name") or "") for f in items)
+    view = ViewContext("search" if keyword else "list", keyword, page, titles=titles, first=start + 1)
+    if keyword:
+        header = f"🔍 搜索「{keyword}」，共 {len(matches)} 个结果（第 {page}/{total_pages} 页）："
+    else:
+        header = f"📚 本地漫画库全部列表（第 {page}/{total_pages} 页，共 {len(matches)} 项）："
+    lines = [header]
+    for i, folder in enumerate(items, start + 1):
+        lines.append(f"{i}. {folder.get('name')}（{human_size(folder.get('size_bytes'))}）")
+    if total_pages > 1:
+        lines.append("💡 回复「下一页」或「上一页」可翻页")
+    return "\n".join(lines), view
 
 
 def normalize_base_url(raw: object) -> str:
@@ -176,6 +198,9 @@ HELP_TEXT = """📚 漫库速查（仅私聊可用）
 
 @register("astrbot_plugin_mangalib", "hexb", "漫库速查：私聊查询本地漫画库（禁止群聊）", "1.1.0")
 class MangaPlugin(Star):
+    # Optional host guard; standalone calls are always current.
+    interaction_current = staticmethod(lambda: True)
+
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
         self.config = config if config is not None else {}
@@ -293,13 +318,15 @@ class MangaPlugin(Star):
             self._cache = FolderCache(baseurl=baseurl, data=data, fetched_at=now)
         return data
 
-    def _remember_view(self, umo: str, mode: str, keyword: str, page: int) -> None:
+    def _remember_view(self, umo: str, view: ViewContext) -> None:
         now = time.time()
+        if not self.interaction_current():
+            return
         if len(self._views) > 256:
             self._views = {
                 k: v for k, v in self._views.items() if now - v.updated_at <= VIEW_CONTEXT_TTL
             }
-        self._views[umo] = ViewContext(mode=mode, keyword=keyword, page=page, updated_at=now)
+        self._views[umo] = view
 
     async def _build_response_text(
         self,
@@ -318,18 +345,9 @@ class MangaPlugin(Star):
             matched = search_folders(folders, keyword)
             if not matched:
                 return f"没有找到与「{keyword}」匹配的漫画"
-            total_pages = max(1, math.ceil(len(matched) / per_page))
-            safe_page = max(1, min(total_pages, page))
-            start = (safe_page - 1) * per_page
-            page_items = matched[start : start + per_page]
-            self._remember_view(umo, "search", keyword, safe_page)
-
-            lines = [f"🔍 搜索「{keyword}」，共 {len(matched)} 个结果（第 {safe_page}/{total_pages} 页）："]
-            for i, f in enumerate(page_items, start + 1):
-                lines.append(f"{i}. {f.get('name')}（{human_size(f.get('size_bytes'))}）")
-            if total_pages > 1:
-                lines.append("💡 回复「下一页」或「上一页」可翻页")
-            return "\n".join(lines)
+            text, view = folder_page(matched, keyword, page, per_page)
+            self._remember_view(umo, view)
+            return text
 
         sorted_all = sorted(
             (f for f in folders if isinstance(f, dict)),
@@ -340,20 +358,9 @@ class MangaPlugin(Star):
         if mode == "list":
             if not sorted_all:
                 return "📚 本地漫画库暂无数据"
-            total_pages = max(1, math.ceil(len(sorted_all) / per_page))
-            safe_page = max(1, min(total_pages, page))
-            start = (safe_page - 1) * per_page
-            page_items = sorted_all[start : start + per_page]
-            self._remember_view(umo, "list", "", safe_page)
-
-            lines = [
-                f"📚 本地漫画库全部列表（第 {safe_page}/{total_pages} 页，共 {len(sorted_all)} 项）："
-            ]
-            for i, f in enumerate(page_items, start + 1):
-                lines.append(f"{i}. {f.get('name')}（{human_size(f.get('size_bytes'))}）")
-            if total_pages > 1:
-                lines.append("💡 回复「下一页」或「上一页」可翻页")
-            return "\n".join(lines)
+            text, view = folder_page(sorted_all, "", page, per_page)
+            self._remember_view(umo, view)
+            return text
 
         # 概览模式
         top = sorted_all[:10]

@@ -1460,6 +1460,9 @@ class TagResolver:
           "直接调用虾萌 ShareMoe 接口搜 Pixiv 图，结果发回聊天框",
           PLUGIN_VERSION)
 class ShareMoeSearchPlugin(Star):
+    # Optional host guard; standalone calls are always current.
+    interaction_current = staticmethod(lambda: True)
+
     def __init__(self, context: Context, config: AstrBotConfig | None = None,
                  *, data_dir: Path | None = None):
         super().__init__(context, config)
@@ -2065,7 +2068,7 @@ class ShareMoeSearchPlugin(Star):
 
     # ---------------------------------------------------------------- 发送
     async def _send_text(self, session: str, text: str) -> bool:
-        if not session:
+        if not session or not self.interaction_current():
             return False
         chain = MessageChain()
         chain.chain = [Plain(text)] if Plain else []
@@ -2081,6 +2084,8 @@ class ShareMoeSearchPlugin(Star):
         if not session or CompImage is None:
             return False
         for attempt in range(retries + 1):
+            if not self.interaction_current():
+                return False
             try:
                 image = CompImage.fromFileSystem(str(path))
             except Exception:

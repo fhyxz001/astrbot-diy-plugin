@@ -50,7 +50,7 @@ class ImageBridge:
 
     def begin(self, event):
         session = self._session(event)
-        if not session:
+        if not session or not self.bot.contexts.is_current():
             return None
         # Only the latest request may populate its manifest, even if an older one finishes later.
         batch = (session, object())
@@ -75,7 +75,9 @@ class ImageBridge:
             self._drop(key)
 
     def sent(self, batch, number, data, url):
-        if not self.enabled() or self.bot.contexts.get(batch[0], 'image_search') is not batch:
+        if not self.enabled() or not self.bot.contexts.is_current():
+            return
+        if self.bot.contexts.get(batch[0], 'image_search') is not batch:
             return
         if not data or len(data) > MAX_BYTES or not 1 <= number <= MAX_IMAGES:
             return
@@ -91,7 +93,7 @@ class ImageBridge:
 
     def generated(self, event, path, url, ttl):
         session = self._session(event)
-        if session:
+        if session and self.bot.contexts.is_current():
             self.bot.contexts.put(session, 'image_last', ImageRef(Path(path), url), ttl=ttl)
 
     def previous(self, event):
@@ -109,11 +111,16 @@ class ImageBridge:
         if not gpt:
             yield event.plain_result('ChatGPT2API 模块未启用或未启动。')
             return
-        self.bot._focus(event, 'gpt')
-        settings = await gpt._sync_settings()
+        session = self._session(event)
+        if not session or not self.bot.contexts.is_current():
+            return
+        revision = self.bot.contexts.running(session) or self.bot.contexts.begin(session)
+        self.bot._focus(event, 'gpt', revision=revision)
+        settings = await revision.run(gpt._sync_settings())
         if getattr(settings, 'show_progress_hint', False):
             settings = replace(settings, show_progress_hint=False)
-        async for result in gpt._handle_request(event, prompt, require_image=False, images=[], settings=settings):
+        results = gpt._handle_request(event, prompt, require_image=False, images=[], settings=settings)
+        async for result in revision.stream(results):
             yield result
 
     async def public_url(self, event, image, editor, base_url):
@@ -153,16 +160,18 @@ class ImageBridge:
         if not item or item[0] <= time.monotonic():
             yield event.plain_result('这个清单编号没有可用图片，请检查编号或重新搜图。')
             return
-        self.bot._focus(event, key)
+        revision = self.bot.contexts.begin(session)
+        self.bot._focus(event, key, revision=revision)
         editor._pending_edits.pop(editor._pending_key(event), None)
         kwargs = {'bridge_image': item[1]} if key == 'mengyu' else {'images': [item[1].source]}
         # The all-message handler stops propagation. Its first yielded result must
         # not be a progress hint: some adapters stop iterating after that result.
-        settings = await editor._sync_settings()
+        settings = await revision.run(editor._sync_settings())
         if getattr(settings, 'show_progress_hint', False):
             settings = replace(settings, show_progress_hint=False)
-        async for result in editor._handle_request(event, match[3].strip(), require_image=True,
-                                                   settings=settings, **kwargs):
+        results = editor._handle_request(event, match[3].strip(), require_image=True,
+                                         settings=settings, **kwargs)
+        async for result in revision.stream(results):
             yield result
 
     async def close(self):

@@ -32,6 +32,14 @@ def constant(tree, name):
     raise ValueError(name)
 
 
+# Only these LLM tools can create a numbered list, confirmation, draft or
+# editable image. Details, weather, prompt-only tools etc. stay observational.
+INTERACTIVE_TOOLS = {
+    ('azusa', 'lt_search'), ('azusa', 'lt_push_qb'), ('library', 'llm_query_manga'),
+    ('gpt', 'llm_generate_image'), ('mengyu', 'llm_generate_image'),
+}
+
+
 def wrapper(key, method, decorator, folder, tree):
     """Use real class methods so AstrBot sees original argument types and tool docs."""
     name = method.name
@@ -66,8 +74,14 @@ def wrapper(key, method, decorator, folder, tree):
         if (self.contexts.get(self._session(event), 'focus') and
                 not (event.get_message_str() or '').strip().lstrip('/!！').startswith('关注作者')):
             return'''
-    if not is_tool and decorator.startswith(('filter.command(', 'cp.command(', 'filter.regex(')) and key in {'library', 'copy', 'suread', 'azusa', 'gpt', 'mengyu', 'pan', 'nga', 'sharemoe'}:
-        guard += f'\n        self._focus(event, {key!r})'
+    interactive = (key, name) in INTERACTIVE_TOOLS if is_tool else (
+        key in {'azusa', 'library', 'suread', 'gpt', 'mengyu'}
+        or (key == 'copy' and name in {'search', 'catalog', 'detail', 'download'})
+        or (key == 'pan' and name != 'on_status')
+        or (key == 'sharemoe' and name == 'search'))
+    if interactive:
+        helper = '_interact' if generator else '_tool_result'
+        call = f'self.{helper}(event, {key!r}, {call})'
     body = (f'async for result in {call}:\n            yield result' if generator
             else f'return await {call}')
     return f'''
@@ -116,13 +130,21 @@ def build(dist):
     modules, schema, handlers = {}, {}, []
     schema['linkage'] = {'type': 'object', 'description': '智能联动', 'items': {
         'enabled': {'type': 'bool', 'default': False, 'description': '私聊自动多源搜漫画',
-                    'hint': '打开后，私聊发「搜漫画 书名」会自动依次找梓喵、拷贝或网盘。'},
+                    'hint': '私聊发「搜漫画 书名」，可按编号试读，或在阅读与搜索之间切换。'},
+        'search_mode': {'type': 'string', 'default': '快速', 'options': ['快速', '综合', '智能'],
+                        'description': '默认漫画搜索策略',
+                        'hint': '快速：首个命中即返回。综合：并行查询并按来源分组。智能：按书名后的「最新话」「单行本」等选择优先源。可用「搜漫画 综合 书名」临时切换。'},
+        'natural_mode': {'type': 'string', 'default': '智能', 'options': ['严格', '智能', '宽松'],
+                         'description': '漫画搜索与试读的自然语言识别模式',
+                         'hint': '严格：需明确提到漫画。智能：也识别书名号和当前漫画上下文。宽松：兼容「帮我搜 书名」「我要看 书名」。不影响显式指令。'},
         'local_check': {'type': 'bool', 'default': True, 'description': '搜漫画前先看本地有没有',
                         'hint': '先检查本地漫画库里是否已有同名漫画，避免重复下载。'},
+        'local_first': {'type': 'bool', 'default': False, 'description': '本地命中时暂停外部搜索',
+                        'hint': '需开启本地查重。快速或智能搜索命中相似目录后，回复「继续搜索」才访问外部来源。综合搜索仍查询所有已启用来源。'},
         'copy_first': {'type': 'bool', 'default': False, 'description': '优先搜拷贝漫画',
                        'hint': '打开先搜拷贝（看连载更快）；关闭先搜梓喵（找单行本更全）。'},
-        'pan_fallback': {'type': 'bool', 'default': False, 'description': '前两个没找到时改搜网盘',
-                         'hint': '梓喵和拷贝都没结果时，自动用盘搜继续找。'},
+        'pan_fallback': {'type': 'bool', 'default': False, 'description': '允许漫画搜索使用盘搜',
+                         'hint': '快速与智能搜索最后才查盘搜；综合搜索与其他来源同时查询。'},
         'pan_transfer': {'type': 'bool', 'default': False, 'description': '允许把盘搜结果存进 115',
                          'hint': '仅私聊管理员有效：回复「转存1」就能保存（需同时开启上面那项）。'},
         'refresh_library': {'type': 'bool', 'default': False, 'description': '拷贝下载完后刷新本地书架',
@@ -191,7 +213,7 @@ def build(dist):
         if asset.is_file() and asset.suffix in {'.html', '.css', '.js', '.svg', '.png', '.webp', '.woff2', '.txt'}:
             files[asset.relative_to(HERE).as_posix()] = asset.read_bytes()
     for name in ('metadata.yaml', 'requirements.txt', 'README.md', 'settings_view.py', 'linkage.py',
-                 'contexts.py', 'images.py', 'forum_bridge.py', 'library_bridge.py'):
+                 'contexts.py', 'manga_tasks.py', 'diagnostics.py', 'images.py', 'forum_bridge.py', 'library_bridge.py'):
         files[name] = (HERE / name).read_text('utf-8')
     for path, source in files.items():
         if path.endswith('.py'):

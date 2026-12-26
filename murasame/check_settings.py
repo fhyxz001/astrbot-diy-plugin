@@ -35,12 +35,15 @@ async def check(folder):
     await config.save_config_async({})
     view = SettingsView(config)
     snap = view.snapshot()
-    assert snap['version'] == '1.4.8'
-    switches = ('refresh_library','forum_expand','image_bridge','publish_image','pan_transfer')
+    assert snap['version'] == '1.6.0'
+    assert snap['values']['linkage']['search_mode'] == '快速'
+    assert snap['values']['linkage']['natural_mode'] == '智能'
+    switches = ('refresh_library','forum_expand','image_bridge','publish_image','pan_transfer','local_first')
     assert all(snap['values']['linkage'][key] is False for key in switches)
     assert marker not in json.dumps(snap)
     rev = snap['revision']
-    for bad in [{'nga': {'hot_count': 0}}, {'nga': {'hot_count': True}}, {'weather': {'missing': 1}},
+    for bad in [{'linkage': {'natural_mode': 'invalid'}}, {'linkage': {'search_mode': 'invalid'}},
+                {'nga': {'hot_count': 0}}, {'nga': {'hot_count': True}}, {'weather': {'missing': 1}},
                 {'unknown': {'enabled': True}}, {'rank': {'default_type': 'unknown'}},
                 {'nga': {'cookie': None}}, {'watch': {'watch_items': [{'__template_key': 'unknown'}]}}]:
         result = await view.apply({'revision': rev, 'patch': bad})

@@ -105,6 +105,9 @@ class Followup:
 class RankPosterPlugin(Star):
     """排行榜海报：查询日/周/月/总榜海报上传图床，按序号提交下载并追踪进度。"""
 
+    # Optional host guard; standalone calls are always current.
+    interaction_current = staticmethod(lambda: True)
+
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context, config)
         self.config = config if config is not None else {}
@@ -430,6 +433,8 @@ class RankPosterPlugin(Star):
             label=snapshot.label or TYPE_LABELS.get(type_key, type_key),
             items=dict(sorted(page_items.items())),
         )
+        if not self.interaction_current():
+            return
         self._states[self._state_key(event)] = state
         self._prune_states(settings)
 

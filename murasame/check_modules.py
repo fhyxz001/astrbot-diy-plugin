@@ -196,16 +196,17 @@ async def check_suread(bot):
     assert sure.config['preview_pages'] == 10
     event = Event('/漫画阅读 帮助')
     event.is_private_chat = lambda: True
+    previous = bot.contexts.get(bot._session(event), 'focus')
     out = [r async for r in bot.suread_read_manga(event)]
     assert out and '用法' in out[0] and event.stopped, out
-    assert bot.contexts.get(bot._session(event), 'focus') == 'suread'
+    assert bot.contexts.get(bot._session(event), 'focus') == previous  # help has no follow-up
     follow = Event('继续')
     follow.is_private_chat = lambda: True
     bot._focus(follow, 'suread')
     with patch.object(sure.reader, 'handle', AsyncMock(return_value='继续阅读测试')):
         routed = [r async for r in bot.route_message(follow)]
     assert routed == ['继续阅读测试'] and follow.stopped, routed
-    want = Event('我要看 测试')
+    want = Event('我要看《测试》')
     want.is_private_chat = lambda: True
     with patch.object(sure.reader, 'handle', AsyncMock(return_value='自然触发阅读')):
         routed = [r async for r in bot.route_message(want)]
@@ -217,6 +218,7 @@ async def check_suread(bot):
         routed = [r async for r in bot.route_message(plain)]
     assert not routed and not plain.stopped, routed
     handle.assert_not_awaited()
+    bot.settings['linkage'].update(enabled=True, copy_first=True)
     confirm = Event('要')
     confirm.is_private_chat = lambda: True
     bot._focus(confirm, 'suread')
@@ -227,7 +229,7 @@ async def check_suread(bot):
     assert routed == ['搜索下载结果'] and confirm.stopped, routed
     assert search.await_count == 1
     args, kwargs = search.call_args
-    assert args[0] is confirm and args[1] == '测试漫画' and kwargs.get('first') == 'azusa'
+    assert args[0] is confirm and args[1] == '测试漫画' and kwargs == {'resume_reader': True}
     clear.assert_called_once()
     negative = Event('不用')
     negative.is_private_chat = lambda: True
