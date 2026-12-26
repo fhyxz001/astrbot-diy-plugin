@@ -19,6 +19,7 @@ from .notifications import NotificationService
 from .updates import MangaUpdates
 from .briefing import DailyBriefing
 from .images import ImageBridge
+from .prompt_studio import PromptStudio
 from .rangpic import RangPic
 from .forum_bridge import ForumBridge
 from .library_bridge import LibraryBridge
@@ -27,7 +28,7 @@ MODULES = __MODULES__
 COMMANDS = frozenset(__COMMANDS__)
 FOLLOWUPS = {'library': 'handle_private_chat', 'copy': 'handle_private_followup',
              'azusa': 'handle_private_followup', 'rank': 'on_message'}
-EDITORS = ('gpt', 'mengyu')
+EDITORS = ('gpt',)
 BOOK_LISTS = ('azusa', 'copy', 'library')
 MODES = {'综合': 'all', '快速': 'quick', '智能': 'smart'}
 SEARCH_COMMAND = re.compile(r'^[/!！]?(综合|快速|智能)?(?:搜漫画|搜索漫画|找漫画)(?:[：:\s]+(.*))?$')
@@ -56,6 +57,7 @@ class Murasame(Star):
         self.updates = MangaUpdates(self)
         self.briefing = DailyBriefing(self)
         self.images = ImageBridge(self)
+        self.prompt_studio = PromptStudio(self)
         self.rangpic = RangPic(self)
         self.forum_bridge = ForumBridge(self)
         self.library_bridge = LibraryBridge(self)
@@ -130,18 +132,6 @@ class Murasame(Star):
         await self.images.close()
         self.contexts.clear()
 
-    async def publish_image(self, event, data: bytes) -> str:
-        """Optional private-admin fallback when the editor requires a public link."""
-        try:
-            opts = self.settings.get('linkage') or {}
-            if not (self.images.enabled() and opts.get('publish_image') and data
-                    and event.is_private_chat() and event.is_admin() and self.contexts.is_current()):
-                return ''
-            return await self.rangpic.relay(event, data)
-        except Exception as exc:
-            logger.warning('丛雨改图中转失败：%s', type(exc).__name__)
-            return ''
-
     @staticmethod
     def _session(event):
         return event.unified_msg_origin, str(event.get_sender_id())
@@ -170,7 +160,7 @@ class Murasame(Star):
         if key in EDITORS:
             session = target._pending_key(event)
             return tuple(getattr(target, name, {}).get(session) for name in
-                         ('_pending_edits', '_guides', '_previews', '_last_failed', '_last_generated'))
+                         ('_pending_edits', '_last_generated'))
         if key == 'rank':
             return (target._states.get(target._state_key(event)),)
         if key == 'sharemoe':
@@ -203,8 +193,6 @@ class Murasame(Star):
 
     async def _interact(self, event, key, results, *, follow=False, passive=False):
         session = self._session(event)
-        # A handler also sees unrelated chat. Merely inspecting it must not
-        # invalidate a real request (including a running image generation).
         revision = self.contexts.get(session, 'revision') if passive else None
         if revision is None:
             revision = self._begin(event, key)
@@ -229,7 +217,6 @@ class Murasame(Star):
             elif not committed:
                 committed = self._commit(event, key, revision, before)
             yield result
-        # Some drawing engines send the final image directly instead of yielding.
         if not follow and not committed and revision.current():
             self._commit(event, key, revision, before)
 
@@ -254,16 +241,6 @@ class Murasame(Star):
             target = self.active.get(editor)
             if target and editor != key:
                 target._pending_edits.pop(target._pending_key(event), None)
-                clear_guide = getattr(target, 'clear_guide', None)
-                if clear_guide:
-                    clear_guide(event)
-
-    def _clear_guides(self, event):
-        for editor in EDITORS:
-            target = self.active.get(editor)
-            clear_guide = getattr(target, 'clear_guide', None) if target else None
-            if clear_guide:
-                clear_guide(event)
 
     def _linkage_diagnostics(self, event=None):
         return diagnostics(self, event)
@@ -301,6 +278,25 @@ class Murasame(Star):
         """私聊查看或订阅丛雨每日综合简报。"""
         event.stop_event()
         yield event.plain_result(await self.briefing.reply(event, event.get_message_str().strip()))
+
+    @filter.command('生成提示词', alias={'提示词', 'prompt'})
+    async def generate_prompt(self, event: AstrMessageEvent):
+        """生成或优化绘图提示词，默认英文自然语言，完成后可回复「GPT画」直接出图。"""
+        event.stop_event()
+        text = event.get_message_str().strip()
+        parts = text.split(None, 1)
+        raw = parts[1] if len(parts) > 1 else ''
+        yield event.plain_result(await self.prompt_studio.generate(event, raw))
+
+    @filter.llm_tool('murasame_generate_prompt')
+    async def tool_generate_prompt(self, event: AstrMessageEvent, description: str, style: str = ''):
+        """把自然语言画面描述转换为可直接用于 GPT 绘图的提示词（不自动出图）。
+
+        Args:
+            description(string): 画面描述或需求。
+            style(string): 可选风格，如 english_natural / danbooru / illustration / pixel / pencil / natural_zh / moss。
+        """
+        return await self.prompt_studio.generate(event, description, strategy=style)
 
     @filter.llm_tool('murasame_search_manga')
     async def smart_manga(self, event: AstrMessageEvent, keyword: str, preference: str = 'auto'):
@@ -374,7 +370,9 @@ class Murasame(Star):
         if self.images.previous(event):
             add('绘图', '创作历史 · /微调 要求')
         if self.images.enabled() and self.contexts.get(session, 'image_retry'):
-            add('绘图接力', '重试绘图 / 取消接力')
+            add('绘图重试', '重试绘图 / 取消接力')
+        if self.prompt_studio.draft(event):
+            add('提示词', '提示词草稿 · 回复 GPT画 出图')
         if self.images.has_saved(session):
             add('搜图素材', '素材库 · 改图素材1 要求')
         if self.downloads.enabled() and event.is_private_chat():
@@ -471,13 +469,10 @@ class Murasame(Star):
         """Explicit commands and links have their own handlers. Never try a stale second task."""
         text = (event.get_message_str() or '').strip()
         word = command_word(text)
-        if self.images.enabled() and text.strip('。.!！?？') in ('两个都画', '双引擎对比'):
-            editor = self.active.get('mengyu')
-            guide = editor._guides.get(editor._pending_key(event)) if editor else None
-            if not guide or guide.stage != 'prompt_optimize' or guide.expires_at <= time.monotonic():
-                event.stop_event()
-                yield event.plain_result('请先发「梦羽」→「提示词」并描述画面，优化完成后再回复「两个都画」。')
-                return
+        if self.prompt_studio.matches_draw(text):
+            async for result in self.prompt_studio.handle_draw(event):
+                yield result
+            return
         if self.images.matches(text):
             async for result in self.images.handle(event, text):
                 yield result
@@ -516,25 +511,21 @@ class Murasame(Star):
         owner = self.contexts.get(session, 'focus')
         weather = self.active.get('weather')
         if word == '天气' and weather:
-            self._clear_guides(event)
             async for result in weather.on_bare_private_command(event):
                 yield result
             return
         if 'nga' in self.active:
             from .modules.nga.nga import extract_tid
             if extract_tid(text):
-                self._clear_guides(event)
                 return
         if 'pan' in self.active:
             from .modules.pan.main import NATURAL_SEARCH_RE, OFFLINE_LINK_RE
             if OFFLINE_LINK_RE.match(text) or NATURAL_SEARCH_RE.match(text):
-                self._clear_guides(event)
-                return  # handled by its registered regex, not the drawing wizard
+                return  # handled by its registered regex
         if private and not explicit and word not in COMMANDS:
             match = WEATHER.fullmatch(text)
             if match:
                 if weather:
-                    self._clear_guides(event)
                     weather._mark_handled(event)
                     settings = await weather._sync_settings()
                     async for result in weather._handle_weather_query(event, match[1], settings):
@@ -545,7 +536,6 @@ class Murasame(Star):
                 if MANGA_TRIGGER_RE.search(text):
                     library = self.active['library']
                     if library._cfg_bool('enable_regex_trigger', True):
-                        self._clear_guides(event)
                         async for result in self._interact(event, 'library', library.handle_private_chat(event)):
                             yield result
                     return
@@ -557,7 +547,6 @@ class Murasame(Star):
                 title, mode = self.manga_router.natural(text, owner), 'auto'
             switch = text in SWITCH and self.manga_router.current(event) is not None
             if title or switch:
-                self._clear_guides(event)
                 event.stop_event()
                 reply = await self.manga_router.search(event, title or '', mode, switch=switch)
                 yield event.plain_result(reply)
@@ -565,39 +554,11 @@ class Murasame(Star):
         if can_read:
             title = self.manga_router.natural(text, owner, reading=True)
             if title:
-                self._clear_guides(event)
                 async for result in self._read(event, '我要看 ' + title):
                     yield result
                 return
-        if (text.strip(' \t\r\n\u3000。.!！?？') == '梦羽'
-                and not text.startswith(('/', '!', '！'))
-                and self.active.get('mengyu') is not None):
-            event.stop_event()
-            async for result in self._interact(event, 'mengyu', self.active['mengyu'].start_guide(event)):
-                yield result
+        if word in COMMANDS:
             return
-        editor_waiting = (
-            word == 'my'
-            and not text.startswith(('/', '!', '！'))
-            and any(
-                (t := self.active.get(k)) is not None
-                and (
-                    getattr(t, 'has_pending_guide', lambda e: False)(event)
-                    or t._pending_key(event) in t._pending_edits
-                )
-                for k in EDITORS
-            )
-        )
-        if word in COMMANDS and not editor_waiting:
-            return
-        # An active 梦羽 creation wizard owns the following plain replies.
-        for key in EDITORS:
-            target = self.active.get(key)
-            has_guide = getattr(target, 'has_pending_guide', None) if target else None
-            if has_guide and has_guide(event):
-                async for result in self._interact(event, key, target.handle_pending_edit_image(event)):
-                    yield result
-                return
         rank = self.active.get('rank')
         if can_read and text:
             reader = suread.reader

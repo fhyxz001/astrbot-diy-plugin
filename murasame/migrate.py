@@ -9,7 +9,7 @@ from pathlib import Path
 PLUGIN = 'astrbot_plugin_murasame'
 OLD = {
     'nga': 'nga_preview', 'forum': 'forum_poster', 'gpt': 'chatgpt2api_image',
-    'mengyu': 'mengyu_ai', 'sharemoe': 'sharemoe_search', 'library': 'mangalib',
+    'sharemoe': 'sharemoe_search', 'library': 'mangalib',
     'copy': 'copymanga', 'azusa': 'azusa_plugin', 'pan': 'pansou115',
     'gofile': 'gofile', 'rank': 'rank_poster', 'watch': 'folder_watcher',
     'weather': 'qweather',

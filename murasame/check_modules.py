@@ -55,7 +55,7 @@ async def check_routes(bot):
     disabled.failed.add('rank')
     event = Event('/日榜')
     assert '启动失败' in [x async for x in disabled.route_message(event)][0] and event.stopped
-    for command in ['/st 设计日榜海报', '/搜图 月榜', '/cp 搜索 周榜', '/梦羽改图 海报', '/rankcheck', '/other 日榜', '/']:
+    for command in ['/st 设计日榜海报', '/搜图 月榜', '/cp 搜索 周榜', '/生成提示词 海报', '/rankcheck', '/other 日榜', '/']:
         assert not await dispatch(command), command
     assert await dispatch('/日榜') == ['day']
     assert not await dispatch('下一页', 'other')
@@ -69,55 +69,9 @@ async def check_routes(bot):
         assert await dispatch('下载1') == [key]
     assert await dispatch('/周榜') == ['week']
     assert '已结束' in (await dispatch('取消'))[0]
-    for key in ('gpt','mengyu'):
-        target = bot.active[key]
-        target._pending_edits[target._pending_key(Event(''))] = object()
-    bot._focus(Event(''), 'mengyu')
-    assert not bot.active['gpt']._pending_edits and bot.active['mengyu']._pending_edits
-    mengyu = bot.active['mengyu']
-    reset = Event('')
-    guide_key = mengyu._pending_key(reset)
-    mengyu._guides[guide_key] = object()
-    bot._focus(reset, 'mengyu')
-    assert guide_key in mengyu._guides
-    bot._focus(reset, 'gpt')
-    assert guide_key not in mengyu._guides
-
-    async def guide_reply(event):
-        event.stop_event()
-        yield 'guide-reply'
-
-    guide_event = Event('1')
-    with patch.object(mengyu, 'has_pending_guide', return_value=True), \
-            patch.object(mengyu, 'handle_pending_edit_image', guide_reply):
-        assert [r async for r in bot.route_message(guide_event)] == ['guide-reply']
-        assert guide_event.stopped
-
-    async def guide_start(event):
-        yield 'guide-start'
-
-    bare = Event('梦羽')
-    with patch.object(mengyu, 'start_guide', guide_start):
-        assert [r async for r in bot.route_message(bare)] == ['guide-start']
-        assert bare.stopped
-
-    my_prompt = Event('my favorite cat')
-    with patch.object(mengyu, 'has_pending_guide', return_value=True), \
-            patch.object(mengyu, 'handle_pending_edit_image', guide_reply):
-        assert [r async for r in bot.route_message(my_prompt)] == ['guide-reply']
-        assert my_prompt.stopped
-
-    # 梦羽向导等待期间，高确定性显式意图（搜漫画 / 阅读 / 天气）应清掉旧向导并放行到对应模块
-    escape_search = Event('搜漫画 葬送的芙莉莲')
-    escape_search.is_private_chat = lambda: True
-    with patch.dict(bot.settings['linkage'], {'enabled': True}), \
-            patch.object(mengyu, 'has_pending_guide', return_value=True), \
-            patch.object(mengyu, 'clear_guide') as cleared, \
-            patch.object(bot.manga_router, 'search', AsyncMock(return_value='漫画结果')) as search_mock:
-        assert [r async for r in bot.route_message(escape_search)] == ['漫画结果']
-        assert escape_search.stopped
-        cleared.assert_called_once_with(escape_search)
-        search_mock.assert_awaited_once()
+    bot.active['gpt']._pending_edits[bot.active['gpt']._pending_key(Event(''))] = object()
+    bot._focus(Event(''), 'gpt')
+    assert bot.active['gpt']._pending_edits
 
     status_out = [r async for r in bot.status(Event('/丛雨'))]
     assert status_out and '联动状态：' in status_out[0], status_out
@@ -179,19 +133,7 @@ async def check_contexts(bot):
         yield 'edited'
     with patch.object(bot.active['gpt'], '_handle_request', request):
         assert [r async for r in bot.route_message(Event('改图2 夜景'))] == ['edited']
-    source = bot.active['sharemoe']
-    with patch.object(source, '_settings') as settings, patch.object(RangPicClient, 'upload_bytes', return_value='https://example.org/a.png') as upload:
-        settings.return_value.allowed_user_ids = []
-        settings.return_value.rangpic_use_proxy = False
-        assert not await bot.publish_image(e, data)
-        bot.settings['linkage']['publish_image'] = True
-        e.is_admin = lambda: False
-        assert not await bot.publish_image(e, data)
-        upload.assert_not_called()
-        e.is_admin = lambda: True
-        assert await bot.publish_image(e, data) == 'https://example.org/a.png'
-        assert upload.call_count == 1 and upload.call_args.kwargs['expires_hours'] == 1
-    print('Packaged context isolation, numeric dispatch, bridge binding and opt-in uploads OK')
+    print('Packaged context isolation, numeric dispatch, and bridge binding OK')
 
 
 async def check_suread(bot):
@@ -267,7 +209,8 @@ async def run(root):
     bot = Murasame(MagicMock(), settings)
     try:
         await bot.initialize()
-        assert set(bot.active) == set(MODULES) and len(bot.active) == 14, bot.failed
+        assert set(bot.active) == set(MODULES) and len(bot.active) == 13, bot.failed
+        assert 'mengyu' not in MODULES
         for instance in bot.active.values():
             assert instance.context is bot.context and instance.logger
         await check_routes(bot)
@@ -276,7 +219,7 @@ async def run(root):
     finally:
         await bot.terminate()
     assert not bot.active
-    print('14 packaged modules: import, initialize and terminate OK')
+    print('13 packaged modules: import, initialize and terminate OK')
 
 
 if __name__ == '__main__':

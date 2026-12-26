@@ -27,7 +27,7 @@ for(const [x,y,w,r] of [[1,22,17,-24],[22,4,18,45],[28,16,12,25],[55,8,17,-40],[
 }
 const groups=[
  ['论坛资讯','forum',{nga:'NGA 帖子',forum:'论坛推送'}],
- ['绘图工坊','paint',{gpt:'ChatGPT2API',mengyu:'梦羽 AI'}],
+ ['绘图工坊','paint',{gpt:'ChatGPT2API',prompt:'提示词工坊'}],
  ['图片搜索','image',{sharemoe:'ShareMoe'}],
  ['智能联动','heart',{linkage:'功能联动开关',rangpic:'公共图床'}],
  ['漫画书架','book',{suread:'Suwayomi 阅读',library:'本地漫画库',copy:'拷贝漫画'}],
@@ -120,7 +120,7 @@ function render(key,keep=false){
  scroller.replaceChildren();for(const [id,s] of Object.entries(spec))if(id!=='enabled'||!moduleToggle)scroller.append(field(key,id,s,draft[key][id],v=>mark(key,id,v)));
  scroller.scrollTop=keep?top:0;$('#panel').setAttribute('aria-busy','false');summary();
 }
-function load(payload){data=payload;revision=data.revision;draft=structuredClone(data.values);changes.clear();invalid.clear();const modules=Object.keys(data.schema).filter(key=>key!=='linkage'&&key!=='migration'&&key!=='rangpic').length;$('#version').textContent='版本 '+data.version+'　·　'+modules+' 个模块';render(current,true)}
+function load(payload){data=payload;revision=data.revision;draft=structuredClone(data.values);changes.clear();invalid.clear();const modules=Object.keys(data.schema).filter(key=>!['linkage','migration','rangpic','prompt'].includes(key)).length;$('#version').textContent='版本 '+data.version+'　·　'+modules+' 个模块';render(current,true)}
 async function save(){
  if(!data||busy||invalid.size)return;
  if(!changes.size){notice('设置已是最新');return;}

@@ -15,7 +15,7 @@ LIST_RE = re.compile(r'^/?(查看最近推送|最近推送|我的帖子收藏|�
 IMAGE_ACTION_RE = re.compile(
     r'^/?(?:保存帖子[ \t]*(?P<save_idx>[0-9]{1,5})的图片'
     r'|提取帖子[ \t]*(?P<desc_idx>[0-9]{1,5})的图片描述'
-    r'|(?P<engine>梦羽)?使用帖子[ \t]*(?P<edit_idx>[0-9]{1,5})第[ \t]*(?P<img_idx>[0-9]{1,3})张图改图[ \t]+(?P<prompt>.+))$'
+    r'|使用帖子[ \t]*(?P<edit_idx>[0-9]{1,5})第[ \t]*(?P<img_idx>[0-9]{1,3})张图改图[ \t]+(?P<prompt>.+))$'
 )
 KIND = 'forum_nga'
 HISTORY_KIND = 'forum_nga_history'
@@ -320,8 +320,7 @@ class ForumBridge:
                 async for out in self.bot.images.handle(event, '提取第1张的画面描述'):
                     yield out
                 return
-            prefix = '梦羽改图' if img_match['engine'] else '改图'
-            async for out in self.bot.images.handle(event, f'{prefix}{img_match["img_idx"]} {img_match["prompt"]}'):
+            async for out in self.bot.images.handle(event, f'改图{img_match["img_idx"]} {img_match["prompt"]}'):
                 yield out
             return
 

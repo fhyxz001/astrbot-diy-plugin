@@ -77,31 +77,18 @@ def diagnostics(bot, event=None):
             return '' if getattr(client, 'configured', False) else name + '配置不完整'
 
         gpt = editor('gpt', 'GPT')
-        mengyu = editor('mengyu', '梦羽')
         share = active.get('sharemoe')
         settings = share._settings() if share else None
         search = ('未启用搜图' if not share else '' if settings.configured else '搜图未配置令牌')
+        prompt_ok = '' if bot.prompt_studio.enabled() else '未启用提示词工坊'
         check('搜图 → GPT 改图', search, gpt)
-        check('搜图 → 梦羽改图', search, mengyu)
-        check('GPT ↔ 梦羽微调', gpt, mengyu)
-        check('梦羽提示词 → GPT 生成', mengyu, gpt)
-        check('创作历史', (mengyu and gpt) and '至少配置一个绘图引擎')
-        check('双引擎对比与失败接力', mengyu, gpt)
+        check('提示词 → GPT 生成', prompt_ok, gpt)
+        check('GPT 创作历史', gpt)
         check('搜图素材库', search)
         if opts.get('vision_provider'):
             check('素材视觉理解', search, not callable(getattr(bot.context, 'llm_generate', None)) and '当前宿主不支持')
         else:
             notes.append('素材视觉理解：未指定视觉模型，不发送缩略图')
-        if opts.get('publish_image'):
-            if bot.rangpic.shared('mengyu'):
-                check('临时图床中转', mengyu, not bot.rangpic.configured() and '未配置公共 RangPic')
-            else:
-                from .modules.sharemoe.main import Settings
-                local_host = Settings.from_config(config('sharemoe'))
-                check('临时图床中转', mengyu, not share and '未启用搜图',
-                      not local_host.rangpic_configured and '未配置独立 RangPic')
-        else:
-            notes.append('临时图床中转：未开启（梦羽改图需公网链接）')
     if opts.get('forum_expand') or 'forum' in active:
         forum = active.get('forum')
         bound = getattr(getattr(forum, 'state', None), 'bound_umos', ())

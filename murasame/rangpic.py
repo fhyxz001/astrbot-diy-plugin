@@ -24,9 +24,6 @@ class RangPic:
         if mode != '自动':
             return mode == '公共'
         local = self.bot.settings.get(key) or {}
-        if key == 'mengyu':
-            # Preserve an existing ShareMoe relay unless explicitly overridden.
-            return 'sharemoe' not in self.bot.active or self.shared('sharemoe')
         if key == 'rank':
             from .modules.rank.core.config import PluginSettings
             defaults = PluginSettings()
@@ -111,29 +108,3 @@ class RangPic:
             return UploadResult(url=link, provider='rangpic')
         except Exception as exc:
             raise ImageHostError('公共 RangPic 上传失败，请检查配置或服务状态。') from exc
-
-    async def relay(self, event, data):
-        from PIL import Image
-        from .modules.sharemoe.main import RangPicClient
-        source = self.bot.active.get('sharemoe')
-        settings = source._settings() if source else None
-        if source and not source._allowed(settings, event):
-            return ''
-        if self.shared('mengyu'):
-            client = self.client()
-        elif source:
-            # Independent relay uses the *original* local profile, not a
-            # public profile that may have been selected for searches only.
-            if self.shared('sharemoe'):
-                from .modules.sharemoe.main import Settings
-                settings = Settings.from_config(source.config)
-            if not settings.rangpic_configured:
-                return ''
-            client = RangPicClient(settings, proxy=settings.proxy_config())
-        else:
-            return ''
-        with Image.open(BytesIO(data)) as image:
-            ext = {'PNG': 'png', 'JPEG': 'jpg', 'WEBP': 'webp'}.get(image.format)
-        if not ext or not self.bot.contexts.is_current():
-            return ''
-        return await asyncio.to_thread(client.upload_bytes, data, f'{uuid4().hex}.{ext}', expires_hours=1)

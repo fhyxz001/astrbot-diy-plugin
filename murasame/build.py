@@ -11,7 +11,6 @@ SOURCES = {
     'nga': ('NGA 帖子', 'nga_preview'),
     'forum': ('论坛推送', 'forum_poster'),
     'gpt': ('绘图 · ChatGPT2API', 'chatgpt2api_image'),
-    'mengyu': ('绘图 · 梦羽', 'mengyu_ai'),
     'sharemoe': ('搜图 · ShareMoe', 'sharemoe_search'),
     'library': ('本地漫画库', 'mangalib'),
     'copy': ('拷贝漫画', 'copymanga'),
@@ -23,6 +22,12 @@ SOURCES = {
     'watch': ('文件监听', 'folder_watcher'),
     'weather': ('天气提醒', 'qweather'),
 }
+PROMPT_CORE_FILES = (
+    'core/__init__.py', 'core/errors.py', 'core/prompt_templates.py',
+    'core/llm_converter.py', 'core/tag_validator.py', 'core/tag_processor.py',
+    'core/character_manager.py',
+)
+PROMPT_RESOURCE_FILES = ('resources/characters.json', 'resources/danbooru.json')
 
 
 def constant(tree, name):
@@ -36,7 +41,7 @@ def constant(tree, name):
 # editable image. Details, weather, prompt-only tools etc. stay observational.
 INTERACTIVE_TOOLS = {
     ('azusa', 'lt_search'), ('azusa', 'lt_push_qb'), ('library', 'llm_query_manga'),
-    ('gpt', 'llm_generate_image'), ('mengyu', 'llm_generate_image'),
+    ('gpt', 'llm_generate_image'),
 }
 
 
@@ -75,7 +80,7 @@ def wrapper(key, method, decorator, folder, tree):
                 not (event.get_message_str() or '').strip().lstrip('/!！').startswith('关注作者')):
             return'''
     interactive = (key, name) in INTERACTIVE_TOOLS if is_tool else (
-        key in {'azusa', 'library', 'suread', 'gpt', 'mengyu'}
+        key in {'azusa', 'library', 'suread', 'gpt'}
         or (key == 'copy' and name in {'search', 'catalog', 'detail', 'download'})
         or (key == 'pan' and name != 'on_status')
         or (key == 'sharemoe' and name == 'search'))
@@ -151,15 +156,13 @@ def build(dist):
                             'hint': '下完自动更新本地漫画目录，方便接着查重或阅读。'},
         'forum_expand': {'type': 'bool', 'default': False, 'description': '支持回复「展开编号」看 NGA 热帖',
                          'hint': '收到 NGA 推送列表后，回复「展开2」直接预览第 2 帖详情（群里限管理员）。'},
-        'image_bridge': {'type': 'bool', 'default': False, 'description': '图片互通：AI 创作中心',
-                         'hint': '开启创作历史、收藏素材、跨引擎微调和失败接力。梦羽优化后可回复「两个都画」，分别消耗额度。'},
+        'image_bridge': {'type': 'bool', 'default': False, 'description': '图片互通：GPT 创作中心',
+                         'hint': '开启 GPT 创作历史、收藏搜图素材、提示词直连「GPT画」与失败重试。'},
         'image_cache_mib': {'type': 'int', 'default': 256, 'description': '搜图与素材全局缓存上限（MiB）',
                             'slider': {'min': 1, 'max': 4096, 'step': 1},
                             'hint': '每位发言人在每个会话最多 20 张、64 MiB。容量不足会淘汰旧图。'},
         'vision_provider': {'type': 'string', 'default': '', 'description': '素材理解：视觉模型提供商 ID',
                             'hint': '留空禁用。仅在明确提取描述、配色或风格时，将缩略图发送给指定的 AstrBot 视觉模型。'},
-        'publish_image': {'type': 'bool', 'default': False, 'description': '梦羽改本地图时自动传临时图床',
-                          'hint': '梦羽改图需要公网链接；打开后私聊管理员可直接自动中转（需配置公共 RangPic 或启用搜图并配置其独立图床）。'},
         'download_center': {'type': 'bool', 'default': False, 'description': '启用资源下载中心',
                             'hint': '统一汇总拷贝漫画、梓喵、115、GoFile、排行榜下载任务，支持 /下载任务、下载进度N、取消任务N、重试任务N 与去重提醒（仅私聊）。'},
         'download_notify': {'type': 'bool', 'default': False, 'description': '下载完成与文件监听联动通知',
@@ -179,6 +182,41 @@ def build(dist):
         'notify_provider': {'type': 'string', 'default': '', 'description': '通知润色模型提供商 ID',
                             'hint': '留空跟随会话当前模型。'},
     }}
+    schema['prompt'] = {'type': 'object', 'description': '提示词工坊', 'items': {
+        'enabled': {'type': 'bool', 'default': True, 'description': '启用提示词生成与优化'},
+        'default_strategy': {
+            'type': 'string', 'default': 'english_natural',
+            'options': ['english_natural', 'danbooru', 'illustration', 'pixel', 'pencil', 'natural_zh', 'moss'],
+            'labels': ['英文自然语言（推荐 GPT）', '二次元标签（Danbooru）', '唯美插画标签', '像素画标签', '铅笔淡彩标签', '中文自然语言', '写实自然语言'],
+            'description': '默认提示词风格',
+        },
+        'enhancement_level': {'type': 'int', 'default': 2, 'description': '创意增强等级（0 关闭 / 1 忠实 / 2 智能 / 3 扩写）',
+                              'slider': {'min': 0, 'max': 3, 'step': 1}},
+        'converter_provider': {'type': 'string', 'default': '', 'description': '提示词转换模型提供商 ID',
+                               'hint': '留空跟随当前会话的聊天模型。'},
+        'convert_timeout': {'type': 'int', 'default': 30, 'description': '转换超时（秒）',
+                            'slider': {'min': 5, 'max': 180, 'step': 5}},
+        'convert_retries': {'type': 'int', 'default': 1, 'description': '失败重试次数',
+                            'slider': {'min': 0, 'max': 2, 'step': 1}},
+        'convert_cache': {'type': 'bool', 'default': True, 'description': '缓存近期转换结果'},
+        'detect_tags': {'type': 'bool', 'default': True, 'description': '已写好英文标签时跳过转换'},
+        'use_characters': {'type': 'bool', 'default': True, 'description': '启用内置角色词典'},
+        'custom_characters': {'type': 'text', 'default': '', 'description': '自定义角色词典（JSON）',
+                              'hint': '留空仅使用内置词典。'},
+        'tag_validation': {'type': 'string', 'default': 'standard', 'options': ['standard', 'strict', 'loose'],
+                           'labels': ['标准', '严格', '宽松'], 'description': '标签词典校验模式'},
+        'online_tag_check': {'type': 'bool', 'default': False, 'description': '在线校验未知标签'},
+        'tag_dedup': {'type': 'bool', 'default': True, 'description': '标签去重'},
+        'tag_normalize': {'type': 'bool', 'default': True, 'description': '标签统一格式'},
+        'tag_conflicts': {'type': 'bool', 'default': True, 'description': '检查明显冲突标签'},
+        'max_tags': {'type': 'int', 'default': 50, 'description': '标签数量上限',
+                     'slider': {'min': 5, 'max': 100, 'step': 1}},
+        'tag_whitelist': {'type': 'text', 'default': '', 'description': '标签自定义白名单（逗号分隔）'},
+        'allow_group': {'type': 'bool', 'default': True, 'description': '允许在群聊中使用'},
+        'template_enhancement': {'type': 'text', 'default': '', 'description': '通用补充提示词规则'},
+        'template_english_natural': {'type': 'text', 'default': '', 'description': '英文自然语言补充规则'},
+        'template_danbooru': {'type': 'text', 'default': '', 'description': '二次元标签补充规则'},
+    }}
     schema['rangpic'] = {'type': 'object', 'description': '公共图床 · RangPic', 'items': {
         'enabled': {'type': 'bool', 'default': False, 'description': '启用公共图床'},
         'base_url': {'type': 'string', 'default': '', 'description': 'RangPic 图床地址',
@@ -191,13 +229,13 @@ def build(dist):
                     'slider': {'min': 1, 'max': 300, 'step': 1}},
         'expires_hours': {'type': 'int', 'default': 72, 'description': '默认有效期（小时）',
                           'slider': {'min': 0, 'max': 87600, 'step': 1},
-                          'hint': '搜图使用此值，0 为不过期。论坛和排行榜沿用各自配置；梦羽临时中转固定 1 小时。'},
+                          'hint': '搜图使用此值，0 为不过期。论坛和排行榜沿用各自配置。'},
     }}
-    for key, title in [('sharemoe', '搜图'), ('forum', '论坛推送'), ('rank', '排行榜'), ('mengyu', '梦羽中转')]:
+    for key, title in [('sharemoe', '搜图'), ('forum', '论坛推送'), ('rank', '排行榜')]:
         schema['rangpic']['items'][key] = {
             'type': 'string', 'default': '自动', 'options': ['自动', '公共', '独立'],
             'description': title + '图床选择',
-            'hint': '自动优先使用模块已有配置，未设置时使用公共图床。梦羽的独立配置沿用搜图模块。'}
+            'hint': '自动优先使用模块已有配置，未设置时使用公共图床。'}
     schema['migration'] = {'type': 'object', 'description': '配置迁移', 'items': {
         'import_once': {'type': 'bool', 'default': False, 'description': '导入旧插件配置',
                         'hint': '保存并重载后执行一次。自动备份，跳过已启用或改动过的分组，不开启模块。完成后刷新页面。'}
@@ -229,13 +267,15 @@ def build(dist):
                 modules[key] = (label, cls)
                 handlers.append(methods)
             files[prefix + rel.as_posix()] = text
-        if key == 'mengyu':
-            # Only ship the bundled dictionaries, not runtime caches or user files.
-            for name in ('characters.json', 'danbooru.json'):
-                rel = 'resources/' + name
-                files[prefix + rel] = (folder / rel).read_bytes()
         if (folder / 'LICENSE').exists():
             files[prefix + 'LICENSE'] = (folder / 'LICENSE').read_text('utf-8')
+    # Bundle only the prompt optimization engine & dictionaries, without Mengyu drawing code.
+    prompt_src = ROOT / 'astrbot_plugin_mengyu_ai'
+    files['modules/prompt_core/__init__.py'] = ''
+    for rel in PROMPT_CORE_FILES:
+        files[f'modules/prompt_core/{rel}'] = (prompt_src / rel).read_text('utf-8-sig')
+    for rel in PROMPT_RESOURCE_FILES:
+        files[f'modules/prompt_core/{rel}'] = (prompt_src / rel).read_bytes()
     assert modules.keys() == SOURCES.keys()
     entry = (HERE / 'entry.py.in').read_text('utf-8').replace('__MODULES__', repr(modules))
     source = entry + ''.join(handlers)
@@ -256,7 +296,7 @@ def build(dist):
             files[asset.relative_to(HERE).as_posix()] = asset.read_bytes()
     for name in ('metadata.yaml', 'requirements.txt', 'README.md', 'settings_view.py', 'linkage.py',
                  'contexts.py', 'manga_tasks.py', 'diagnostics.py', 'events.py', 'downloads.py',
-                 'notifications.py', 'updates.py', 'briefing.py',
+                 'notifications.py', 'updates.py', 'briefing.py', 'prompt_studio.py',
                  'images.py', 'rangpic.py', 'forum_bridge.py', 'library_bridge.py'):
         files[name] = (HERE / name).read_text('utf-8')
     for path, source in files.items():

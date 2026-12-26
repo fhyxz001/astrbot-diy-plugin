@@ -199,14 +199,14 @@ async def check(bot):
     assert not bot.manga_router.current(e)
     assert '已退出阅读' in await route('退出阅读') and not owner()
 
-    opts.update(pan_transfer=True, publish_image=True, natural_mode='智能')
+    opts.update(pan_transfer=True, natural_mode='智能')
     with patch.dict(bot.active, {'suread': su}, clear=True):
         assert bot.manga_router.reader_options(e) == (False, False)
     with patch.dict(bot.active, {'suread': su, 'copy': cp}, clear=True):
         assert bot.manga_router.reader_options(e) == (True, False)
 
     status = await collect(bot.status(e))
-    assert '✅ 图像联动' not in status and '未启用梦羽' in status and '未启用搜图' in status
+    assert '✅ 图像联动' not in status and '未启用搜图' in status
     assert '缺完整的 115 凭据' in status and '未联网探测' in status and '拷贝漫画请求成功' in status
     print('Packaged intent, tool focus, switch rollback, stale requests, reading and diagnostics OK')
 
