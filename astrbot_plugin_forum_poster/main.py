@@ -1551,10 +1551,10 @@ class ImageHostClient:
     )
     _RETRY_DELAYS = (1.0, 3.0)
 
-    def __init__(self, settings: Settings, timeout: float = 30.0):
+    def __init__(self, settings: Settings, timeout: float = 30.0, *, opener=None):
         self.settings = settings
         self.timeout = timeout
-        self._opener = urllib.request.build_opener(
+        self._opener = opener or urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
         )
         self._logged_in = False
@@ -1886,7 +1886,9 @@ class ForumPosterPlugin(Star):
     # ---------------------------------------------------------------- config
     def _settings(self) -> Settings:
         # 每次读取都重新解析，WebUI 改配置后无需重载插件。
-        return Settings.from_config(self.config, data_dir=self._data_dir)
+        settings = Settings.from_config(self.config, data_dir=self._data_dir)
+        host = getattr(self, '_shared_host', None)
+        return host.forum_settings(settings) if host else settings
 
     # -------------------------------------------------------------- commands
     @filter.command("绑定论坛推送", alias={"forum_bind"})
@@ -2556,7 +2558,8 @@ class ForumPosterPlugin(Star):
         逐会话送达沿用 intro 分片记录，防重复发送。
         """
         loop = asyncio.get_running_loop()
-        client = ImageHostClient(settings)
+        host = getattr(self, '_shared_host', None)
+        client = None
         urls: dict[int, str] = {}
         for index in sorted(paths):
             local = batch.items[index]
@@ -2571,6 +2574,8 @@ class ForumPosterPlugin(Star):
                         None, self._image_host_uploader, settings, paths[index]
                     )
                 else:
+                    if client is None:
+                        client = host.forum_client(settings) if host else ImageHostClient(settings)
                     url = await loop.run_in_executor(
                         None, client.upload, paths[index]
                     )
@@ -2720,11 +2725,14 @@ class ForumPosterPlugin(Star):
         )
         return True, len(paths)
 
-    def _notify_nga_list(self, umo, links):
+    def _notify_nga_list(self, umo, links, label=""):
         callback = getattr(self, "on_nga_list", None)
         if callback:
             try:
-                callback(umo, links)
+                try:
+                    callback(umo, links, label=label)
+                except TypeError:
+                    callback(umo, links)
             except Exception as exc:
                 # 可选联动失败不应导致已推送清单重发。
                 logger.warning("NGA 清单联动失败：%s", type(exc).__name__)
@@ -2790,7 +2798,7 @@ class ForumPosterPlugin(Star):
             self.state.save()
 
             if links is not None:
-                self._notify_nga_list(umo, tuple(links))
+                self._notify_nga_list(umo, tuple(links), label=text_list.label)
 
         record["status"] = "pushed"
         record["pushed_at"] = datetime.now(timezone.utc).isoformat()

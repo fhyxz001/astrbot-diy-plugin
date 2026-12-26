@@ -28,6 +28,8 @@ class Drawing:
     fallback: bool = False
     scene: str = ''
     output_url: str = ''
+    bridge_origin: int | tuple | None = None
+    original_prompt: str = ''
 
     def parameters(self) -> str:
         return (f'{format_model_name(self.model)} · {self.strategy} · 增强 {self.level}\n'

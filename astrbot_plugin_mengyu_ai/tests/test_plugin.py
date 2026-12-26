@@ -938,7 +938,8 @@ class MengyuPluginTest(unittest.IsolatedAsyncioTestCase):
         # 测试联动开启时「GPT画」直接把优化后的英文提示词交给 bridge.draw_with_gpt
         gpt_calls = []
 
-        async def fake_draw_gpt(ev, prompt):
+        async def fake_draw_gpt(ev, prompt, *, original):
+            self.assertTrue(original)
             gpt_calls.append(prompt)
             yield ev.plain_result("gpt-drawn")
 

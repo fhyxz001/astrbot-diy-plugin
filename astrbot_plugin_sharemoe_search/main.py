@@ -1004,8 +1004,9 @@ class RangPicClient:
     拿会话 Cookie。同步阻塞 IO，调用方用 asyncio.to_thread。"""
 
     def __init__(self, settings: Settings, timeout: float = 30.0,
-                 proxy: ProxyConfig | None = None):
+                 proxy: ProxyConfig | None = None, *, expires_hours: int = 0):
         self.settings = settings
+        self.expires_hours = expires_hours
         self.timeout = timeout
         # 图床多半自建/内网：默认直连，仅 rangpic_use_proxy 时走代理。
         self.proxy = proxy if settings.rangpic_use_proxy else None
@@ -1054,7 +1055,7 @@ class RangPicClient:
             raise RangPicError("图床登录失败，请检查账号密码")
         self._logged_in = True
 
-    def upload_bytes(self, data: bytes, filename: str, *, expires_hours: int = 0) -> str:
+    def upload_bytes(self, data: bytes, filename: str, *, expires_hours: int | None = None) -> str:
         """上传一张图，返回直链；失败抛 RangPicError。"""
         settings = self.settings
         if not settings.rangpic_configured:
@@ -1065,6 +1066,8 @@ class RangPicClient:
         boundary = f"----sharemoe-search-{uuid.uuid4().hex}"
         content_type = (mimetypes.guess_type(filename)[0]
                         or "application/octet-stream")
+        if expires_hours is None:
+            expires_hours = self.expires_hours
         fields = {"privacy": "public", "expires_hours": str(expires_hours)}  # 0=不过期
         chunks: list[bytes] = []
         for name, value in fields.items():
@@ -1513,7 +1516,9 @@ class ShareMoeSearchPlugin(Star):
     def _get_context(self):
         return getattr(self, "context", None)
     def _settings(self) -> Settings:
-        return Settings.from_config(self.config)
+        settings = Settings.from_config(self.config)
+        host = getattr(self, '_shared_host', None)
+        return host.share_settings(settings) if host else settings
 
     def _allowed(self, settings: Settings, event: AstrMessageEvent) -> bool:
         if not settings.allowed_user_ids:
@@ -1903,7 +1908,8 @@ class ShareMoeSearchPlugin(Star):
                 else:
                     sent_ids.append(illust.id)
                     if batch:
-                        self._image_bridge.sent(batch, number, data, client.download_urls.get(illust.id, ''))
+                        self._image_bridge.sent(batch, number, data, client.download_urls.get(illust.id, ''),
+                                                title=illust.title)
             logger.info("%s 图片发送完成 %d/%d 张",
                         LOG_PREFIX, len(sent_ids), len(image_items))
         finally:
@@ -1919,9 +1925,9 @@ class ShareMoeSearchPlugin(Star):
             async def upload(job):
                 illust, data, ext = job
                 t0 = time.monotonic()
-                link, note = await asyncio.to_thread(
-                    resolve_r18_link, illust, data, ext,
-                    RangPicClient(settings, proxy=proxy))
+                host = getattr(self, '_shared_host', None)
+                client = host.client() if host else RangPicClient(settings, proxy=proxy)
+                link, note = await asyncio.to_thread(resolve_r18_link, illust, data, ext, client)
                 logger.info("%s R18 上传 id=%d 耗时=%.1fs 结果=%s",
                             LOG_PREFIX, illust.id,
                             time.monotonic() - t0,

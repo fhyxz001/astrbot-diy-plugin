@@ -43,6 +43,10 @@ class ContextStore:
         self._capacity = capacity
         self._clock = clock
 
+    def now(self):
+        """Use the same clock for nested records and their enclosing slot."""
+        return self._clock()
+
     def begin(self, session):
         revision = Revision(self, session)
         self.put(session, 'revision', revision, ttl=3600)

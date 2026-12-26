@@ -887,35 +887,64 @@ class AzusaPlugin(Star):
             return
         if self._confirm_before_push():
             desc = f"推送 {len(tids)} 个种子到 qBittorrent 下载：{tids}\n保存目录：{qb.savepath or 'qB 默认目录'}"
-            expire = self._arm_pending(event, desc, self._exec_push_tids, {"tids": tids})
+            expire = self._arm_pending(event, desc, self._exec_push_tids, {"tids": tids, "event": event})
             yield event.plain_result(self._confirm_hint(desc, expire))
             return
 
-        for msg in await self._exec_push_tids(tids):
+        for msg in await self._exec_push_tids(tids, event=event):
             yield event.plain_result(msg)
 
-    async def _exec_push_tids(self, tids: list[int]) -> list[str]:
+    async def _exec_push_tids(self, tids: list[int], event: AstrMessageEvent | None = None) -> list[str]:
         qb = await self._get_qb()
         if not qb:
             return ["❌ qBittorrent 配置已失效。"]
+        center = getattr(self, 'download_center', None)
         path = qb.savepath or "qB 默认目录"
+        titles: dict[int, str] = {}
+        if event is not None:
+            ctx = self._search_contexts.get(event.unified_msg_origin)
+            if ctx is not None:
+                for tid_val, name in zip(ctx.torrent_ids, ctx.titles):
+                    titles[tid_val] = name
         lines: list[str] = []
         for tid in tids:
+            title = titles.get(tid) or f"种子 #{tid}"
+            job = None
+            if center and event is not None:
+                job, dup = center.begin(event, 'azusa', ('azusa', tid), title)
+                if dup:
+                    lines.append(f"⏭️ 种子 [{tid}] {dup}")
+                    continue
             try:
                 data = await self._call_api("torrent.download", params={"id": tid})
                 url = _get(data, "url", "download_url", "link", default="")
                 if not url:
+                    if center and job is not None:
+                        center.finish(job, '失败', note='未获取到下载链接')
                     lines.append(f"❌ 种子 [{tid}] 未获取到下载链接。")
                     continue
                 await qb.add_url(url)
+                if center and job is not None:
+                    job.state = '已提交'
+                    job.note = f'已提交至 qBittorrent（{path}）'
+                    center._emit('download.submitted', {'job': job, 'source': 'azusa', 'owner': job.owner},
+                                 dedup_key=f'dl:sub:{job.number}')
                 lines.append(f"✅ 种子 [{tid}] 已推送到 qBittorrent（{path}）")
             except NotAuthorized:
+                if center and job is not None:
+                    center.finish(job, '失败', note='未授权')
                 return [self._err_text(NotAuthorized())]
             except AzusaAPIError as e:
+                if center and job is not None:
+                    center.finish(job, '失败', note='接口错误')
                 lines.append(f"❌ 种子 [{tid}] {self._err_text(e).lstrip('❌ ')}")
             except QbError as e:
+                if center and job is not None:
+                    center.finish(job, '失败', note='qBittorrent 异常')
                 lines.append(f"❌ 种子 [{tid}] {e}")
             except Exception as e:
+                if center and job is not None:
+                    center.finish(job, '失败', note=type(e).__name__)
                 lines.append(f"❌ 种子 [{tid}] {self._err_text(e).lstrip('❌ ')}")
         return ["\n".join(lines)] if lines else ["没有可推送的种子。"]
 

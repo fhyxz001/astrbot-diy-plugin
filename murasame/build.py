@@ -151,11 +151,53 @@ def build(dist):
                             'hint': '下完自动更新本地漫画目录，方便接着查重或阅读。'},
         'forum_expand': {'type': 'bool', 'default': False, 'description': '支持回复「展开编号」看 NGA 热帖',
                          'hint': '收到 NGA 推送列表后，回复「展开2」直接预览第 2 帖详情（群里限管理员）。'},
-        'image_bridge': {'type': 'bool', 'default': False, 'description': '图片互通：搜图改图 + 梦羽词转 GPT 画',
-                         'hint': '搜图后可发「改图3 要求」/「梦羽改图3 要求」，在梦羽优化完提示词也能发「GPT画」出图。'},
+        'image_bridge': {'type': 'bool', 'default': False, 'description': '图片互通：AI 创作中心',
+                         'hint': '开启创作历史、收藏素材、跨引擎微调和失败接力。梦羽优化后可回复「两个都画」，分别消耗额度。'},
+        'image_cache_mib': {'type': 'int', 'default': 256, 'description': '搜图与素材全局缓存上限（MiB）',
+                            'slider': {'min': 1, 'max': 4096, 'step': 1},
+                            'hint': '每位发言人在每个会话最多 20 张、64 MiB。容量不足会淘汰旧图。'},
+        'vision_provider': {'type': 'string', 'default': '', 'description': '素材理解：视觉模型提供商 ID',
+                            'hint': '留空禁用。仅在明确提取描述、配色或风格时，将缩略图发送给指定的 AstrBot 视觉模型。'},
         'publish_image': {'type': 'bool', 'default': False, 'description': '梦羽改本地图时自动传临时图床',
-                          'hint': '梦羽改图需要公网链接；打开后私聊管理员可直接自动中转（需先启用搜图并配好 RangPic）。'},
+                          'hint': '梦羽改图需要公网链接；打开后私聊管理员可直接自动中转（需配置公共 RangPic 或启用搜图并配置其独立图床）。'},
+        'download_center': {'type': 'bool', 'default': False, 'description': '启用资源下载中心',
+                            'hint': '统一汇总拷贝漫画、梓喵、115、GoFile、排行榜下载任务，支持 /下载任务、下载进度N、取消任务N、重试任务N 与去重提醒（仅私聊）。'},
+        'download_notify': {'type': 'bool', 'default': False, 'description': '下载完成与文件监听联动通知',
+                            'hint': '开启后任务完成/失败或文件监听匹配到下载任务时主动私聊提醒（受免打扰时段限制）。'},
+        'manga_updates': {'type': 'bool', 'default': False, 'description': '启用漫画追更',
+                          'hint': '私聊发「追更 书名」「追更列表」「检查更新」，通过拷贝漫画检测新章节并支持主动提醒。'},
+        'daily_briefing': {'type': 'bool', 'default': False, 'description': '启用每日综合简报',
+                           'hint': '仅私聊手动发送「订阅简报」后按时推送天气、漫画、下载、论坛与文件变化摘要，绝不自动发送到群聊。'},
+        'briefing_time': {'type': 'string', 'default': '08:00', 'description': '每日简报发送时间（HH:MM）',
+                          'hint': '例如 08:00，受免打扰时段约束。'},
+        'quiet_hours': {'type': 'string', 'default': '02:00-07:00', 'description': '主动通知免打扰时段',
+                        'hint': '格式 HH:MM-HH:MM，留空不启用免打扰。'},
+        'timezone': {'type': 'string', 'default': 'Asia/Shanghai', 'description': '简报与免打扰时区',
+                     'hint': '如 Asia/Shanghai。'},
+        'notify_polish': {'type': 'bool', 'default': False, 'description': '主动通知启用 AI 开场润色',
+                          'hint': '调用 AstrBot 当前或指定模型润色 1–2 句开场白，失败自动回退原文。'},
+        'notify_provider': {'type': 'string', 'default': '', 'description': '通知润色模型提供商 ID',
+                            'hint': '留空跟随会话当前模型。'},
     }}
+    schema['rangpic'] = {'type': 'object', 'description': '公共图床 · RangPic', 'items': {
+        'enabled': {'type': 'bool', 'default': False, 'description': '启用公共图床'},
+        'base_url': {'type': 'string', 'default': '', 'description': 'RangPic 图床地址',
+                     'hint': '填写完整 http(s) 地址。凭据和地址整组使用，不与模块独立配置混用。'},
+        'token': {'type': 'string', 'default': '', 'description': '图床令牌（优先）', 'secret': True},
+        'username': {'type': 'string', 'default': '', 'description': '图床账号'},
+        'password': {'type': 'string', 'default': '', 'description': '图床密码', 'secret': True},
+        'proxy_url': {'type': 'string', 'default': '', 'description': '上传代理（HTTP / SOCKS5）', 'secret': True},
+        'timeout': {'type': 'int', 'default': 30, 'description': '上传超时（秒）',
+                    'slider': {'min': 1, 'max': 300, 'step': 1}},
+        'expires_hours': {'type': 'int', 'default': 72, 'description': '默认有效期（小时）',
+                          'slider': {'min': 0, 'max': 87600, 'step': 1},
+                          'hint': '搜图使用此值，0 为不过期。论坛和排行榜沿用各自配置；梦羽临时中转固定 1 小时。'},
+    }}
+    for key, title in [('sharemoe', '搜图'), ('forum', '论坛推送'), ('rank', '排行榜'), ('mengyu', '梦羽中转')]:
+        schema['rangpic']['items'][key] = {
+            'type': 'string', 'default': '自动', 'options': ['自动', '公共', '独立'],
+            'description': title + '图床选择',
+            'hint': '自动优先使用模块已有配置，未设置时使用公共图床。梦羽的独立配置沿用搜图模块。'}
     schema['migration'] = {'type': 'object', 'description': '配置迁移', 'items': {
         'import_once': {'type': 'bool', 'default': False, 'description': '导入旧插件配置',
                         'hint': '保存并重载后执行一次。自动备份，跳过已启用或改动过的分组，不开启模块。完成后刷新页面。'}
@@ -213,7 +255,9 @@ def build(dist):
         if asset.is_file() and asset.suffix in {'.html', '.css', '.js', '.svg', '.png', '.webp', '.woff2', '.txt'}:
             files[asset.relative_to(HERE).as_posix()] = asset.read_bytes()
     for name in ('metadata.yaml', 'requirements.txt', 'README.md', 'settings_view.py', 'linkage.py',
-                 'contexts.py', 'manga_tasks.py', 'diagnostics.py', 'images.py', 'forum_bridge.py', 'library_bridge.py'):
+                 'contexts.py', 'manga_tasks.py', 'diagnostics.py', 'events.py', 'downloads.py',
+                 'notifications.py', 'updates.py', 'briefing.py',
+                 'images.py', 'rangpic.py', 'forum_bridge.py', 'library_bridge.py'):
         files[name] = (HERE / name).read_text('utf-8')
     for path, source in files.items():
         if path.endswith('.py'):

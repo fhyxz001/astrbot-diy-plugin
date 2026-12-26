@@ -353,6 +353,7 @@ class ChatGpt2ApiImagePlugin(Star):
             return
 
         images = await self._collect_images(event)
+        previous = None
         if not images:
             bridge = getattr(self, '_image_bridge', None)
             previous = bridge.previous(event) if bridge else None
@@ -383,6 +384,7 @@ class ChatGpt2ApiImagePlugin(Star):
             images=images,
             inline=inline,
             settings=settings,
+            bridge_origin=previous.identity if previous else None,
         ):
             yield result
 
@@ -409,7 +411,9 @@ class ChatGpt2ApiImagePlugin(Star):
                     return
 
                 if is_use_last_image(event.message_str):
-                    last_bytes = await self._load_last_generated(key)
+                    bridge = getattr(self, '_image_bridge', None)
+                    previous = bridge.previous(event) if bridge else None
+                    last_bytes = await previous.read() if previous else await self._load_last_generated(key)
                     if not self.interaction_current():
                         return
                     event.should_call_llm(False)
@@ -426,6 +430,7 @@ class ChatGpt2ApiImagePlugin(Star):
                         pending.prompt,
                         require_image=True,
                         images=[last_bytes],
+                        bridge_origin=previous.identity if previous else None,
                         inline=pending.inline,
                         settings=settings,
                     ):
@@ -512,6 +517,8 @@ class ChatGpt2ApiImagePlugin(Star):
         settings: RuntimeSettings | None = None,
         fallback_notice: str = "",
         from_llm_tool: bool = False,
+        bridge_origin=None,
+        original_prompt: str = "",
     ):
         if settings is None:
             settings = await self._sync_settings()
@@ -550,7 +557,8 @@ class ChatGpt2ApiImagePlugin(Star):
         if require_image and not images:
             self._remember_pending_edit(event, prompt, inline=inline)
             minutes = int(PENDING_EDIT_TTL // 60)
-            has_last = await self._has_last_generated(key)
+            bridge = getattr(self, '_image_bridge', None)
+            has_last = (bridge and bridge.previous(event)) or await self._has_last_generated(key)
             lines = []
             if fallback_notice:
                 lines.append(fallback_notice)
@@ -617,6 +625,12 @@ class ChatGpt2ApiImagePlugin(Star):
                 wait_hint = f"正在生成{count_hint}图片，请稍候…"
             yield event.plain_result(f"{prefix}{wait_hint}")
 
+        bridge = getattr(self, '_image_bridge', None)
+
+        def retry_hint():
+            return bridge.failed(event, 'gpt', original_prompt or prompt, prompt,
+                                 editing=editing, origin=bridge_origin) if bridge else ''
+
         started = time.monotonic()
         self._queued_tasks += 1
         entered_semaphore = False
@@ -652,7 +666,7 @@ class ChatGpt2ApiImagePlugin(Star):
                 self._queued_tasks = max(0, self._queued_tasks - 1)
             await self._restore_cooldown(cooldown_key, prev_cooldown)
             logger.warning("ChatGPT2API %s失败：%s", action, exc)
-            yield event.plain_result(f"{action}失败：{exc}")
+            yield event.plain_result(f"{action}失败：{exc}" + retry_hint())
             return
         except asyncio.CancelledError:
             if not entered_semaphore:
@@ -665,15 +679,20 @@ class ChatGpt2ApiImagePlugin(Star):
             await self._restore_cooldown(cooldown_key, prev_cooldown)
             logger.exception("ChatGPT2API %s插件处理异常", action)
             yield event.plain_result(
-                f"{action}失败：插件内部错误，请查看 AstrBot 日志。"
+                f"{action}失败：插件内部错误，请查看 AstrBot 日志。" + retry_hint()
             )
             return
 
-        if paths:
-            self._remember_last_generated(key, paths[0], settings.last_image_ttl)
-            bridge = getattr(self, '_image_bridge', None)
-            if bridge:
-                bridge.generated(event, paths[0], results[0].source, settings.last_image_ttl)
+        if not paths:
+            await self._restore_cooldown(cooldown_key, prev_cooldown)
+            yield event.plain_result(f"{action}失败：接口没有返回图片。" + retry_hint())
+            return
+        self._remember_last_generated(key, paths[0], settings.last_image_ttl)
+        if bridge:
+            for index, (path, result) in enumerate(zip(paths, results)):
+                bridge.generated(event, path, result.source, settings.last_image_ttl,
+                                 engine='gpt', model=settings.model, original=original_prompt or prompt,
+                                 prompt=result.revised_prompt or prompt, origin=bridge_origin, primary=index == 0)
 
         try:
             await self.store.maybe_cleanup()

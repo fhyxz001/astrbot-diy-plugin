@@ -2,7 +2,6 @@
 import asyncio
 import re
 import time
-from uuid import uuid4
 from importlib import import_module
 
 from astrbot.api import AstrBotConfig, logger
@@ -14,7 +13,13 @@ from .linkage import MangaRouter, SWITCH, WEATHER
 from .manga_tasks import LABEL, RESUME, RESTORE, TRIAL, NUMBERED, TTL
 from .contexts import ContextStore
 from .diagnostics import diagnostics
+from .downloads import DownloadCenter
+from .events import EventBus
+from .notifications import NotificationService
+from .updates import MangaUpdates
+from .briefing import DailyBriefing
 from .images import ImageBridge
+from .rangpic import RangPic
 from .forum_bridge import ForumBridge
 from .library_bridge import LibraryBridge
 
@@ -36,7 +41,7 @@ def command_word(text):
     return words[0].lower() if words else ''
 
 
-@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '1.6.0')
+@register('astrbot_plugin_murasame', 'hexbkyoma', '丛雨工具箱', '2.0.0')
 class Murasame(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -45,7 +50,13 @@ class Murasame(Star):
         self.active = {}
         self.failed = set()
         self.contexts = ContextStore()
+        self.events = EventBus()
+        self.notifier = NotificationService(self)
+        self.downloads = DownloadCenter(self)
+        self.updates = MangaUpdates(self)
+        self.briefing = DailyBriefing(self)
         self.images = ImageBridge(self)
+        self.rangpic = RangPic(self)
         self.forum_bridge = ForumBridge(self)
         self.library_bridge = LibraryBridge(self)
         self.manga_router = MangaRouter(self)
@@ -53,7 +64,6 @@ class Murasame(Star):
 
     async def initialize(self):
         if self.settings.get('migration', {}).get('import_once') is True:
-            import asyncio
             from .migrate import migrate_once
             try:
                 await asyncio.to_thread(migrate_once, self.settings, logger)
@@ -74,6 +84,7 @@ class Murasame(Star):
                 # 普通模块不再继承 Star，初始化和后续消息处理仍需框架日志对象。
                 if not hasattr(instance, 'logger'):
                     instance.logger = logger
+                self.rangpic.bind(key, instance)
                 if hasattr(instance, 'initialize'):
                     await instance.initialize()
                 self.active[key] = instance
@@ -83,7 +94,7 @@ class Murasame(Star):
                     instance.reader.interaction_current = self.contexts.is_current
                 if key == 'pan':
                     instance.use_routed_selection = True
-                for bridge in (self.images, self.forum_bridge, self.library_bridge):
+                for bridge in (self.images, self.forum_bridge, self.library_bridge, self.downloads):
                     bridge.bind(key, instance)
                 self.failed.discard(key)
             except Exception as exc:
@@ -92,6 +103,9 @@ class Murasame(Star):
                 logger.error('丛雨工具箱 | %s 启动失败：%s', label, type(exc).__name__)
                 if instance is not None:
                     await self._close(key, instance)
+        self.downloads.start()
+        self.updates.start()
+        self.briefing.start()
         logger.info('丛雨工具箱 | 已启用 %s/%s', len(self.active), len(MODULES))
 
     async def _close(self, key, instance):
@@ -105,6 +119,11 @@ class Murasame(Star):
         if self._settings_view is not None:
             self._settings_view.unmount(self.context)
             self._settings_view = None
+        await self.briefing.close()
+        await self.updates.close()
+        await self.downloads.close()
+        self.notifier.close()
+        self.events.clear()
         while self.active:
             key, instance = self.active.popitem()
             await self._close(key, instance)
@@ -115,22 +134,10 @@ class Murasame(Star):
         """Optional private-admin fallback when the editor requires a public link."""
         try:
             opts = self.settings.get('linkage') or {}
-            source = self.active.get('sharemoe')
-            if not (opts.get('image_bridge') and opts.get('publish_image') and source
-                    and event.is_private_chat() and event.is_admin() and data):
+            if not (self.images.enabled() and opts.get('publish_image') and data
+                    and event.is_private_chat() and event.is_admin() and self.contexts.is_current()):
                 return ''
-            settings = source._settings()
-            if not source._allowed(settings, event) or not settings.rangpic_configured:
-                return ''
-            from .modules.sharemoe.main import RangPicClient
-            from io import BytesIO
-            from PIL import Image
-            with Image.open(BytesIO(data)) as image:
-                ext = {'PNG': 'png', 'JPEG': 'jpg', 'WEBP': 'webp'}.get(image.format)
-            if not ext:
-                return ''
-            client = RangPicClient(settings, proxy=settings.proxy_config())
-            return await asyncio.to_thread(client.upload_bytes, data, f'{uuid4().hex}.{ext}', expires_hours=1)
+            return await self.rangpic.relay(event, data)
         except Exception as exc:
             logger.warning('丛雨改图中转失败：%s', type(exc).__name__)
             return ''
@@ -277,6 +284,24 @@ class Murasame(Star):
         keyword, mode = self._search_terms(event.get_message_str().strip())
         yield event.plain_result(await self.manga_router.search(event, keyword, mode))
 
+    @filter.command('下载任务', alias={'查看最近下载', '最近下载', '查看下载'})
+    async def download_tasks(self, event: AstrMessageEvent):
+        """私聊统一查看和管理下载任务。"""
+        event.stop_event()
+        yield event.plain_result(await self.downloads.reply(event, event.get_message_str().strip()))
+
+    @filter.command('追更', alias={'追更列表', '我的追更', '检查更新', '查看更新', '漫画更新'})
+    async def manga_updates(self, event: AstrMessageEvent):
+        """私聊管理漫画追更并检查更新。"""
+        event.stop_event()
+        yield event.plain_result(await self.updates.reply(event, event.get_message_str().strip()))
+
+    @filter.command('简报', alias={'今日简报', '早安简报', '丛雨简报', '订阅简报', '取消简报', '今日热帖'})
+    async def daily_briefing(self, event: AstrMessageEvent):
+        """私聊查看或订阅丛雨每日综合简报。"""
+        event.stop_event()
+        yield event.plain_result(await self.briefing.reply(event, event.get_message_str().strip()))
+
     @filter.llm_tool('murasame_search_manga')
     async def smart_manga(self, event: AstrMessageEvent, keyword: str, preference: str = 'auto'):
         """私聊找漫画且未指定站点时优先使用此工具。保持结果编号和来源，不自动下载或重复调用其他搜索工具。
@@ -347,7 +372,21 @@ class Murasame(Star):
         if self.contexts.get(session, 'image_search'):
             add('sharemoe', '搜图 · 改图3 要求')
         if self.images.previous(event):
-            add('绘图', '最近成图 · /微调 要求')
+            add('绘图', '创作历史 · /微调 要求')
+        if self.images.enabled() and self.contexts.get(session, 'image_retry'):
+            add('绘图接力', '重试绘图 / 取消接力')
+        if self.images.has_saved(session):
+            add('搜图素材', '素材库 · 改图素材1 要求')
+        if self.downloads.enabled() and event.is_private_chat():
+            active, done, failed, _ = self.downloads.summary_for_owner(session)
+            if active or done or failed:
+                add('下载中心', f'下载进行中 {active} / 完成 {done} · /下载任务')
+        if self.updates.enabled() and event.is_private_chat():
+            total, upd = self.updates.summary_for_owner(session)
+            if total:
+                add('追更', f'漫画追更 {total} 部（更新 {len(upd)}）· 追更列表')
+        if self.forum_bridge.recent_summary(session[0])[0]:
+            add('论坛', 'NGA 推送 · 查看最近推送')
         return '可继续的任务：\n' + '\n'.join(lines) if lines else '当前没有可继续的任务。'
 
     @staticmethod
@@ -432,6 +471,13 @@ class Murasame(Star):
         """Explicit commands and links have their own handlers. Never try a stale second task."""
         text = (event.get_message_str() or '').strip()
         word = command_word(text)
+        if self.images.enabled() and text.strip('。.!！?？') in ('两个都画', '双引擎对比'):
+            editor = self.active.get('mengyu')
+            guide = editor._guides.get(editor._pending_key(event)) if editor else None
+            if not guide or guide.stage != 'prompt_optimize' or guide.expires_at <= time.monotonic():
+                event.stop_event()
+                yield event.plain_result('请先发「梦羽」→「提示词」并描述画面，优化完成后再回复「两个都画」。')
+                return
         if self.images.matches(text):
             async for result in self.images.handle(event, text):
                 yield result
@@ -439,6 +485,18 @@ class Murasame(Star):
         if self.forum_bridge.matches(text):
             async for result in self.forum_bridge.handle(event, text):
                 yield result
+            return
+        if self.downloads.matches(text):
+            event.stop_event()
+            yield event.plain_result(await self.downloads.reply(event, text))
+            return
+        if self.updates.matches(text):
+            event.stop_event()
+            yield event.plain_result(await self.updates.reply(event, text))
+            return
+        if self.briefing.matches(text):
+            event.stop_event()
+            yield event.plain_result(await self.briefing.reply(event, text))
             return
         if self.manga_router.matches_transfer(text):
             async for result in self.manga_router.transfer(event, text):

@@ -83,7 +83,7 @@ class SettingsView:
                     value = None
                 values[module][key] = copy.deepcopy(value)
         return {'values': values, 'configured': configured, 'schema': schema,
-                'revision': self.revision(), 'version': '1.6.0'}
+                'revision': self.revision(), 'version': '2.0.0'}
 
     async def get(self):
         from astrbot.api.web import request
@@ -115,7 +115,8 @@ class SettingsView:
                 fields = self.config.schema[module]['items']
                 if not isinstance(edits, dict):
                     raise ValueError
-                group = copy.deepcopy(before[module])
+                # A pre-upgrade config may not have the new RangPic section yet.
+                group = copy.deepcopy(before.get(module, {}))
                 for field, value in edits.items():
                     spec = fields[field]
                     validate(value, spec)

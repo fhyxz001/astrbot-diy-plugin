@@ -67,6 +67,8 @@ def diagnostics(bot, event=None):
               'pan' not in active and '未启用盘搜', not http_configured(pan.get('pansou_url')) and '盘搜地址无效',
               not all(re.search(rf'(?:^|;\s*){name}=[^;\s]+', cookie) for name in ('UID', 'CID', 'SEID')) and '缺完整的 115 凭据',
               not any(str(d).strip() for d in dirs) and '未指定目标目录，将使用默认目录')
+    if bot.rangpic.config.get('enabled'):
+        check('公共 RangPic', not bot.rangpic.configured() and '请检查图床地址、认证及代理')
     if opts.get('image_bridge'):
         def editor(key, name):
             if key not in active:
@@ -83,9 +85,21 @@ def diagnostics(bot, event=None):
         check('搜图 → 梦羽改图', search, mengyu)
         check('GPT ↔ 梦羽微调', gpt, mengyu)
         check('梦羽提示词 → GPT 生成', mengyu, gpt)
+        check('创作历史', (mengyu and gpt) and '至少配置一个绘图引擎')
+        check('双引擎对比与失败接力', mengyu, gpt)
+        check('搜图素材库', search)
+        if opts.get('vision_provider'):
+            check('素材视觉理解', search, not callable(getattr(bot.context, 'llm_generate', None)) and '当前宿主不支持')
+        else:
+            notes.append('素材视觉理解：未指定视觉模型，不发送缩略图')
         if opts.get('publish_image'):
-            check('临时图床中转', mengyu, not share and '未启用搜图',
-                  settings and not settings.rangpic_configured and '未配置 RangPic')
+            if bot.rangpic.shared('mengyu'):
+                check('临时图床中转', mengyu, not bot.rangpic.configured() and '未配置公共 RangPic')
+            else:
+                from .modules.sharemoe.main import Settings
+                local_host = Settings.from_config(config('sharemoe'))
+                check('临时图床中转', mengyu, not share and '未启用搜图',
+                      not local_host.rangpic_configured and '未配置独立 RangPic')
         else:
             notes.append('临时图床中转：未开启（梦羽改图需公网链接）')
     if opts.get('forum_expand') or 'forum' in active:
@@ -95,10 +109,25 @@ def diagnostics(bot, event=None):
                    '当前会话未绑定' if event and event.unified_msg_origin not in bound else '')
         if opts.get('forum_expand'):
             cookie = str(config('nga').get('cookie') or '').strip()
-            check('NGA 帖子展开', binding, 'nga' not in active and '未启用 NGA 帖子',
+            check('NGA 帖子展开与总结', binding, 'nga' not in active and '未启用 NGA 帖子',
                   'nga' in active and ('=' not in cookie or len(cookie.splitlines()) != 1) and '缺有效的 NGA 配置')
         if forum:
             check('作者订阅', binding, not config('forum').get('author_subscribe_enabled', True) and '订阅已关闭')
+    if opts.get('download_center'):
+        dl_sources = [k for k in ('copy', 'azusa', 'pan', 'gofile', 'rank') if k in active]
+        check('资源下载中心', not dl_sources and '未启用任何下载模块')
+        if opts.get('download_notify'):
+            check('文件监听联动', 'watch' not in active and '未启用文件监听（仅通过下载器事件通知）')
+        if event and event.is_private_chat():
+            act, done, failed, _ = bot.downloads.summary_for_owner(bot._session(event))
+            notes.append(f'📥 下载中心：进行中 {act} / 近 24h 完成 {done} / 失败 {failed}')
+    if opts.get('manga_updates'):
+        check('漫画追更', 'copy' not in active and '未启用拷贝漫画')
+    if opts.get('daily_briefing'):
+        check('每日综合简报', not any(k in active for k in ('weather', 'library', 'forum', 'watch'))
+              and not opts.get('download_center') and not opts.get('manga_updates') and '无可用信息源')
+    if opts.get('notify_polish'):
+        check('通知 AI 润色', not callable(getattr(bot.context, 'llm_generate', None)) and '当前宿主不支持')
     if notes:
         notes.append('以上仅核对模块和配置，未联网探测服务。')
         if event:

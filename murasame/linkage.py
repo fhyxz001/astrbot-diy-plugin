@@ -197,7 +197,7 @@ class MangaRouter:
         if not state.pages:
             self.forget(event)
         self.bot.contexts.drop(key, 'focus')
-        yield event.plain_result(await module.run_transfer([item], directory))
+        yield event.plain_result(await module.run_transfer([item], directory, event=event))
 
     def allowed(self, event, source, tool=False, *, linked=True):
         module = self.bot.active.get(source)

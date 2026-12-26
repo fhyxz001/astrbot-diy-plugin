@@ -1,6 +1,6 @@
 name: astrbot_plugin_murasame
 display_name: 丛雨工具箱
-desc: 论坛、绘图、搜图、漫画、下载、文件监听和天气提醒。按需启用，沿用原有指令。
-version: 1.6.0
+desc: AI 创作中心、资源下载中心、漫画追更、论坛总结、每日简报、文件监听与天气提醒。按需启用，沿用原有指令。
+version: 2.0.0
 author: hexbkyoma
 astrbot_version: ">=4.30.4,<5"

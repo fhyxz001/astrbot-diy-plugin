@@ -333,8 +333,8 @@ def test_image_bridge_preserves_manifest_numbers():
         return path.stem == 'pixiv_3'
 
     class Bridge:
-        def sent(self, *args):
-            delivered.append(args)
+        def sent(self, *args, title):
+            delivered.append((*args, title))
 
     plugin._image_bridge = Bridge()
     plugin._send_image = send_image
@@ -342,7 +342,7 @@ def test_image_bridge_preserves_manifest_numbers():
         plugin._data_dir = Path(tmp)
         asyncio.run(plugin._do_search(_FakeEvent(), m.Settings(sharemoe_token='tok'),
                                       '丛雨', 3, {'batch': 'fixture'}))
-    assert delivered == [('fixture', 3, b'\x03', 'https://example.org/3.jpg')]
+    assert delivered == [('fixture', 3, b'\x03', 'https://example.org/3.jpg', '作品3')]
 
 
 def test_watchdog_reports_stage():

@@ -676,16 +676,31 @@ class CopyMangaPlugin(Star):
         # Resolve a displayed number before giving control back to the user:
         # a new search may replace the page before the worker first runs.
         selected_path = None
+        title = target
         if target.isdigit():
             try:
                 selected_path, _ = await self._resolve_target(key, target)
             except CopyMangaError as exc:
                 yield event.plain_result(str(exc))
                 return
+            cached = self._search_cache.get(key)
+            if cached and 1 <= int(target) <= len(cached.results):
+                title = cached.results[int(target) - 1].get("name") or target
+        center = getattr(self, 'download_center', None)
+        resource = ('copy', selected_path or target, group_override, selector)
+        job, duplicate = center.begin(event, 'copy', resource, title) if center else (None, '')
+        if duplicate:
+            yield event.plain_result(duplicate)
+            return
+        warn = center.similar_warning(event, title, exclude_job=job) if center and job else ''
+        if job is not None:
+            job.retry = (target, selector, group_override, selected_path)
         task = asyncio.create_task(
             self._run_download(umo, key, target, selector, group_override=group_override,
-                               selected_path=selected_path)
+                               selected_path=selected_path, job=job)
         )
+        if job is not None:
+            job.attach(task)
         self._tasks[key] = task
 
         def _cleanup(done_task: asyncio.Task) -> None:
@@ -693,7 +708,39 @@ class CopyMangaPlugin(Star):
                 self._tasks.pop(key, None)
 
         task.add_done_callback(_cleanup)
-        yield event.plain_result("⏳ 已创建下载任务，正在解析章节…（可用 /cp 状态 查看或 /cp 取消 中止）")
+        msg = "⏳ 已创建下载任务，正在解析章节…（可用 /cp 状态 查看或 /cp 取消 中止）"
+        if warn:
+            msg += f"\n{warn}"
+        yield event.plain_result(msg)
+
+    async def retry_download(self, event: AstrMessageEvent, payload) -> str:
+        target, selector, group_override, selected_path = payload
+        umo = getattr(event, "unified_msg_origin", "") or ""
+        key = self._session_key(event)
+        running = self._tasks.get(key)
+        if running is not None and not running.done():
+            return "当前会话已有下载任务，请先等待完成或发送 /cp 取消。"
+        center = getattr(self, 'download_center', None)
+        resource = ('copy', selected_path or target, group_override, selector)
+        job, duplicate = center.begin(event, 'copy', resource, target) if center else (None, '')
+        if duplicate:
+            return duplicate
+        if job is not None:
+            job.retry = payload
+        task = asyncio.create_task(
+            self._run_download(umo, key, target, selector, group_override=group_override,
+                               selected_path=selected_path, job=job)
+        )
+        if job is not None:
+            job.attach(task)
+        self._tasks[key] = task
+
+        def _cleanup(done_task: asyncio.Task) -> None:
+            if self._tasks.get(key) is done_task:
+                self._tasks.pop(key, None)
+
+        task.add_done_callback(_cleanup)
+        return f"已重试拷贝漫画下载任务：{target}"
 
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def handle_private_followup(self, event: AstrMessageEvent):
@@ -774,9 +821,13 @@ class CopyMangaPlugin(Star):
         *,
         group_override: str = "",
         selected_path: str | None = None,
+        job=None,
     ) -> None:
         progress: TaskProgress | None = None
         cancelled = False
+        center = getattr(self, 'download_center', None)
+        final_state = '失败'
+        final_note = ''
         try:
             if selected_path is not None:
                 path_word, chapter_uuid = selected_path, None
@@ -812,6 +863,10 @@ class CopyMangaPlugin(Star):
 
             progress = TaskProgress(comic_title=comic.title, total=len(selected))
             self._task_progress[key] = progress
+            if job is not None:
+                job.title = comic.title
+                job.state = '下载中'
+                job.progress = progress
 
             batch = len(selected) > 1
             if batch:
@@ -842,6 +897,8 @@ class CopyMangaPlugin(Star):
                                 umo,
                                 f"《{comic.title}》 {chapter.title}：已完整存在，跳过下载。\n{label}：{existed_path}",
                             )
+                            final_state = '已完成'
+                            final_note = f'已存在，跳过下载（{chapter.title}）'
                             return
                         continue
 
@@ -887,6 +944,7 @@ class CopyMangaPlugin(Star):
                     await asyncio.sleep(self.chapter_delay_ms / 1000.0)
 
             if not batch:
+                final_state = '已完成'
                 return
 
             zip_note = "（已打包为 ZIP）" if self.downloader.pack_zip else ""
@@ -904,9 +962,14 @@ class CopyMangaPlugin(Star):
                 "保存目录："
                 f"{self.download_root / filename_filter(comic.title)}"
             )
+            final_state = '失败' if failed and progress.downloaded == 0 and progress.existed == 0 else '已完成'
+            if failed:
+                final_note = f'已完成 {progress.done}/{progress.total} 章，失败 {len(failed)} 章'
             await self._send(umo, "\n".join(lines))
         except asyncio.CancelledError:
             cancelled = True
+            final_state = '已取消'
+            final_note = '用户已取消'
             if progress is not None and progress.cancelled_by_user:
                 await self._send(
                     umo,
@@ -915,12 +978,22 @@ class CopyMangaPlugin(Star):
                 )
             raise
         except (CopyMangaError, ValueError) as exc:
+            final_state = '失败'
+            final_note = str(exc)[:80]
             await self._send(umo, f"下载中止：{exc}")
         except Exception as exc:
+            final_state = '失败'
+            final_note = type(exc).__name__
             logger.exception("下载任务异常")
             await self._send(umo, f"下载中止：{exc}")
         finally:
             self._task_progress.pop(key, None)
+            if center and job is not None:
+                center.finish(
+                    job, final_state, note=final_note,
+                    notify=final_state in ('已完成', '失败'),
+                    manga_title=progress.comic_title if progress and progress.downloaded > 0 else '',
+                )
             # 每批只刷新一次，包括部分成功后中止的任务。插件卸载时不再访问其他服务。
             callback = getattr(self, 'on_chapters_saved', None)
             if callback and progress and progress.downloaded > 0 and (

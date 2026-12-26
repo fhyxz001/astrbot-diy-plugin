@@ -33,6 +33,7 @@ async def run(root):
         if key == 'mengyu':
             editor._guides = {}
             editor._history = TimedStore()
+            editor._last_failed = TimedStore()
             editor._previews = TimedStore()
             editor._tool_calls = TimedStore(1024)
             editor._busy = set()
@@ -83,14 +84,15 @@ async def run(root):
     bot.publish_image.assert_awaited_once_with(event, b'generated')
     bot.publish_image.return_value = 'http://localhost/unsafe'
     assert not await bridge.public_url(event, ref, mengyu, '')
+    event.get_group_id = lambda: ''
     new = bridge.begin(event)
     bridge.sent(batch, 1, b'stale', '')
     assert not bridge.cache
     for i in range(1, MAX_IMAGES + 1):
         bridge.sent(new, i, b'123', '')
     bridge.sent(bridge.begin(other), 1, b'123', '')
-    assert len(bridge.cache) == MAX_IMAGES and bridge.size == 3 * MAX_IMAGES
-    assert '没有可用' in await one(bridge.handle(event, '改图1 换色'))
+    assert len(bridge.cache) == MAX_IMAGES + 1 and bridge.size == 3 * (MAX_IMAGES + 1)
+    assert (await one(bridge.handle(event, '改图1 换色')))['images'] == [b'123']
     now += 1801
     assert not bridge.previous(event)
     assert '没有可用' in await one(bridge.handle(other, '改图1 换色'))
@@ -107,6 +109,17 @@ async def run(root):
     assert await one(bridge.draw_with_gpt(event, '1girl, solo, sunset')) == 'gpt-ok'
     assert gpt_prompts == ['1girl, solo, sunset']
 
+    # Restoring a work must not extend its own TTL or shorten a sibling's.
+    bridge.generated(event, path, '', 300, original='old')
+    bridge.generated(event, path, '', 600, original='new')
+    assert '回到作品2' in await one(bridge.handle(event, '回到作品2'))
+    now += 301
+    assert not bridge.previous(event) and '已过期' in await one(bridge.handle(event, '回到作品2'))
+    assert 'new' in await one(bridge.handle(event, '创作历史'))
+    for i in range(MAX_IMAGES):
+        bridge.generated(event, path, '', 600, original=f'work-{i}')
+    assert len(bridge._works(bot._session(event))) == MAX_IMAGES
+    assert '已过期' in await one(bridge.handle(event, '查看提示词3'))
     await bridge.close()
     assert not bridge.cache and not bridge.timer and not bridge.previous(event)
     print('Image routing, cross-engine handoff, URL validation, permissions and isolation OK')

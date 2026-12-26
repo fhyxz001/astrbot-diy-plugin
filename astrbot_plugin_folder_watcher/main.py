@@ -881,6 +881,18 @@ class FolderWatcherPlugin(Star):
         if not added and not removed:
             return
 
+        suppress = False
+        callback = getattr(self, "on_stable_files", None)
+        if added and callback is not None:
+            try:
+                suppress = bool(await callback(item, added))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 可选联动异常不应阻断监视
+                logger.warning("文件夹监听联动回调异常：%s", type(exc).__name__)
+        if suppress:
+            return
+
         text = await self._compose_message(item, added, removed)
         if not text:
             return

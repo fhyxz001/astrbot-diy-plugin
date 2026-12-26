@@ -25,7 +25,11 @@ def host(root):
     filters = types.SimpleNamespace(command=register, command_group=register, regex=register,
         llm_tool=register, event_message_type=register, on_llm_request=register,
         EventMessageType=types.SimpleNamespace(ALL=1))
-    stub('astrbot.api.event', AstrMessageEvent=Event, MessageChain=list, filter=filters)
+    class StubChain(list):
+        def message(self, text):
+            self.append(text)
+            return self
+    stub('astrbot.api.event', AstrMessageEvent=Event, MessageChain=StubChain, filter=filters)
     stub('astrbot.api.provider', ProviderRequest=object)
     stub('astrbot.api.message_components', **{k: type(k, (), {}) for k in ('Image','Reply','Plain','Node','Nodes')})
     stub('astrbot.core.message.message_event_result', MessageChain=list)

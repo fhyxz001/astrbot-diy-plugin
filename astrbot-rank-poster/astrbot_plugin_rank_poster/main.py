@@ -348,6 +348,21 @@ class RankPosterPlugin(Star):
                     if task and task.get("task_id")
                 ],
             )
+            center = getattr(self, 'download_center', None)
+            if center:
+                for number, task in submitted:
+                    if not task:
+                        continue
+                    tid = str(task.get("task_id") or "")
+                    url = state.items[number]
+                    center.record_submitted(
+                        event, 'rank', ('rank', url),
+                        f"{state.label} #{number}",
+                        state='排队中' if tid else '已提交',
+                        note=str(task.get("path") or ""),
+                        remote_id=tid,
+                        server=settings.server_url,
+                    )
 
         lines: list[str] = []
         if already_submitted:
@@ -411,13 +426,16 @@ class RankPosterPlugin(Star):
         except Exception:  # pragma: no cover - Pillow 异常时退回原图
             display, cropped = snapshot.image, False
 
-        host_client = ImageHostClient(
-            self._ensure_session(), settings, endpoints=self._image_host_endpoints
-        )
+        host = getattr(self, '_shared_host', None)
+        filename = f"rank_{type_key}_p{page}.jpg"
         try:
-            upload = await host_client.upload(
-                display, filename=f"rank_{type_key}_p{page}.jpg"
-            )
+            if host:
+                upload = await host.poster(display, filename, settings.image_host_expires_hours)
+            else:
+                host_client = ImageHostClient(
+                    self._ensure_session(), settings, endpoints=self._image_host_endpoints
+                )
+                upload = await host_client.upload(display, filename=filename)
         except ImageHostError as exc:
             self.logger.warning("upload poster to image host failed: %s", exc)
             yield event.plain_result(f"❌ 上传海报到图床失败：{exc}")
@@ -624,13 +642,15 @@ class RankPosterPlugin(Star):
         return "group" in (umo or "").lower()
 
     async def _build_check_message(self, settings: PluginSettings) -> str:
+        host = getattr(self, '_shared_host', None)
+        target = ('公共 RangPic' if host.configured() else '公共 RangPic 未配置') if host else (
+            f"{settings.image_host_url}（账号：{settings.image_host_username or '未配置'}）"
+        )
         lines: list[str] = [
             f"⚙️ 开放下载：{settings.server_url}/api/open/download"
             f"（Key：{'已配置' if settings.open_download_key else '未配置'}；"
             f"子目录：{settings.download_subdir or '下载根目录'}）",
-            f"🖼️ 海报图床：{settings.image_host_url}"
-            f"（账号：{settings.image_host_username or '未配置'}；"
-            f"保留：{settings.image_host_expires_hours} 小时）",
+            f"🖼️ 海报图床：{target}（保留：{settings.image_host_expires_hours} 小时）",
         ]
         started = time.perf_counter()
         try:

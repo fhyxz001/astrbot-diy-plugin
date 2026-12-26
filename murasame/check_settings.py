@@ -30,19 +30,26 @@ async def check(folder):
         config[key] = {k: field['default'] for k, field in section['items'].items()}
     marker = 'test-private-value'
     for group, field in [('nga', 'cookie'), ('weather', 'amap_key'), ('azusa', 'qb_password'),
-                         ('rank', 'open_download_key'), ('pan', 'cookie_115'), ('gofile', 'proxy')]:
+                         ('rank', 'open_download_key'), ('pan', 'cookie_115'), ('gofile', 'proxy'),
+                         ('rangpic', 'token'), ('rangpic', 'password'), ('rangpic', 'proxy_url')]:
         config[group][field] = marker
     await config.save_config_async({})
     view = SettingsView(config)
     snap = view.snapshot()
-    assert snap['version'] == '1.6.0'
+    assert snap['version'] == '2.0.0'
     assert snap['values']['linkage']['search_mode'] == '快速'
     assert snap['values']['linkage']['natural_mode'] == '智能'
-    switches = ('refresh_library','forum_expand','image_bridge','publish_image','pan_transfer','local_first')
+    switches = ('refresh_library','forum_expand','image_bridge','publish_image','pan_transfer','local_first',
+                'download_center','download_notify','manga_updates','daily_briefing','notify_polish')
     assert all(snap['values']['linkage'][key] is False for key in switches)
+    assert snap['values']['linkage']['briefing_time'] == '08:00'
+    assert snap['values']['linkage']['quiet_hours'] == '02:00-07:00'
+    assert not snap['values']['rangpic']['enabled']
+    assert snap['values']['linkage']['image_cache_mib'] == 256 and not snap['values']['linkage']['vision_provider']
     assert marker not in json.dumps(snap)
     rev = snap['revision']
-    for bad in [{'linkage': {'natural_mode': 'invalid'}}, {'linkage': {'search_mode': 'invalid'}},
+    for bad in [{'rangpic': {'timeout': 0}}, {'linkage': {'image_cache_mib': -1}},
+                {'rangpic': {'forum': 'wrong'}}, {'linkage': {'natural_mode': 'invalid'}}, {'linkage': {'search_mode': 'invalid'}},
                 {'nga': {'hot_count': 0}}, {'nga': {'hot_count': True}}, {'weather': {'missing': 1}},
                 {'unknown': {'enabled': True}}, {'rank': {'default_type': 'unknown'}},
                 {'nga': {'cookie': None}}, {'watch': {'watch_items': [{'__template_key': 'unknown'}]}}]:
@@ -57,6 +64,11 @@ async def check(folder):
     assert config['weather']['city'] == '杭州' and config['nga']['hot_count'] == 10
     assert marker not in json.dumps(result)
     assert (await view.apply({'revision': rev, 'patch': valid}))['status'] == 'error'
+    del config['rangpic']
+    await config.save_config_async({})
+    result = await view.apply({'revision': view.revision(), 'patch': {'rangpic': {'timeout': 18}}})
+    assert result['status'] == 'ok' and result['data']['values']['rangpic']['timeout'] == 18
+    assert not result['data']['values']['rangpic']['enabled']
     config.config_path.write_text('{}', encoding='utf-8')
     assert (await view.apply({'revision': view.revision(), 'patch': valid}))['status'] == 'error'
     print('Dashboard ZIP assets, protected fields, validation and concurrent-edit checks OK')

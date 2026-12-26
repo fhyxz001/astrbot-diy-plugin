@@ -1101,7 +1101,8 @@ class MengyuAiPlugin(Star):
         elif text == '扩写':
             async for result in self._handle_request(
                 event, draft.description, inline=replace(draft.options, level=3),
-                image_source=draft.source, preview=True,
+                image_source=draft.source, preview=True, bridge_origin=draft.bridge_origin,
+                original_prompt=draft.original_prompt,
             ):
                 yield result
             if self.interaction_current() and self._previews.get(key) is None:
@@ -1434,10 +1435,12 @@ class MengyuAiPlugin(Star):
                     return
 
                 if is_use_last_image(event.message_str):
-                    last_url = self._get_last_generated_url(key)
+                    bridge = getattr(self, '_image_bridge', None)
+                    previous = bridge.previous(event) if bridge else None
+                    last_url = '' if previous else self._get_last_generated_url(key)
                     event.should_call_llm(False)
                     event.stop_event()
-                    if not last_url:
+                    if not previous and not last_url:
                         yield event.plain_result(
                             "⚠️ 暂无可用的上一张公网图片链接（或已过期），请发送带网络链接的图片、直接发送图片 URL，或回复「取消」。"
                         )
@@ -1449,6 +1452,7 @@ class MengyuAiPlugin(Star):
                         pending.prompt,
                         require_image=True,
                         image_source=last_url,
+                        bridge_image=previous,
                         inline=pending.inline,
                         preview=pending.preview,
                         settings=settings,
@@ -1843,12 +1847,15 @@ class MengyuAiPlugin(Star):
                 )
                 return
             self._guides.pop(key, None)
-            async for result in bridge.draw_with_gpt(event, guide.optimized_prompt):
+            async for result in bridge.draw_with_gpt(event, guide.optimized_prompt, original=guide.prompt):
                 yield result
             return
 
-        if not initial and guide.optimized_prompt and lowered in {"生成", "出图", "画吧", "直接画", "开始画"}:
-            self._guides.pop(key, None)
+        compare = lowered in {"两个都画", "双引擎对比"} and not initial
+        if compare and not guide.optimized_prompt:
+            yield event.plain_result("请先发送画面描述，优化提示词后再对比。")
+            return
+        if not initial and guide.optimized_prompt and (compare or lowered in {"生成", "出图", "画吧", "直接画", "开始画"}):
             model_idx = guide.optimized_model if guide.optimized_model is not None else 11
             if model_idx == Z_IMAGE_MODEL_INDEX or guide.prompt_format == "natural":
                 model_idx = 13 if model_idx in {13, Z_IMAGE_MODEL_INDEX} else model_idx
@@ -1879,6 +1886,15 @@ class MengyuAiPlugin(Star):
                 source="",
                 scene=guide.prompt or text,
             )
+            if compare:
+                bridge = getattr(self, '_image_bridge', None)
+                if not bridge or not bridge.can_draw_with_gpt():
+                    yield event.plain_result('请先开启图片互通并启用 GPT，或回复「生成」只用梦羽。')
+                    return
+                async for result in bridge.compare(event, snapshot):
+                    yield result
+                return
+            self._guides.pop(key, None)
             async for result in self._handle_request(
                 event,
                 guide.prompt or text,
@@ -1957,7 +1973,7 @@ class MengyuAiPlugin(Star):
         if output.startswith(("✨ 梦羽英文提示词",)):
             bridge = getattr(self, "_image_bridge", None)
             has_gpt = bool(bridge and getattr(bridge, "can_draw_with_gpt", lambda: False)())
-            draw_tip = "回复「生成」（梦羽）或「GPT画」（ChatGPT2API）直接出图" if has_gpt else "回复「生成」直接用这组词出图"
+            draw_tip = "回复「生成」（梦羽）或「GPT画」（ChatGPT2API）直接出图；「两个都画」各生成一张，分别消耗额度" if has_gpt else "回复「生成」直接用这组词出图"
             output += (
                 f"\n\n💬 可直接复制使用；继续发「扩写 / 精简 / 自然语言 / 加点樱花」可继续微调，"
                 f"{draw_tip}，或回复「返回」「取消」。"
@@ -2022,6 +2038,9 @@ class MengyuAiPlugin(Star):
         image_source: str = "",
         *,
         bridge_image=None,
+        bridge_origin=None,
+        original_prompt: str = "",
+        ignore_attachments: bool = False,
         inline: InlineOptions | None = None,
         settings: RuntimeSettings | None = None,
         fallback_notice: str = "",
@@ -2059,10 +2078,13 @@ class MengyuAiPlugin(Star):
         self._previews.pop(key)
         persona = self._config_text('persona_character')
         if persona and not snapshot:
+            original_prompt = original_prompt or prompt
             prompt = re.sub(r'(?<=画)一?张?你(?!们)|^你(?=穿|戴|坐|站|在|的|拿|抱|和|$)', lambda _: persona, prompt)
         explicit_inline_source = (inline.image_source if inline else "") or ""
         resolved_source = (image_source or "").strip()
-        components = [] if snapshot else self._extract_image_components(event)
+        components = [] if snapshot or ignore_attachments else self._extract_image_components(event)
+        if bridge_image is not None:
+            bridge_origin = bridge_image.identity
         had_local_only_image = False
         auto_picked_recent = False
 
@@ -2154,7 +2176,8 @@ class MengyuAiPlugin(Star):
                 return
             self._remember_pending_edit(event, prompt, inline=inline, preview=preview)
             minutes = int(PENDING_EDIT_TTL // 60)
-            has_last_url = bool(self._get_last_generated_url(key))
+            bridge = getattr(self, '_image_bridge', None)
+            has_last_url = (bridge and bridge.previous(event)) or self._get_last_generated_url(key)
             lines = []
             if fallback_notice:
                 lines.append(fallback_notice)
@@ -2186,7 +2209,9 @@ class MengyuAiPlugin(Star):
             )
             if not resolved_source:
                 await self._restore_cooldown(cooldown_key, prev_cooldown)
-                yield event.plain_result('梦羽需要有效的公网图片链接。请改用 ChatGPT2API，或指定 --img 公网图链。')
+                tip = self._image_bridge.failed(event, 'mengyu', original_prompt or prompt, prompt,
+                                                editing=True, origin=bridge_origin)
+                yield event.plain_result('梦羽需要有效的公网图片链接。请改用 ChatGPT2API，或指定 --img 公网图链。' + tip)
                 return
 
         if not snapshot and self._config_bool('show_conversion', False):
@@ -2196,6 +2221,8 @@ class MengyuAiPlugin(Star):
             drawing = snapshot or await self._prepare_drawing(
                 event, prompt, options, spec, settings, resolved_source,
             )
+            if not snapshot and (bridge_origin is not None or original_prompt):
+                drawing = replace(drawing, bridge_origin=bridge_origin, original_prompt=original_prompt)
         except (Exception, asyncio.CancelledError) as exc:
             await self._restore_cooldown(cooldown_key, prev_cooldown)
             if isinstance(exc, asyncio.CancelledError):
@@ -2250,6 +2277,12 @@ class MengyuAiPlugin(Star):
         partial_error = ""
         fallback_from: int | None = None
         disabled = self._disabled_models()
+        bridge = getattr(self, '_image_bridge', None)
+
+        def retry_hint():
+            return bridge.failed(event, 'mengyu', drawing.original_prompt or drawing.description,
+                                 drawing.prompt, editing=bool(resolved_source),
+                                 origin=drawing.bridge_origin, snapshot=drawing) if bridge else ''
 
         try:
             async with self._semaphore:
@@ -2334,7 +2367,7 @@ class MengyuAiPlugin(Star):
                 if suggestions:
                     tips = " 或 ".join(f"「换 {idx}」" for idx in suggestions)
                     msg += f"\n💡 已保留刚才的提示词（5 分钟内有效），可直接回复{tips}换模型重试（无需重新输入）。"
-            yield event.plain_result(msg)
+            yield event.plain_result(msg + retry_hint())
             return
         except asyncio.CancelledError:
             if not entered_semaphore:
@@ -2347,7 +2380,7 @@ class MengyuAiPlugin(Star):
             await self._restore_cooldown(cooldown_key, prev_cooldown)
             logger.exception("梦羽 AI %s插件处理异常", action)
             yield event.plain_result(
-                f"{action}失败：插件内部错误，请查看 AstrBot 日志。"
+                f"{action}失败：插件内部错误，请查看 AstrBot 日志。" + retry_hint()
             )
             return
 
@@ -2375,9 +2408,13 @@ class MengyuAiPlugin(Star):
             self._remember_last_generated(
                 key, paths[0], last_url, settings.last_image_ttl
             )
-            bridge = getattr(self, '_image_bridge', None)
             if bridge:
-                bridge.generated(event, paths[0], generated[0].source, settings.last_image_ttl)
+                for index, (path, image) in enumerate(zip(paths, generated)):
+                    bridge.generated(event, path, image.source, settings.last_image_ttl,
+                                     engine='mengyu', model=format_model_name(model_index),
+                                     original=drawing.original_prompt or drawing.description,
+                                     prompt=drawing.prompt, negative=drawing.negative,
+                                     origin=drawing.bridge_origin, primary=index == 0)
 
         try:
             await self.store.maybe_cleanup()
@@ -2422,7 +2459,7 @@ class MengyuAiPlugin(Star):
 
         if not paths:
             await self._restore_cooldown(cooldown_key, prev_cooldown)
-            yield event.plain_result(f"{action}失败：接口没有返回图片。")
+            yield event.plain_result(f"{action}失败：接口没有返回图片。" + retry_hint())
             return
 
         image_components = [Image.fromFileSystem(str(path)) for path in paths]

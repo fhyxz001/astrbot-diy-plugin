@@ -398,9 +398,33 @@ class Pansou115Plugin(Star):
             self._selections.popitem(last=False)
         return state
 
-    async def run_transfer(self, items, directory):
+    async def run_transfer(self, items, directory, *, event=None):
+        center = getattr(self, 'download_center', None)
         try:
             outcomes = await self._transfer_selected(items, directory.target)
+            if center and event is not None:
+                for outcome in outcomes:
+                    item = outcome.item
+                    if outcome.skipped_reason:
+                        continue
+                    rid = ('share', item.share_code) if item.is_115_share else ('offline', item.url)
+                    if outcome.share_result is not None:
+                        center.record_submitted(
+                            event, 'pan', rid, outcome.share_result.share_title or item.title,
+                            state='已完成', note=f'已转存 {outcome.share_result.item_count} 项', ended=True,
+                        )
+                    elif outcome.offline_result is not None:
+                        ok = outcome.offline_result.success
+                        center.record_submitted(
+                            event, 'pan', rid, outcome.offline_result.name or item.title,
+                            state='已提交' if ok else '失败',
+                            note='已提交 115 离线' if ok else (outcome.offline_result.error or '云上传失败'),
+                            ended=not ok,
+                        )
+                    elif outcome.error:
+                        center.record_submitted(
+                            event, 'pan', rid, item.title, state='失败', note=outcome.error[:80], ended=True,
+                        )
             return format_transfer_results(outcomes, directory.label)
         except Cloud115Error as exc:
             return f"❌ 115 转存失败：{exc}"
@@ -447,6 +471,15 @@ class Pansou115Plugin(Star):
         if state.links:
             try:
                 result = await self._submit_offline_links(state.links, directory.target)
+                center = getattr(self, 'download_center', None)
+                if center:
+                    for link, task in zip(state.links, result.tasks):
+                        center.record_submitted(
+                            event, 'pan', ('offline', link), task.name or '115 离线任务',
+                            state='已提交' if task.success else '失败',
+                            note='已提交 115 离线' if task.success else (task.error or '云上传失败'),
+                            ended=not task.success,
+                        )
                 reply = format_offline_results(result, directory.label)
             except Cloud115Error as exc:
                 reply = f"❌ 115 云上传失败：{exc}"
@@ -454,7 +487,7 @@ class Pansou115Plugin(Star):
                 logger.error("115 offline upload failed: %s", type(exc).__name__)
                 reply = "❌ 云上传结果未确认，请检查 115 网盘。"
         else:
-            reply = await self.run_transfer(state.selected, directory)
+            reply = await self.run_transfer(state.selected, directory, event=event)
         yield event.plain_result(reply)
 
     async def terminate(self) -> None:
