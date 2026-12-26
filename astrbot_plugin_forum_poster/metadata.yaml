@@ -2,7 +2,7 @@ name: astrbot_plugin_forum_poster
 display_name: 论坛热帖推送
 desc: 监听本地文件夹（上传接口落盘目录），把论坛热帖截图（一帖一图、标题/tag 清单）逐条推送到绑定会话。
 short_desc: 本地文件夹新图自动推送（NGA / 小黑盒 / 小红书 / Instagram 热帖截图）
-version: 1.13.0
+version: 1.14.0
 author: hexbkyoma
 astrbot_version: ">=4.0.0"
 support_platforms:

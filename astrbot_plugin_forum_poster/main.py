@@ -43,6 +43,8 @@ unified_msg_origin，之后用 context.send_message 主动推送。
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import gzip
 import http.cookiejar
 import json
@@ -79,7 +81,7 @@ except Exception:  # pragma: no cover - 兼容测试或旧版 AstrBot
 
 
 PLUGIN_NAME = "astrbot_plugin_forum_poster"
-PLUGIN_VERSION = "1.10.0"
+PLUGIN_VERSION = "1.14.0"
 # 清单文字单条消息上限（字符）；更长的清单按行拆成多条顺序发送。
 MAX_BODY_CHARS = 1500
 # 图片发送分段上限：主人微信实测 1125x12486 整图可正常收到，阈值放宽
@@ -114,6 +116,18 @@ TEXT_FILENAME_RE = re.compile(
     r"^(?P<prefix>.+?)_(?P<source>[a-z0-9]+)_(?P<date>\d{8})_(?P<time>\d{4})\.txt$",
     re.IGNORECASE,
 )
+# 南+ gofile 归档文件（只归档存放，绝不推微信、不进 forum_ 批次）。
+# 新格式：[<前缀>]nanplus_gofile_<tid>.<YYYY-MM-DD>.<base64url>.<原文件名>
+NANPLUS_GOFILE_NEW_RE = re.compile(
+    r"nanplus_gofile_(\d+)\.(\d{4}-\d{2}-\d{2})\.([^.]*)\.(.+)$"
+)
+# 旧格式：[<前缀>]nanplus_gofile_<tid>_<原文件名>
+NANPLUS_GOFILE_OLD_RE = re.compile(r"nanplus_gofile_(\d+)_(.+)$")
+NANPLUS_GOFILE_STABILITY_SECONDS = 10.0
+NANPLUS_GOFILE_ERROR_SUPPRESS_SECONDS = 3600.0
+_GOFILE_B64_CHARS_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_GOFILE_ILLEGAL_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]')
+_GOFILE_MAX_SEGMENT_LEN = 64
 STATE_RETENTION_DAYS = 14
 MAX_ATTEMPTS = 5
 
@@ -624,6 +638,8 @@ def scan_image_dir(settings: Settings, watch: Path) -> list[LocalFile]:
         name = entry.name
         if name.startswith(".") or name.lower().startswith(".tmp-"):
             continue
+        if is_nanplus_gofile_filename(name):
+            continue
         if entry.suffix.lower() not in IMAGE_SUFFIXES:
             continue
         if not name_matches_prefix(name, prefix):
@@ -651,6 +667,8 @@ def scan_text_dir(settings: Settings, watch: Path | None = None) -> list[LocalFi
     for entry in sorted(watch.iterdir(), key=lambda p: p.name):
         name = entry.name
         if name.startswith(".") or name.lower().startswith(".tmp-"):
+            continue
+        if is_nanplus_gofile_filename(name):
             continue
         if entry.suffix.lower() != ".txt":
             continue
@@ -946,6 +964,301 @@ def stitch_xhs_images(images: list[LocalFile], out: Path) -> Path | None:
 
 
 
+# ---------------------------------------------------- 南+ gofile 文件归档
+@dataclass(frozen=True)
+class ParsedNanplusGofile:
+    tid: str
+    is_new: bool
+    date: str = ""
+    title: str = ""
+    subdirs: tuple[str, ...] = ()
+    original_name: str = ""
+
+
+def is_nanplus_gofile_filename(filename: str) -> bool:
+    """是否命中南+ gofile 命名（新格式或旧格式，含时间戳前缀）。"""
+    name = filename or ""
+    return bool(
+        NANPLUS_GOFILE_NEW_RE.search(name)
+        or NANPLUS_GOFILE_OLD_RE.search(name)
+    )
+
+
+def _sanitize_gofile_segment(segment: str) -> str:
+    """清洗南+ gofile 帖子标题或子目录段，防止非法字符与路径穿越。"""
+    if not segment or segment.strip() in {"", ".", ".."}:
+        return ""
+    cleaned = _GOFILE_ILLEGAL_CHARS_RE.sub("_", segment)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    if cleaned in {"", ".", ".."}:
+        return ""
+    if len(cleaned) > _GOFILE_MAX_SEGMENT_LEN:
+        cleaned = cleaned[:_GOFILE_MAX_SEGMENT_LEN].strip(" .")
+    if cleaned in {"", ".", ".."}:
+        return ""
+    return cleaned
+
+
+def _sanitize_gofile_filename(name: str) -> str:
+    """校验并清洗原文件名，保留空格与多点，杜绝路径分隔符与 . / ..。"""
+    cleaned = (name or "").replace("\x00", "")
+    cleaned = re.sub(r"[\\/]", "_", cleaned).strip("\r\n")
+    if not cleaned or cleaned in {".", ".."}:
+        raise ValueError("原文件名为空或非法")
+    return cleaned
+
+
+def _decode_nanplus_gofile_b64(b64_part: str) -> tuple[str, tuple[str, ...]]:
+    """解码 urlsafe base64 路径，返回 (帖子标题, 子目录段元组)。"""
+    if not b64_part:
+        raise ValueError("base64url 为空")
+    if not _GOFILE_B64_CHARS_RE.fullmatch(b64_part):
+        raise ValueError("base64url 包含非法字符")
+    padded = b64_part + "=" * (-len(b64_part) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"base64url 解码失败：{exc}") from exc
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"UTF-8 解码失败：{exc}") from exc
+    segments = [
+        cleaned
+        for part in decoded.split("/")
+        if (cleaned := _sanitize_gofile_segment(part))
+    ]
+    if not segments:
+        raise ValueError("解码后无有效帖子标题")
+    return segments[0], tuple(segments[1:])
+
+
+def parse_nanplus_gofile_filename(filename: str) -> ParsedNanplusGofile | None:
+    """解析南+ gofile 文件名（新格式优先于旧格式）。
+
+    命中新格式但解码/校验失败时抛出 ValueError，调用方应留原地并记录原因。
+    """
+    name = filename or ""
+    new_match = NANPLUS_GOFILE_NEW_RE.search(name)
+    if new_match:
+        tid, date_str, b64_part, orig_raw = new_match.groups()
+        try:
+            datetime.strptime(date_str, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError(f"日期格式无效：{date_str}") from exc
+        title, subdirs = _decode_nanplus_gofile_b64(b64_part)
+        orig_name = _sanitize_gofile_filename(orig_raw)
+        return ParsedNanplusGofile(
+            tid=tid,
+            is_new=True,
+            date=date_str,
+            title=title,
+            subdirs=subdirs,
+            original_name=orig_name,
+        )
+    old_match = NANPLUS_GOFILE_OLD_RE.search(name)
+    if old_match:
+        tid, orig_raw = old_match.groups()
+        orig_name = _sanitize_gofile_filename(orig_raw)
+        return ParsedNanplusGofile(
+            tid=tid,
+            is_new=False,
+            original_name=orig_name,
+        )
+    return None
+
+
+def _nanplus_gofile_target(
+    parsed: ParsedNanplusGofile, archive_root: Path
+) -> Path:
+    nanplus_root = archive_root / "nanplus_gofile"
+    if parsed.is_new:
+        folder_name = f"{parsed.title}_{parsed.date}"
+        target = nanplus_root.joinpath(
+            folder_name, *parsed.subdirs, parsed.original_name
+        )
+    else:
+        target = nanplus_root / parsed.tid / parsed.original_name
+    resolved_root = nanplus_root.resolve()
+    resolved_target = target.resolve()
+    if (
+        not resolved_target.is_relative_to(resolved_root)
+        or resolved_target == resolved_root
+    ):
+        raise ValueError("目标路径越界")
+    return target
+
+
+def _resolve_unique_target(target: Path) -> Path:
+    """目标已存在时按「主名 (1).扩展名」递增避让，绝不覆盖。"""
+    if not target.exists() and not target.is_symlink():
+        return target
+    stem = target.stem
+    suffix = target.suffix
+    parent = target.parent
+    counter = 1
+    while True:
+        candidate = parent / f"{stem} ({counter}){suffix}"
+        if not candidate.exists() and not candidate.is_symlink():
+            return candidate
+        counter += 1
+
+
+def _move_gofile_preserving(src: Path, target: Path) -> Path:
+    """安全移动文件：绝不覆盖，同盘 rename，跨盘回退复制+删除。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    dest = _resolve_unique_target(target)
+    try:
+        os.rename(src, dest)
+    except FileExistsError:
+        dest = _resolve_unique_target(target)
+        os.rename(src, dest)
+    except OSError:
+        dest = _resolve_unique_target(target)
+        tmp = dest.parent / f".tmp-{uuid.uuid4().hex}{dest.suffix}"
+        try:
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, dest)
+            src.unlink()
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+    return dest
+
+
+def _record_gofile_error(
+    error_cache: dict[str, tuple[float, str]] | None,
+    seen_err_keys: set[str],
+    entry: Path,
+    stat: os.stat_result,
+    now_ts: float,
+    message_prefix: str,
+    reason: str,
+) -> None:
+    err_key = f"{entry}|{stat.st_size}|{stat.st_mtime:.3f}"
+    seen_err_keys.add(err_key)
+    should_log = True
+    if error_cache is not None:
+        prev = error_cache.get(err_key)
+        if (
+            prev is not None
+            and prev[1] == reason
+            and now_ts - prev[0] < NANPLUS_GOFILE_ERROR_SUPPRESS_SECONDS
+        ):
+            should_log = False
+        else:
+            error_cache[err_key] = (now_ts, reason)
+    if should_log:
+        logger.warning("%s：%s（原因：%s）", message_prefix, entry.name, reason)
+
+
+def archive_nanplus_gofile_files(
+    settings: Settings,
+    now_ts: float,
+    error_cache: dict[str, tuple[float, str]] | None = None,
+) -> int:
+    """归档监听目录顶层及旧版 <tid> 积压目录里的南+ gofile 文件。
+
+    只归档存放，绝不推微信、不受 quiet_hours 与基线影响。
+    """
+    watch = settings.watch_path
+    if not watch.is_dir():
+        raise FileNotFoundError(f"目录不存在或不是文件夹：{watch}")
+    archive_root = settings.archive_path
+    nanplus_root = archive_root / "nanplus_gofile"
+    seen_err_keys: set[str] = set()
+    archived = 0
+
+    def process_entry(entry: Path, *, allow_old: bool) -> bool:
+        name = entry.name
+        if name.startswith(".") or name.lower().startswith(".tmp-"):
+            return False
+        if allow_old:
+            if not is_nanplus_gofile_filename(name):
+                return False
+        elif not NANPLUS_GOFILE_NEW_RE.search(name):
+            return False
+        try:
+            if not entry.is_file():
+                return False
+            stat = entry.stat()
+        except OSError:
+            return False
+        if now_ts - stat.st_mtime < NANPLUS_GOFILE_STABILITY_SECONDS:
+            return False
+        try:
+            parsed = parse_nanplus_gofile_filename(name)
+        except ValueError as exc:
+            _record_gofile_error(
+                error_cache,
+                seen_err_keys,
+                entry,
+                stat,
+                now_ts,
+                "南+ gofile 解码失败，保留原文件",
+                str(exc),
+            )
+            return False
+        if parsed is None or (not allow_old and not parsed.is_new):
+            return False
+        try:
+            target = _nanplus_gofile_target(parsed, archive_root)
+            final_dest = _move_gofile_preserving(entry, target)
+        except ValueError as exc:
+            _record_gofile_error(
+                error_cache,
+                seen_err_keys,
+                entry,
+                stat,
+                now_ts,
+                "南+ gofile 归档路径校验失败，保留原文件",
+                str(exc),
+            )
+            return False
+        except OSError as exc:
+            logger.warning(
+                "南+ gofile 归档移动失败：%s（tid=%s，原因：%s）",
+                name,
+                parsed.tid,
+                exc,
+            )
+            return False
+        try:
+            rel_target = final_dest.relative_to(archive_root).as_posix()
+        except ValueError:
+            rel_target = final_dest.name
+        logger.info(
+            "南+ gofile 归档成功%s：tid=%s，目标=%s",
+            "" if parsed.is_new else "（旧格式）",
+            parsed.tid,
+            rel_target,
+        )
+        return True
+
+    for entry in sorted(watch.iterdir(), key=lambda p: p.name):
+        if process_entry(entry, allow_old=True):
+            archived += 1
+
+    if nanplus_root.is_dir():
+        for subdir in sorted(nanplus_root.iterdir(), key=lambda p: p.name):
+            if not subdir.is_dir() or not subdir.name.isdigit():
+                continue
+            for entry in sorted(subdir.iterdir(), key=lambda p: p.name):
+                if process_entry(entry, allow_old=False):
+                    archived += 1
+            try:
+                if not any(subdir.iterdir()):
+                    subdir.rmdir()
+            except OSError:
+                pass
+
+    if error_cache is not None:
+        for key in list(error_cache):
+            if key not in seen_err_keys:
+                del error_cache[key]
+    return archived
+
+
 def scan_all(settings: Settings):
     """一次遍历监听目录，同时分出 forum 图 / txt 清单 / 小红书原图组。"""
     watch = settings.watch_path
@@ -958,6 +1271,8 @@ def scan_all(settings: Settings):
     for entry in sorted(watch.iterdir(), key=lambda p: p.name):
         name = entry.name
         if name.startswith(".") or name.lower().startswith(".tmp-"):
+            continue
+        if is_nanplus_gofile_filename(name):
             continue
         suffix = entry.suffix.lower()
         if suffix not in IMAGE_SUFFIXES and suffix != ".txt":
@@ -1850,6 +2165,7 @@ class ForumPosterPlugin(Star):
         self._poll_task: asyncio.Task[None] | None = None
         self._poll_lock = asyncio.Lock()
         self._closing = False
+        self._gofile_decode_errors: dict[str, tuple[float, str]] = {}
 
     # ------------------------------------------------------------- lifecycle
     async def initialize(self) -> None:
@@ -2217,6 +2533,13 @@ class ForumPosterPlugin(Star):
         now = datetime.now(timezone.utc)
         try:
             loop = asyncio.get_running_loop()
+            gofile_archived = await loop.run_in_executor(
+                None,
+                archive_nanplus_gofile_files,
+                settings,
+                now.timestamp(),
+                self._gofile_decode_errors,
+            )
             files, text_files, xhs_all = await loop.run_in_executor(
                 None, scan_all, settings)
         except OSError as exc:
@@ -2265,6 +2588,8 @@ class ForumPosterPlugin(Star):
         self.state.save()
 
         if pending_total == 0:
+            if gofile_archived:
+                return f"没有新的论坛图（已归档 {gofile_archived} 个南+ gofile 文件）。"
             return "没有新的论坛图。"
         if not self.state.bound_umos:
             return (

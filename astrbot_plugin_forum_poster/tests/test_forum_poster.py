@@ -1112,6 +1112,254 @@ async def run_v1123_tests() -> None:
         )
 
 
+async def run_v1140_tests() -> None:
+    """v1.14.0：南+ gofile 文件按帖子名+日期归档，绝不推微信。"""
+    import base64 as _b64
+    import errno as _errno
+    import logging as _logging
+    import time as _time
+    from unittest.mock import patch as _patch
+
+    def b64u(text: str) -> str:
+        return _b64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
+
+    def put_stable(folder: Path, name: str, data: bytes = b"gofile-data", age_sec: float = 30.0) -> Path:
+        path = put(folder, name, data)
+        ts = _time.time() - age_sec
+        os.utime(path, (ts, ts))
+        return path
+
+    # 1. 两个官方示例解码与路径映射
+    ex1_name = (
+        "20261226_212100_123_nanplus_gofile_3038943.2026-12-26."
+        "5YiG5Lqr5oiR55qE5Y-v54ix5aWz5Y-LIOesrOS6jOW8uS_lrZDnm67lvZVB.photo 1.jpg"
+    )
+    ex2_name = (
+        "nanplus_gofile_3038943.2026-12-26."
+        "5YiG5Lqr5oiR55qE5Y-v54ix5aWz5Y-LIOesrOS6jOW8uQ.top.png"
+    )
+    p1 = main.parse_nanplus_gofile_filename(ex1_name)
+    p2 = main.parse_nanplus_gofile_filename(ex2_name)
+    check(
+        p1 is not None
+        and p1.is_new
+        and p1.tid == "3038943"
+        and p1.date == "2026-12-26"
+        and p1.title == "分享我的可爱女友 第二弹"
+        and p1.subdirs == ("子目录A",)
+        and p1.original_name == "photo 1.jpg",
+        f"示例1解析正确（带时间戳前缀+子目录）：{p1}",
+    )
+    check(
+        p2 is not None
+        and p2.is_new
+        and p2.tid == "3038943"
+        and p2.date == "2026-12-26"
+        and p2.title == "分享我的可爱女友 第二弹"
+        and p2.subdirs == ()
+        and p2.original_name == "top.png",
+        f"示例2解析正确（无子目录）：{p2}",
+    )
+
+    # 2. 端到端集成：积压补归档（首轮即归档，含 watch_dir 与旧 <tid> 目录）、
+    #    未绑定与 quiet_hours 照常归档、绝不推微信、任意扩展名、冲突改名、清洗防逃逸、解码失败不删且日志去重
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        watch = root / "muse"
+        watch.mkdir()
+        archive = root / "archive_custom"
+        nanplus_root = archive / "nanplus_gofile"
+
+        # 构造启动前的积压：
+        # a) watch_dir 顶层新格式（含示例1、示例2、视频/压缩包/txt 等任意扩展名）
+        put_stable(watch, ex1_name, b"ex1-bytes")
+        put_stable(watch, ex2_name, b"ex2-bytes")
+        put_stable(
+            watch,
+            f"20261226_212101_000_nanplus_gofile_3038943.2026-12-26.{b64u('分享我的可爱女友 第二弹')}.clip.mp4",
+            b"mp4-bytes",
+        )
+        put_stable(
+            watch,
+            f"nanplus_gofile_3038943.2026-12-26.{b64u('分享我的可爱女友 第二弹')}.notes.txt",
+            b"txt-bytes",
+        )
+        # b) 被旧版误移进 <archive_path>/nanplus_gofile/<tid>/ 的新格式文件（清空后应删空目录）
+        misfiled_dir = nanplus_root / "998877"
+        misfiled_dir.mkdir(parents=True)
+        put_stable(
+            misfiled_dir,
+            f"20261226_212102_111_nanplus_gofile_998877.2026-12-25.{b64u('旧误移帖子/层1/层2')}.pack.tar.gz",
+            b"tar-bytes",
+        )
+        # c) 混合目录：一个 <tid>/ 里既有合法旧文件又有误移新格式文件 -> 只移走新格式，保留旧文件和目录
+        mixed_dir = nanplus_root / "112233"
+        mixed_dir.mkdir(parents=True)
+        legit_old = put_stable(mixed_dir, "legacy_kept.jpg", b"legit-old")
+        put_stable(
+            mixed_dir,
+            f"nanplus_gofile_112233.2026-12-24.{b64u('混合帖子')}.extra.zip",
+            b"zip-bytes",
+        )
+
+        # 配置包含安静时段（覆盖当前小时）且不绑定任何会话
+        now_hour = datetime.now().hour
+        quiet_str = f"{now_hour}-{(now_hour + 1) % 24}"
+        config = {
+            "watch_dir": str(watch),
+            "archive_dir": str(archive),
+            "quiet_hours": quiet_str,
+            "prefix": "forum_",
+        }
+        context = FakeContext()
+        plugin = main.ForumPosterPlugin(context, dict(config), data_dir=root / "data")
+
+        # 捕获日志验证：成功含 tid 与目标相对路径，失败含原因且不刷屏
+        records = []
+
+        class _MemHandler(_logging.Handler):
+            def emit(self, rec):
+                records.append((rec.levelno, rec.getMessage()))
+
+        handler = _MemHandler()
+        old_level = main.logger.level
+        main.logger.setLevel(_logging.INFO)
+        main.logger.addHandler(handler)
+        try:
+            # 第一轮（建基线，且未绑定会话、处于 quiet_hours）
+            res1 = await plugin.poll_once()
+            check("基线" in res1 and not context.sent, f"首轮建基线且绝不推微信：{res1}")
+            ex1_dest = nanplus_root / "分享我的可爱女友 第二弹_2026-12-26" / "子目录A" / "photo 1.jpg"
+            ex2_dest = nanplus_root / "分享我的可爱女友 第二弹_2026-12-26" / "top.png"
+            mp4_dest = nanplus_root / "分享我的可爱女友 第二弹_2026-12-26" / "clip.mp4"
+            txt_dest = nanplus_root / "分享我的可爱女友 第二弹_2026-12-26" / "notes.txt"
+            backlog_dest = nanplus_root / "旧误移帖子_2026-12-25" / "层1" / "层2" / "pack.tar.gz"
+            mixed_dest = nanplus_root / "混合帖子_2026-12-24" / "extra.zip"
+            check(
+                ex1_dest.is_file() and ex1_dest.read_bytes() == b"ex1-bytes"
+                and ex2_dest.is_file() and ex2_dest.read_bytes() == b"ex2-bytes"
+                and mp4_dest.is_file() and txt_dest.is_file()
+                and backlog_dest.is_file() and backlog_dest.read_bytes() == b"tar-bytes"
+                and mixed_dest.is_file() and mixed_dest.read_bytes() == b"zip-bytes",
+                "示例1/2、任意扩展名及积压补归档全部落位正确",
+            )
+            check(not misfiled_dir.exists(), "清空的误移 <tid> 目录被删除")
+            check(legit_old.is_file() and legit_old.read_bytes() == b"legit-old", "已归档旧格式文件不动")
+            check(
+                any("3038943" in msg and "nanplus_gofile/" in msg for _, msg in records),
+                "归档日志包含 tid 与目标相对路径",
+            )
+
+            # 绑定会话后继续验证：
+            plugin.state.bound_umos.append("test:private:1")
+            plugin.state.save()
+
+            # 3. 修改时间 < 10 秒的文件先跳过，不归档也不推微信
+            fresh = put_stable(
+                watch,
+                f"nanplus_gofile_3038943.2026-12-26.{b64u('分享我的可爱女友 第二弹')}.fresh.jpg",
+                b"fresh",
+                age_sec=1.0,
+            )
+            await plugin.poll_once()
+            check(fresh.is_file() and not context.sent, "修改时间小于10秒的文件跳过，待下轮处理")
+            old_ts = _time.time() - 20.0
+            os.utime(fresh, (old_ts, old_ts))
+            res_fresh = await plugin.poll_once()
+            check(
+                not fresh.exists()
+                and (nanplus_root / "分享我的可爱女友 第二弹_2026-12-26" / "fresh.jpg").is_file()
+                and not context.sent
+                and "没有新的" in res_fresh,
+                f"稳定后归档且不推微信：{res_fresh}",
+            )
+
+            # 4. 目标冲突自动改名，绝不覆盖
+            put_stable(watch, ex2_name, b"ex2-v2")
+            await plugin.poll_once()
+            put_stable(watch, ex2_name, b"ex2-v3-again")
+            await plugin.poll_once()
+            c1 = nanplus_root / "分享我的可爱女友 第二弹_2026-12-26" / "top (1).png"
+            c2 = nanplus_root / "分享我的可爱女友 第二弹_2026-12-26" / "top (2).png"
+            check(
+                ex2_dest.read_bytes() == b"ex2-bytes"
+                and c1.is_file() and c1.read_bytes() == b"ex2-v2"
+                and c2.is_file() and c2.read_bytes() == b"ex2-v3-again",
+                "目标冲突自动按 主名 (1)/(2).扩展名 改名，不覆盖原文件",
+            )
+
+            # 5. 旧格式兼容与冲突改名
+            put_stable(watch, "20261226_212100_123_nanplus_gofile_555666_old.mp3", b"old-1")
+            await plugin.poll_once()
+            put_stable(watch, "nanplus_gofile_555666_old.mp3", b"old-2")
+            await plugin.poll_once()
+            old_dir = nanplus_root / "555666"
+            check(
+                (old_dir / "old.mp3").read_bytes() == b"old-1"
+                and (old_dir / "old (1).mp3").read_bytes() == b"old-2"
+                and not context.sent,
+                "旧格式 nanplus_gofile_<tid>_<原文件名> 兼容归档且冲突改名",
+            )
+
+            # 6. 防御性清洗：../ 危险段与非法字符被清洗且不逃逸出 nanplus_gofile
+            evil_b64 = b64u("../危险:标题*?/../../子目录/.././a\\b")
+            put_stable(watch, f"nanplus_gofile_777888.2026-12-26.{evil_b64}.safe.png", b"safe")
+            evil_only = b64u("../../etc/passwd")
+            put_stable(watch, f"nanplus_gofile_777888.2026-12-26.{evil_only}.shadow.txt", b"shadow")
+            await plugin.poll_once()
+            safe_dest = nanplus_root / "危险_标题___2026-12-26" / "子目录" / "a_b" / "safe.png"
+            etc_dest = nanplus_root / "etc_2026-12-26" / "passwd" / "shadow.txt"
+            check(
+                safe_dest.is_file()
+                and safe_dest.resolve().is_relative_to(nanplus_root.resolve())
+                and etc_dest.is_file()
+                and etc_dest.resolve().is_relative_to(nanplus_root.resolve()),
+                "危险 ../ 与非法字符被清洗且严格限制在 nanplus_gofile 目录内",
+            )
+
+            # 7. 解码失败不删文件、不推微信、日志带原因且后续轮次去重不刷屏
+            records.clear()
+            bad1 = put_stable(watch, "nanplus_gofile_3038943.2026-12-26.bad!b64.jpg", b"bad1")
+            bad2 = put_stable(watch, "nanplus_gofile_3038943.2026-12-26._8A.jpg", b"bad2")
+            bad3 = put_stable(watch, f"nanplus_gofile_3038943.2026-12-26.{b64u('../..')}.jpg", b"bad3")
+            await plugin.poll_once()
+            await plugin.poll_once()
+            await plugin.poll_once()
+            warn_msgs = [msg for lvl, msg in records if lvl >= _logging.WARNING and "解码失败" in msg]
+            check(
+                bad1.is_file() and bad2.is_file() and bad3.is_file()
+                and not context.sent
+                and len(warn_msgs) == 3,
+                f"解码失败文件保留在原地不推微信，且三轮扫描仅各报一次日志：{len(warn_msgs)}",
+            )
+
+            # 8. 跨文件系统 rename 失败回退复制+删除
+            cross_src = put_stable(
+                watch,
+                f"nanplus_gofile_888999.2026-12-26.{b64u('跨盘测试')}.xdev.bin",
+                b"cross-fs-data",
+            )
+            real_rename = os.rename
+
+            def fake_rename(src, dst):
+                if "xdev.bin" in str(src):
+                    raise OSError(_errno.EXDEV, "Invalid cross-device link")
+                return real_rename(src, dst)
+
+            with _patch("os.rename", side_effect=fake_rename):
+                await plugin.poll_once()
+            xdev_dest = nanplus_root / "跨盘测试_2026-12-26" / "xdev.bin"
+            check(
+                not cross_src.exists()
+                and xdev_dest.is_file()
+                and xdev_dest.read_bytes() == b"cross-fs-data",
+                "跨文件系统 rename 失败时回退复制+删除成功",
+            )
+        finally:
+            main.logger.removeHandler(handler)
+            main.logger.setLevel(old_level)
+
+
 async def run() -> None:
     # 1. 文件名解析
     parsed = main.parse_filename("forum_nga_20261211_1351_01of02.jpg", "forum_")
@@ -1254,6 +1502,7 @@ async def run() -> None:
     await run_v190_tests()
     await run_v1100_tests()
     await run_v1123_tests()
+    await run_v1140_tests()
     print("全部测试通过")
 
 

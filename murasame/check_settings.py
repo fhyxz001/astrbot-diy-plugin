@@ -40,7 +40,7 @@ async def check(folder):
     assert 'prompt' in config.schema and config.schema['prompt']['items']['enabled']['default'] is True
     assert 'publish_image' not in config.schema['linkage']['items']
     assert 'mengyu' not in config.schema['rangpic']['items']
-    assert snap['version'] == '2.0.0'
+    assert snap['version'] == '2.0.1'
     assert snap['values']['linkage']['search_mode'] == '快速'
     assert snap['values']['linkage']['natural_mode'] == '智能'
     switches = ('refresh_library','forum_expand','image_bridge','pan_transfer','local_first',
