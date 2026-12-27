@@ -73,6 +73,40 @@ def _as_str(value: Any, default: str = "") -> str:
     return str(value).strip()
 
 
+def _encode_single_byte_compat(text: str) -> bytes | None:
+    raw = bytearray()
+    for char in text:
+        try:
+            raw.extend(char.encode("latin-1"))
+            continue
+        except UnicodeEncodeError:
+            pass
+        try:
+            raw.extend(char.encode("cp1252"))
+        except UnicodeEncodeError:
+            return None
+    if not any(byte >= 0x80 for byte in raw):
+        return None
+    return bytes(raw)
+
+
+def _repair_mojibake(text: str) -> str:
+    """尽量还原 UTF-8 被按 latin-1/cp1252 误解码产生的乱码，正常中文保持不变。"""
+    current = text
+    for _ in range(4):
+        raw = _encode_single_byte_compat(current)
+        if raw is None:
+            break
+        try:
+            candidate = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            break
+        if candidate == current:
+            break
+        current = candidate
+    return current
+
+
 def _as_keywords(value: Any) -> tuple[str, ...]:
     """把 list / 逗号分隔字符串统一成去重后的关键词元组。"""
     if value is None:
@@ -88,7 +122,7 @@ def _as_keywords(value: Any) -> tuple[str, ...]:
 
     result: list[str] = []
     for item in items:
-        keyword = str(item or "").strip()
+        keyword = _repair_mojibake(str(item or "").strip())
         if keyword and keyword not in result:
             result.append(keyword)
     # 用户显式清空列表时表示关闭关键词触发，不强行回填默认值。

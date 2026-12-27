@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests" / "stubs"))
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT.parent))
 
 TEMP_ROOT = Path(tempfile.mkdtemp(prefix="rank_poster_test_"))
 os.environ["ASTRBOT_STUB_DATA_DIR"] = str(TEMP_ROOT / "plugin_data")
@@ -34,26 +34,26 @@ os.environ["ASTRBOT_STUB_DATA_DIR"] = str(TEMP_ROOT / "plugin_data")
 from aiohttp import web  # noqa: E402
 from PIL import Image  # noqa: E402
 
-from astrbot_plugin_rank_poster.core.config import (  # noqa: E402
+from rank.core.config import (  # noqa: E402
     DEFAULT_OPEN_DOWNLOAD_KEY,
     PluginSettings,
 )
-from astrbot_plugin_rank_poster.core.image_host import (  # noqa: E402
+from rank.core.image_host import (  # noqa: E402
     ImageHostClient,
     ImageHostError,
 )
-from astrbot_plugin_rank_poster.core.image_util import crop_page  # noqa: E402
-from astrbot_plugin_rank_poster.core.open_download import (  # noqa: E402
+from rank.core.image_util import crop_page  # noqa: E402
+from rank.core.open_download import (  # noqa: E402
     OpenDownloadClient,
     build_target_path,
     format_file_size,
 )
-from astrbot_plugin_rank_poster.core.parsing import (  # noqa: E402
+from rank.core.parsing import (  # noqa: E402
     detect_page,
     detect_type,
     parse_selection,
 )
-from astrbot_plugin_rank_poster.main import RankPosterPlugin  # noqa: E402
+from rank.main import RankPosterPlugin  # noqa: E402
 
 COVERS_PER_GROUP = 10
 GROUP_HEIGHT = 2560
@@ -685,9 +685,22 @@ async def test_flow() -> None:
         await runner.cleanup()
 
 
+def test_config_keywords_mojibake_repair() -> None:
+    l1 = [word.encode("utf-8").decode("latin-1") for word in ("排行榜", "日榜", "rank")]
+    l2 = [word.encode("utf-8").decode("latin-1") for word in l1]
+    for sample in (l1, l2):
+        settings = PluginSettings.from_config({"trigger_keywords": sample})
+        check(
+            settings.trigger_keywords == ("排行榜", "日榜", "rank"),
+            f"触发词乱码修复失败：{settings.trigger_keywords}",
+        )
+    check(PluginSettings.from_config({"trigger_keywords": []}).trigger_keywords == (), "显式清空应保持为空")
+
+
 async def main() -> None:
     test_parsing()
     test_padded_layout()
+    test_config_keywords_mojibake_repair()
     await test_flow()
     print("ALL TESTS PASSED")
 

@@ -11,9 +11,9 @@ from check_modules import host
 
 async def run(root):
     host(root)
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from astrbot_plugin_copymanga import main as cp
-    from astrbot_plugin_mangalib.main import MangaPlugin
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from modules.copy import main as cp
+    from modules.library.main import MangaPlugin
     from library_bridge import LibraryBridge
 
     library = MangaPlugin(MagicMock(), {'baseurl': 'http://localhost'})

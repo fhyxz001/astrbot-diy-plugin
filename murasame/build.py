@@ -1,26 +1,26 @@
-"""Build one installable plugin without modifying the independent plugin sources."""
+"""Build one installable plugin from murasame/modules."""
 import ast
 import json
 from pathlib import Path
 import zipfile
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent
+MODULES_DIR = HERE / 'modules'
 PLUGIN = 'astrbot_plugin_murasame'
 SOURCES = {
-    'nga': ('NGA 帖子', 'nga_preview'),
-    'forum': ('论坛推送', 'forum_poster'),
-    'gpt': ('绘图 · ChatGPT2API', 'chatgpt2api_image'),
-    'sharemoe': ('搜图 · ShareMoe', 'sharemoe_search'),
-    'library': ('本地漫画库', 'mangalib'),
-    'copy': ('拷贝漫画', 'copymanga'),
-    'suread': ('Suwayomi 漫画阅读', 'suwayomi_reader'),
-    'azusa': ('梓喵 PT', 'azusa_plugin'),
-    'pan': ('盘搜与 115', 'pansou115'),
-    'gofile': ('GoFile 下载', 'gofile'),
-    'rank': ('排行榜', 'astrbot-rank-poster/astrbot_plugin_rank_poster'),
-    'watch': ('文件监听', 'folder_watcher'),
-    'weather': ('天气提醒', 'qweather'),
+    'nga': 'NGA 帖子',
+    'forum': '论坛推送',
+    'gpt': '绘图 · ChatGPT2API',
+    'sharemoe': '搜图 · ShareMoe',
+    'library': '本地漫画库',
+    'copy': '拷贝漫画',
+    'suread': 'Suwayomi 漫画阅读',
+    'azusa': '梓喵 PT',
+    'pan': '盘搜与 115',
+    'gofile': 'GoFile 下载',
+    'rank': '排行榜',
+    'watch': '文件监听',
+    'weather': '天气提醒',
 }
 PROMPT_CORE_FILES = (
     'core/__init__.py', 'core/errors.py', 'core/prompt_templates.py',
@@ -134,116 +134,120 @@ def adapt(folder, key, text):
 def build(dist):
     modules, schema, handlers = {}, {}, []
     schema['linkage'] = {'type': 'object', 'description': '智能联动', 'items': {
-        'enabled': {'type': 'bool', 'default': False, 'description': '私聊自动多源搜漫画',
-                    'hint': '私聊发「搜漫画 书名」，可按编号试读，或在阅读与搜索之间切换。'},
+        'enabled': {'type': 'bool', 'default': False, 'description': '私聊多源搜漫画',
+                    'hint': '发「搜漫画 书名」启用多源搜索与试读。'},
         'search_mode': {'type': 'string', 'default': '快速', 'options': ['快速', '综合', '智能'],
-                        'description': '默认漫画搜索策略',
-                        'hint': '快速：首个命中即返回。综合：并行查询并按来源分组。智能：按书名后的「最新话」「单行本」等选择优先源。可用「搜漫画 综合 书名」临时切换。'},
+                        'description': '默认搜索策略',
+                        'hint': '快速先命中；综合并行查；智能按后缀选源。'},
         'natural_mode': {'type': 'string', 'default': '智能', 'options': ['严格', '智能', '宽松'],
-                         'description': '漫画搜索与试读的自然语言识别模式',
-                         'hint': '严格：需明确提到漫画。智能：也识别书名号和当前漫画上下文。宽松：兼容「帮我搜 书名」「我要看 书名」。不影响显式指令。'},
-        'local_check': {'type': 'bool', 'default': True, 'description': '搜漫画前先看本地有没有',
-                        'hint': '先检查本地漫画库里是否已有同名漫画，避免重复下载。'},
-        'local_first': {'type': 'bool', 'default': False, 'description': '本地命中时暂停外部搜索',
-                        'hint': '需开启本地查重。快速或智能搜索命中相似目录后，回复「继续搜索」才访问外部来源。综合搜索仍查询所有已启用来源。'},
+                         'description': '自然语言识别',
+                         'hint': '严格需提「漫画」；智能识书名号；宽松兼容省略。'},
+        'local_check': {'type': 'bool', 'default': True, 'description': '本地查重',
+                        'hint': '搜前先查本地漫画库，避免重复下载。'},
+        'local_first': {'type': 'bool', 'default': False, 'description': '本地命中暂停外搜',
+                        'hint': '快速/智能命中本地后，回「继续搜索」再外搜。'},
         'copy_first': {'type': 'bool', 'default': False, 'description': '优先搜拷贝漫画',
-                       'hint': '打开先搜拷贝（看连载更快）；关闭先搜梓喵（找单行本更全）。'},
-        'pan_fallback': {'type': 'bool', 'default': False, 'description': '允许漫画搜索使用盘搜',
-                         'hint': '快速与智能搜索最后才查盘搜；综合搜索与其他来源同时查询。'},
-        'pan_transfer': {'type': 'bool', 'default': False, 'description': '允许把盘搜结果存进 115',
-                         'hint': '仅私聊管理员有效：回复「转存1」就能保存（需同时开启上面那项）。'},
-        'refresh_library': {'type': 'bool', 'default': False, 'description': '拷贝下载完后刷新本地书架',
-                            'hint': '下完自动更新本地漫画目录，方便接着查重或阅读。'},
-        'forum_expand': {'type': 'bool', 'default': False, 'description': '支持回复「展开编号」看 NGA 热帖',
-                         'hint': '收到 NGA 推送列表后，回复「展开2」直接预览第 2 帖详情（群里限管理员）。'},
-        'image_bridge': {'type': 'bool', 'default': False, 'description': '图片互通：GPT 创作中心',
-                         'hint': '开启 GPT 创作历史、收藏搜图素材、提示词直连「GPT画」与失败重试。'},
-        'image_cache_mib': {'type': 'int', 'default': 256, 'description': '搜图与素材全局缓存上限（MiB）',
+                       'hint': '开：先搜拷贝；关：先搜梓喵。'},
+        'pan_fallback': {'type': 'bool', 'default': False, 'description': '允许盘搜兜底',
+                         'hint': '快速/智能最后查；综合与其他源并行。'},
+        'pan_transfer': {'type': 'bool', 'default': False, 'description': '允许转存 115',
+                         'hint': '仅管理员私聊回「转存1」（需开盘搜兜底）。'},
+        'refresh_library': {'type': 'bool', 'default': False, 'description': '下完刷新本地书架',
+                            'hint': '拷贝下载完成后自动更新本地目录。'},
+        'forum_expand': {'type': 'bool', 'default': False, 'description': 'NGA 列表展开编号',
+                         'hint': '收到清单后回「展开2」预览（群聊限管理员）。'},
+        'image_bridge': {'type': 'bool', 'default': False, 'description': '图片互通（GPT 创作）',
+                         'hint': '开启创作历史、素材收藏、「GPT画」与重试。'},
+        'image_cache_mib': {'type': 'int', 'default': 256, 'description': '素材缓存上限（MiB）',
                             'slider': {'min': 1, 'max': 4096, 'step': 1},
-                            'hint': '每位发言人在每个会话最多 20 张、64 MiB。容量不足会淘汰旧图。'},
-        'vision_provider': {'type': 'string', 'default': '', 'description': '素材理解：视觉模型提供商 ID',
-                            'hint': '留空禁用。仅在明确提取描述、配色或风格时，将缩略图发送给指定的 AstrBot 视觉模型。'},
-        'download_center': {'type': 'bool', 'default': False, 'description': '启用资源下载中心',
-                            'hint': '统一汇总拷贝漫画、梓喵、115、GoFile、排行榜下载任务，支持 /下载任务、下载进度N、取消任务N、重试任务N 与去重提醒（仅私聊）。'},
-        'download_notify': {'type': 'bool', 'default': False, 'description': '下载完成与文件监听联动通知',
-                            'hint': '开启后任务完成/失败或文件监听匹配到下载任务时主动私聊提醒（受免打扰时段限制）。'},
-        'manga_updates': {'type': 'bool', 'default': False, 'description': '启用漫画追更',
-                          'hint': '私聊发「追更 书名」「追更列表」「检查更新」，通过拷贝漫画检测新章节并支持主动提醒。'},
-        'daily_briefing': {'type': 'bool', 'default': False, 'description': '启用每日综合简报',
-                           'hint': '仅私聊手动发送「订阅简报」后按时推送天气、漫画、下载、论坛与文件变化摘要，绝不自动发送到群聊。'},
-        'briefing_time': {'type': 'string', 'default': '08:00', 'description': '每日简报发送时间（HH:MM）',
-                          'hint': '例如 08:00，受免打扰时段约束。'},
-        'quiet_hours': {'type': 'string', 'default': '02:00-07:00', 'description': '主动通知免打扰时段',
-                        'hint': '格式 HH:MM-HH:MM，留空不启用免打扰。'},
-        'timezone': {'type': 'string', 'default': 'Asia/Shanghai', 'description': '简报与免打扰时区',
+                            'hint': '单会话每人限 20 张 / 64 MiB，超额淘汰旧图。'},
+        'vision_provider': {'type': 'string', 'default': '', 'description': '视觉模型提供商 ID',
+                            'hint': '留空禁用；仅提取描述、配色或风格时调用。'},
+        'download_center': {'type': 'bool', 'default': False, 'description': '资源下载中心',
+                            'hint': '汇总多源任务，支持进度、取消与重试（仅私聊）。'},
+        'download_notify': {'type': 'bool', 'default': False, 'description': '下载与监听联动通知',
+                            'hint': '任务完成或匹配文件时私聊提醒。'},
+        'manga_updates': {'type': 'bool', 'default': False, 'description': '漫画追更',
+                          'hint': '私聊发「追更 书名」定期检测新章节。'},
+        'daily_briefing': {'type': 'bool', 'default': False, 'description': '每日综合简报',
+                           'hint': '私聊「订阅简报」后定时推送摘要。'},
+        'briefing_time': {'type': 'string', 'default': '08:00', 'description': '简报发送时间',
+                          'hint': '格式 HH:MM，受免打扰限制。'},
+        'quiet_hours': {'type': 'string', 'default': '02:00-07:00', 'description': '免打扰时段',
+                        'hint': '格式 HH:MM-HH:MM，留空不启用。'},
+        'timezone': {'type': 'string', 'default': 'Asia/Shanghai', 'description': '时区',
                      'hint': '如 Asia/Shanghai。'},
-        'notify_polish': {'type': 'bool', 'default': False, 'description': '主动通知启用 AI 开场润色',
-                          'hint': '调用 AstrBot 当前或指定模型润色 1–2 句开场白，失败自动回退原文。'},
-        'notify_provider': {'type': 'string', 'default': '', 'description': '通知润色模型提供商 ID',
-                            'hint': '留空跟随会话当前模型。'},
+        'notify_polish': {'type': 'bool', 'default': False, 'description': '通知 AI 润色',
+                          'hint': '润色 1–2 句开场白，失败回退原文。'},
+        'notify_provider': {'type': 'string', 'default': '', 'description': '润色模型提供商 ID',
+                            'hint': '留空跟随当前会话模型。'},
     }}
     schema['prompt'] = {'type': 'object', 'description': '提示词工坊', 'items': {
-        'enabled': {'type': 'bool', 'default': True, 'description': '启用提示词生成与优化'},
+        'enabled': {'type': 'bool', 'default': True, 'description': '启用提示词工坊'},
         'default_strategy': {
             'type': 'string', 'default': 'english_natural',
             'options': ['english_natural', 'danbooru', 'illustration', 'pixel', 'pencil', 'natural_zh', 'moss'],
-            'labels': ['英文自然语言（推荐 GPT）', '二次元标签（Danbooru）', '唯美插画标签', '像素画标签', '铅笔淡彩标签', '中文自然语言', '写实自然语言'],
-            'description': '默认提示词风格',
+            'labels': ['英文自然语言（推荐）', '二次元标签', '唯美插画标签', '像素画标签', '铅笔淡彩标签', '中文自然语言', '写实自然语言'],
+            'description': '默认风格',
         },
-        'enhancement_level': {'type': 'int', 'default': 2, 'description': '创意增强等级（0 关闭 / 1 忠实 / 2 智能 / 3 扩写）',
+        'enhancement_level': {'type': 'int', 'default': 2, 'description': '创意增强等级',
+                              'hint': '0 关闭 · 1 忠实 · 2 智能 · 3 扩写',
                               'slider': {'min': 0, 'max': 3, 'step': 1}},
-        'converter_provider': {'type': 'string', 'default': '', 'description': '提示词转换模型提供商 ID',
-                               'hint': '留空跟随当前会话的聊天模型。'},
+        'converter_provider': {'type': 'string', 'default': '', 'description': '转换模型提供商 ID',
+                               'hint': '留空跟随当前会话模型。'},
         'convert_timeout': {'type': 'int', 'default': 30, 'description': '转换超时（秒）',
                             'slider': {'min': 5, 'max': 180, 'step': 5}},
         'convert_retries': {'type': 'int', 'default': 1, 'description': '失败重试次数',
                             'slider': {'min': 0, 'max': 2, 'step': 1}},
-        'convert_cache': {'type': 'bool', 'default': True, 'description': '缓存近期转换结果'},
-        'detect_tags': {'type': 'bool', 'default': True, 'description': '已写好英文标签时跳过转换'},
+        'convert_cache': {'type': 'bool', 'default': True, 'description': '缓存转换结果'},
+        'detect_tags': {'type': 'bool', 'default': True, 'description': '英文标签跳过转换'},
         'use_characters': {'type': 'bool', 'default': True, 'description': '启用内置角色词典'},
         'custom_characters': {'type': 'text', 'default': '', 'description': '自定义角色词典（JSON）',
                               'hint': '留空仅使用内置词典。'},
         'tag_validation': {'type': 'string', 'default': 'standard', 'options': ['standard', 'strict', 'loose'],
-                           'labels': ['标准', '严格', '宽松'], 'description': '标签词典校验模式'},
-        'online_tag_check': {'type': 'bool', 'default': False, 'description': '在线校验未知标签'},
+                           'labels': ['标准', '严格', '宽松'], 'description': '标签校验模式'},
+        'online_tag_check': {'type': 'bool', 'default': False, 'description': '在线校验未知标签',
+                             'hint': '会向外部查询未知标签。'},
         'tag_dedup': {'type': 'bool', 'default': True, 'description': '标签去重'},
         'tag_normalize': {'type': 'bool', 'default': True, 'description': '标签统一格式'},
-        'tag_conflicts': {'type': 'bool', 'default': True, 'description': '检查明显冲突标签'},
+        'tag_conflicts': {'type': 'bool', 'default': True, 'description': '检查冲突标签'},
         'max_tags': {'type': 'int', 'default': 50, 'description': '标签数量上限',
                      'slider': {'min': 5, 'max': 100, 'step': 1}},
-        'tag_whitelist': {'type': 'text', 'default': '', 'description': '标签自定义白名单（逗号分隔）'},
-        'allow_group': {'type': 'bool', 'default': True, 'description': '允许在群聊中使用'},
-        'template_enhancement': {'type': 'text', 'default': '', 'description': '通用补充提示词规则'},
+        'tag_whitelist': {'type': 'text', 'default': '', 'description': '标签白名单',
+                          'hint': '英文逗号分隔，避免被过滤。'},
+        'allow_group': {'type': 'bool', 'default': True, 'description': '允许群聊使用'},
+        'template_enhancement': {'type': 'text', 'default': '', 'description': '通用补充规则',
+                                 'hint': '附加在所有风格的转换提示词后。'},
         'template_english_natural': {'type': 'text', 'default': '', 'description': '英文自然语言补充规则'},
         'template_danbooru': {'type': 'text', 'default': '', 'description': '二次元标签补充规则'},
     }}
     schema['rangpic'] = {'type': 'object', 'description': '公共图床 · RangPic', 'items': {
         'enabled': {'type': 'bool', 'default': False, 'description': '启用公共图床'},
-        'base_url': {'type': 'string', 'default': '', 'description': 'RangPic 图床地址',
-                     'hint': '填写完整 http(s) 地址。凭据和地址整组使用，不与模块独立配置混用。'},
+        'base_url': {'type': 'string', 'default': '', 'description': '图床地址',
+                     'hint': '完整 http(s) 地址，不与模块配置混用。'},
         'token': {'type': 'string', 'default': '', 'description': '图床令牌（优先）', 'secret': True},
         'username': {'type': 'string', 'default': '', 'description': '图床账号'},
         'password': {'type': 'string', 'default': '', 'description': '图床密码', 'secret': True},
-        'proxy_url': {'type': 'string', 'default': '', 'description': '上传代理（HTTP / SOCKS5）', 'secret': True},
+        'proxy_url': {'type': 'string', 'default': '', 'description': '上传代理', 'secret': True},
         'timeout': {'type': 'int', 'default': 30, 'description': '上传超时（秒）',
                     'slider': {'min': 1, 'max': 300, 'step': 1}},
         'expires_hours': {'type': 'int', 'default': 72, 'description': '默认有效期（小时）',
                           'slider': {'min': 0, 'max': 87600, 'step': 1},
-                          'hint': '搜图使用此值，0 为不过期。论坛和排行榜沿用各自配置。'},
+                          'hint': '供搜图使用，0 为不过期。'},
     }}
     for key, title in [('sharemoe', '搜图'), ('forum', '论坛推送'), ('rank', '排行榜')]:
         schema['rangpic']['items'][key] = {
             'type': 'string', 'default': '自动', 'options': ['自动', '公共', '独立'],
-            'description': title + '图床选择',
-            'hint': '自动优先使用模块已有配置，未设置时使用公共图床。'}
+            'description': title + '图床',
+            'hint': '自动优先模块配置，未设则用公共图床。'}
     schema['migration'] = {'type': 'object', 'description': '配置迁移', 'items': {
         'import_once': {'type': 'bool', 'default': False, 'description': '导入旧插件配置',
                         'hint': '保存并重载后执行一次。自动备份，跳过已启用或改动过的分组，不开启模块。完成后刷新页面。'}
     }}
     files = {'modules/__init__.py': '', '__init__.py': '',
              'migrate.py': (HERE / 'migrate.py').read_text('utf-8')}
-    for key, (label, src) in SOURCES.items():
-        folder = ROOT / (src if '/' in src or src == 'azusa_plugin' else 'astrbot_plugin_' + src)
+    for key, label in SOURCES.items():
+        folder = MODULES_DIR / key
         settings = json.loads((folder / '_conf_schema.json').read_text('utf-8-sig'))
         settings.pop('enabled', None)
         if key == 'rank':
@@ -269,8 +273,8 @@ def build(dist):
             files[prefix + rel.as_posix()] = text
         if (folder / 'LICENSE').exists():
             files[prefix + 'LICENSE'] = (folder / 'LICENSE').read_text('utf-8')
-    # Bundle only the prompt optimization engine & dictionaries, without Mengyu drawing code.
-    prompt_src = ROOT / 'astrbot_plugin_mengyu_ai'
+    # Bundle built-in prompt optimization engine & dictionaries.
+    prompt_src = MODULES_DIR / 'prompt_core'
     files['modules/prompt_core/__init__.py'] = ''
     for rel in PROMPT_CORE_FILES:
         files[f'modules/prompt_core/{rel}'] = (prompt_src / rel).read_text('utf-8-sig')
@@ -312,4 +316,4 @@ def build(dist):
 
 
 if __name__ == '__main__':
-    build(ROOT / 'dist')
+    build(HERE.parent / 'dist')

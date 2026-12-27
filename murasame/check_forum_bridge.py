@@ -8,10 +8,10 @@ from unittest.mock import AsyncMock
 
 from forum_bridge import ForumBridge
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Installs the AstrBot test stubs before importing NGA.
-from astrbot_plugin_forum_poster.tests.test_forum_poster import FakeContext, main, put
-from astrbot_plugin_nga_preview.main import NgaPreview
+from modules.forum.tests.test_forum_poster import FakeContext, main, put
+from modules.nga.main import NgaPreview
 
 
 class Contexts:

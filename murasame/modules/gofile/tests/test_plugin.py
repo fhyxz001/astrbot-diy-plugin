@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from astrbot_plugin_gofile.downloader import Transfer, DownloadError, links, valid_store, clean
+from gofile.downloader import Transfer, DownloadError, links, valid_store, clean
 
 DIRECT = 'https://store.gofile.io/download/direct/abc123/demo.txt'
 WEB = 'https://store-1.gofile.io/download/web/abc123/demo.txt'
@@ -95,7 +95,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         mods['astrbot.api.star'].Star = Star
         mods['astrbot.api.event'].filter.on_llm_request.return_value = lambda f:f
         with patch.dict(sys.modules, mods):
-            from astrbot_plugin_gofile.main import GoFilePlugin
+            from gofile.main import GoFilePlugin
             cfg = json.loads((Path(__file__).parents[1]/'_conf_schema.json').read_text(encoding='utf8'))
             plugin = GoFilePlugin(AsyncMock(), {k:v['default'] for k,v in cfg.items()})
             event = MagicMock(message_str=DIRECT+' '+DIRECT)

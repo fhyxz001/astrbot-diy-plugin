@@ -13,8 +13,8 @@ from images import ImageBridge, MAX_IMAGES
 
 async def run(root):
     host(root)
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from astrbot_plugin_chatgpt2api_image.main import ChatGpt2ApiImagePlugin
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from modules.gpt.main import ChatGpt2ApiImagePlugin
 
     now = 0
     bot = SimpleNamespace(settings={'linkage': {}}, contexts=ContextStore(clock=lambda: now), active={},

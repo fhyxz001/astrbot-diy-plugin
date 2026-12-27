@@ -1,4 +1,4 @@
-"""梦羽 AI Studio 插件异常定义。"""
+"""提示词引擎异常定义。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ class ConfigError(ImageGenerationError):
 
 
 class ApiError(ImageGenerationError):
-    """梦羽 AI Studio 接口返回错误或响应无法解析。"""
+    """提示词转换接口返回错误或响应无法解析。"""
 
     def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)

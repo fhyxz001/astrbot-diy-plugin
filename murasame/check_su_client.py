@@ -5,11 +5,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_modules import host
 
 host(Path(tempfile.gettempdir()))
-from astrbot_plugin_suwayomi_reader.client import ReaderError, SuwayomiClient
+from modules.suread.client import ReaderError, SuwayomiClient
 
 
 class Response:

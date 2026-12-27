@@ -46,7 +46,7 @@ def _overridden(tag: str, text: str) -> bool:
 class CharacterManager:
     def __init__(self, config, data_dir: Path):
         self.config = config
-        self.path = Path(data_dir) / 'mengyu_characters.json'
+        self.path = Path(data_dir) / 'prompt_characters.json'
 
     def _saved(self) -> dict:
         try:

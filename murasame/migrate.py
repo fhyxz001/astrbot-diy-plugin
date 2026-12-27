@@ -25,6 +25,42 @@ def read(path):
     return data
 
 
+def _repair_mojibake(text):
+    current = text
+    for _ in range(4):
+        raw = bytearray()
+        for ch in current:
+            try:
+                raw.extend(ch.encode('latin-1'))
+                continue
+            except UnicodeEncodeError:
+                pass
+            try:
+                raw.extend(ch.encode('cp1252'))
+            except UnicodeEncodeError:
+                return current
+        if not any(b >= 0x80 for b in raw):
+            return current
+        try:
+            candidate = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            break
+        if candidate == current:
+            break
+        current = candidate
+    return current
+
+
+def _clean_value(value):
+    if isinstance(value, str):
+        return _repair_mojibake(value)
+    if isinstance(value, list):
+        return [_clean_value(item) for item in value]
+    if isinstance(value, dict):
+        return {_repair_mojibake(k) if isinstance(k, str) else k: _clean_value(v) for k, v in value.items()}
+    return value
+
+
 def compatible(value, kind):
     types = {'string': (str,), 'text': (str,), 'int': (int,), 'float': (int, float),
              'bool': (bool,), 'list': (list,), 'template_list': (list,), 'object': (dict,)}
@@ -82,6 +118,7 @@ def collect(folder, current, schema, keys, report):
             if field not in spec or not compatible(value, spec[field]['type']):
                 skipped += 1
                 continue
+            value = _clean_value(value)
             if value != group.get(field):
                 updates[field] = value
         group.update(updates)

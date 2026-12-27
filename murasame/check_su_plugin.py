@@ -5,11 +5,11 @@ import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_modules import host
 
 host(Path(tempfile.gettempdir()))
-from astrbot_plugin_suwayomi_reader.main import SuwayomiReader
+from modules.suread.main import SuwayomiReader
 
 
 class Event:

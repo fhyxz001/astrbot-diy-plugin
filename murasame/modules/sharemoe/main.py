@@ -1851,7 +1851,7 @@ class ShareMoeSearchPlugin(Star):
                          "开启后 R18 图会传图床回直链）")
         batch = stage.get('batch')
         if batch:
-            manifest += '\n可按清单编号编辑已发送的普通图片：改图3 描述 / 梦羽改图2 描述。'
+            manifest += '\n可按清单编号编辑已发送的普通图片：改图3 描述。'
         await self._send_text(session, manifest)
         logger.info("%s 清单已发送 keyword=%r 共 %d 张，开始并发下载",
                     LOG_PREFIX, keyword, len(illusts))

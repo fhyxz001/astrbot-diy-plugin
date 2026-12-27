@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PIL import Image as PILImage
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_modules import host
 
 host(Path(__file__).resolve().parent)
@@ -20,7 +20,7 @@ class FakeImage:
 
 
 components.Image = FakeImage
-from astrbot_plugin_suwayomi_reader.reader import Reader, _stitch_images
+from modules.suread.reader import Reader, _stitch_images
 
 
 _PAGE_CACHE = {}
