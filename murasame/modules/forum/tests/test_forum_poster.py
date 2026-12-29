@@ -1317,23 +1317,64 @@ async def run_v1140_tests() -> None:
                 "危险 ../ 与非法字符被清洗且严格限制在 nanplus_gofile 目录内",
             )
 
-            # 7. 解码失败不删文件、不推微信、日志带原因且后续轮次去重不刷屏
+            # 7. 实际落盘名只剩 80 字符主名和扩展名，标题在汉字中间被截断。
+            records.clear()
+            clipped = (
+                "nanplus_gofile_3039404.2026-12-27."
+                "5oOz5byA5Y-R5p6B5ZOB6ICB5amG55qE5ZCO57ut5pu05p.jpg"
+            )
+            stamps = ("20261227_002708_337", "20261227_002709_912", "20261227_002711_438")
+            sources = [put_stable(watch, f"{stamp}_{clipped}", stamp.encode()) for stamp in stamps]
+            await plugin.poll_once()
+            recovered = nanplus_root / "想开发极品老婆的后续更…_3039404_2026-12-27"
+            check(
+                all(
+                    not src.exists() and (recovered / src.name).read_bytes() == stamp.encode()
+                    for src, stamp in zip(sources, stamps)
+                )
+                and sum("文件名截断" in msg for _, msg in records) == len(stamps)
+                and not context.sent
+                and not any(level >= _logging.WARNING for level, _ in records),
+                "截断的标题仅保留完整字符，三份同帖图片均按落盘名归档、不覆盖、不推送",
+            )
+
+            # 截断也可能落在完整 UTF-8 字符之后，或只剩一个 Base64 字符。
+            for tid in ("3039404", "13039404"):
+                full = f"nanplus_gofile_{tid}.2026-12-27.{b64u('A' * 40)}.photo.PNG"
+                saved = full[:80] + ".PNG"
+                parsed = main.parse_nanplus_gofile_filename(saved)
+                check(
+                    parsed is not None and parsed.truncated and parsed.original_name == saved
+                    and parsed.title == "A" * (34 if len(tid) == 7 else 33),
+                    f"截断边界只保留完整字节且不丢图片后缀：tid={tid}",
+                )
+            no_ext = main.parse_nanplus_gofile_filename(ex2_name.replace("top.png", "README"))
+            check(
+                no_ext is not None and not no_ext.truncated and no_ext.original_name == "README",
+                "完整编码配无扩展名原文件不误判为截断",
+            )
+
+            # 8. 解码失败不删文件、不推微信、日志带原因且后续轮次去重不刷屏
             records.clear()
             bad1 = put_stable(watch, "nanplus_gofile_3038943.2026-12-26.bad!b64.jpg", b"bad1")
             bad2 = put_stable(watch, "nanplus_gofile_3038943.2026-12-26._8A.jpg", b"bad2")
             bad3 = put_stable(watch, f"nanplus_gofile_3038943.2026-12-26.{b64u('../..')}.jpg", b"bad3")
+            # 同长度但 UTF-8 中间损坏，或原文件名仍完整，都不能当作上传截断。
+            broken = _b64.urlsafe_b64encode(b"a" * 16 + b"\xff" + b"b" * 17).decode().rstrip("=")
+            bad4 = put_stable(watch, f"nanplus_gofile_3039404.2026-12-27.{broken}.jpg")
+            bad5 = put_stable(watch, clipped.removesuffix(".jpg") + ".photo.jpg")
             await plugin.poll_once()
             await plugin.poll_once()
             await plugin.poll_once()
             warn_msgs = [msg for lvl, msg in records if lvl >= _logging.WARNING and "解码失败" in msg]
             check(
-                bad1.is_file() and bad2.is_file() and bad3.is_file()
+                all(bad.is_file() for bad in (bad1, bad2, bad3, bad4, bad5))
                 and not context.sent
-                and len(warn_msgs) == 3,
+                and len(warn_msgs) == 5,
                 f"解码失败文件保留在原地不推微信，且三轮扫描仅各报一次日志：{len(warn_msgs)}",
             )
 
-            # 8. 跨文件系统 rename 失败回退复制+删除
+            # 9. 跨文件系统 rename 失败回退复制+删除
             cross_src = put_stable(
                 watch,
                 f"nanplus_gofile_888999.2026-12-26.{b64u('跨盘测试')}.xdev.bin",

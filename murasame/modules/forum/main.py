@@ -45,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import codecs
 import gzip
 import http.cookiejar
 import json
@@ -81,7 +82,7 @@ except Exception:  # pragma: no cover - 兼容测试或旧版 AstrBot
 
 
 PLUGIN_NAME = "astrbot_plugin_forum_poster"
-PLUGIN_VERSION = "1.14.0"
+PLUGIN_VERSION = "1.14.1"
 # 清单文字单条消息上限（字符）；更长的清单按行拆成多条顺序发送。
 MAX_BODY_CHARS = 1500
 # 图片发送分段上限：主人微信实测 1125x12486 整图可正常收到，阈值放宽
@@ -128,6 +129,8 @@ NANPLUS_GOFILE_ERROR_SUPPRESS_SECONDS = 3600.0
 _GOFILE_B64_CHARS_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _GOFILE_ILLEGAL_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]')
 _GOFILE_MAX_SEGMENT_LEN = 64
+# 部分落盘名去掉时间戳和扩展名后，主名恰好截在第 80 个字符。
+_GOFILE_CLIPPED_STEM_LEN = 80
 STATE_RETENTION_DAYS = 14
 MAX_ATTEMPTS = 5
 
@@ -973,6 +976,7 @@ class ParsedNanplusGofile:
     title: str = ""
     subdirs: tuple[str, ...] = ()
     original_name: str = ""
+    truncated: bool = False
 
 
 def is_nanplus_gofile_filename(filename: str) -> bool:
@@ -1008,19 +1012,26 @@ def _sanitize_gofile_filename(name: str) -> str:
     return cleaned
 
 
-def _decode_nanplus_gofile_b64(b64_part: str) -> tuple[str, tuple[str, ...]]:
-    """解码 urlsafe base64 路径，返回 (帖子标题, 子目录段元组)。"""
+def _decode_nanplus_gofile_b64(
+    b64_part: str, *, allow_truncated: bool = False
+) -> tuple[str, tuple[str, ...], bool]:
+    """解码路径，返回帖子标题、子目录和是否有不完整的编码尾部。"""
     if not b64_part:
         raise ValueError("base64url 为空")
     if not _GOFILE_B64_CHARS_RE.fullmatch(b64_part):
         raise ValueError("base64url 包含非法字符")
+    # 余下的单个 Base64 字符只有 6 位，无法还原一个字节。
+    dangling = allow_truncated and len(b64_part) % 4 == 1
+    if dangling:
+        b64_part = b64_part[:-1]
     padded = b64_part + "=" * (-len(b64_part) % 4)
     try:
         raw = base64.urlsafe_b64decode(padded.encode("ascii"))
     except (binascii.Error, ValueError) as exc:
         raise ValueError(f"base64url 解码失败：{exc}") from exc
     try:
-        decoded = raw.decode("utf-8")
+        # 非最终块允许末尾有未完成的码点，内部非法字节仍严格报错。
+        decoded, consumed = codecs.utf_8_decode(raw, "strict", not allow_truncated)
     except UnicodeDecodeError as exc:
         raise ValueError(f"UTF-8 解码失败：{exc}") from exc
     segments = [
@@ -1030,7 +1041,7 @@ def _decode_nanplus_gofile_b64(b64_part: str) -> tuple[str, tuple[str, ...]]:
     ]
     if not segments:
         raise ValueError("解码后无有效帖子标题")
-    return segments[0], tuple(segments[1:])
+    return segments[0], tuple(segments[1:]), dangling or consumed < len(raw)
 
 
 def parse_nanplus_gofile_filename(filename: str) -> ParsedNanplusGofile | None:
@@ -1046,8 +1057,17 @@ def parse_nanplus_gofile_filename(filename: str) -> ParsedNanplusGofile | None:
             datetime.strptime(date_str, "%Y-%m-%d")
         except ValueError as exc:
             raise ValueError(f"日期格式无效：{date_str}") from exc
-        title, subdirs = _decode_nanplus_gofile_b64(b64_part)
-        orig_name = _sanitize_gofile_filename(orig_raw)
+        # 仅在已知截断边界且只剩扩展名时尝试恢复，不能放宽普通文件的校验。
+        clipped_stem = (
+            len(new_match.group(0).rsplit(".", 1)[0]) == _GOFILE_CLIPPED_STEM_LEN
+            and re.fullmatch(r"[A-Za-z0-9]+", orig_raw) is not None
+        )
+        title, subdirs, incomplete = _decode_nanplus_gofile_b64(
+            b64_part, allow_truncated=clipped_stem
+        )
+        # 刚好截在完整字符之后的图片也不能归档成无后缀的「jpg」。
+        truncated = incomplete or (clipped_stem and f".{orig_raw.lower()}" in IMAGE_SUFFIXES)
+        orig_name = _sanitize_gofile_filename(name if truncated else orig_raw)
         return ParsedNanplusGofile(
             tid=tid,
             is_new=True,
@@ -1055,6 +1075,7 @@ def parse_nanplus_gofile_filename(filename: str) -> ParsedNanplusGofile | None:
             title=title,
             subdirs=subdirs,
             original_name=orig_name,
+            truncated=truncated,
         )
     old_match = NANPLUS_GOFILE_OLD_RE.search(name)
     if old_match:
@@ -1073,7 +1094,9 @@ def _nanplus_gofile_target(
 ) -> Path:
     nanplus_root = archive_root / "nanplus_gofile"
     if parsed.is_new:
-        folder_name = f"{parsed.title}_{parsed.date}"
+        # 不同帖子可能有相同的标题前缀，截断时用 tid 区分。
+        title = f"{parsed.title}…_{parsed.tid}" if parsed.truncated else parsed.title
+        folder_name = f"{title}_{parsed.date}"
         target = nanplus_root.joinpath(
             folder_name, *parsed.subdirs, parsed.original_name
         )
@@ -1227,9 +1250,12 @@ def archive_nanplus_gofile_files(
             rel_target = final_dest.relative_to(archive_root).as_posix()
         except ValueError:
             rel_target = final_dest.name
+        note = "" if parsed.is_new else "（旧格式）"
+        if parsed.truncated:
+            note = "（文件名截断，保留落盘名）"
         logger.info(
             "南+ gofile 归档成功%s：tid=%s，目标=%s",
-            "" if parsed.is_new else "（旧格式）",
+            note,
             parsed.tid,
             rel_target,
         )
