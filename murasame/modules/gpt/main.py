@@ -27,6 +27,7 @@ if __package__:
         STATUS_SUBCOMMANDS,
         InlineOptions,
         extract_prompt,
+        guess_image_extension,
         is_cancel_edit,
         is_use_last_image,
         parse_inline_options,
@@ -45,6 +46,7 @@ else:  # 兼容直接运行/独立调试
         STATUS_SUBCOMMANDS,
         InlineOptions,
         extract_prompt,
+        guess_image_extension,
         is_cancel_edit,
         is_use_last_image,
         parse_inline_options,
@@ -86,6 +88,7 @@ class RuntimeSettings:
     merge_multi_images: bool
     show_revised_prompt: bool
     enable_llm_tool: bool
+    upload_to_image_host: bool = False
 
     @property
     def client_signature(self) -> tuple[str, str, str, int, str, str]:
@@ -132,6 +135,7 @@ HELP_TEXT = """ChatGPT2API 生图与改图
 · 比例：--ar 16:9      （支持 1:1 / 16:9 / 9:16 / 3:2 / 2:3）
 · 尺寸：--size 1024x1536  或 --横屏 / --竖屏 / --方图
 · 质量：--q high       （low / medium / high / auto，或 --高清）
+· 图床：--图床 / --upload（上传至公共图床并附带链接，--不上传 可单次关闭）
 
 改图技巧：
 1. 先发 /改图 提示词，再发图片（等待期间可回复「取消」或「用上一张」）；
@@ -232,6 +236,7 @@ class ChatGpt2ApiImagePlugin(Star):
             merge_multi_images=self._config_bool("merge_multi_images", True),
             show_revised_prompt=self._config_bool("show_revised_prompt", False),
             enable_llm_tool=self._config_bool("enable_llm_tool", True),
+            upload_to_image_host=self._config_bool("upload_to_image_host", False),
         )
 
     def _apply_settings_fields(self, settings: RuntimeSettings) -> None:
@@ -722,6 +727,14 @@ class ChatGpt2ApiImagePlugin(Star):
         if revised_prompts:
             caption_lines.append(f"📝 润色提示词：{revised_prompts[0]}")
 
+        should_upload = (
+            inline.upload
+            if inline and inline.upload is not None
+            else settings.upload_to_image_host
+        )
+        if should_upload:
+            caption_lines.extend(await self._upload_results(results))
+
         caption = "\n".join(caption_lines)
 
         if settings.merge_multi_images and (len(paths) > 1 or caption):
@@ -747,9 +760,38 @@ class ChatGpt2ApiImagePlugin(Star):
             f"· 默认模型：{self.client.model or '未配置'}",
             f"· 默认数量：{settings.image_count}｜尺寸：{settings.size or '默认'}｜质量：{settings.quality or '默认'}",
             f"· 并发状态：运行中 {self._active_tasks}/{self._max_concurrency}（排队 {self._queued_tasks}）｜冷却：{settings.cooldown_seconds} 秒",
-            f"· 交互开关：进度提示={'开' if settings.show_progress_hint else '关'}｜合并多图={'开' if settings.merge_multi_images else '关'}｜润色提示={'开' if settings.show_revised_prompt else '关'}｜AI 工具={'开' if settings.enable_llm_tool else '关'}",
+            f"· 交互开关：进度提示={'开' if settings.show_progress_hint else '关'}｜合并多图={'开' if settings.merge_multi_images else '关'}｜润色提示={'开' if settings.show_revised_prompt else '关'}｜AI 工具={'开' if settings.enable_llm_tool else '关'}｜上传图床={'开' if settings.upload_to_image_host else '关'}",
         ]
         return "\n".join(lines)
+
+    async def _upload_results(self, results) -> list[str]:
+        host = getattr(self, "_shared_host", None)
+        if host is None or not host.configured():
+            return ["⚠️ 图床上传已开启，但尚未启用或配置公共图床（RangPic）。"]
+        urls: list[str] = []
+        failed = 0
+        for index, item in enumerate(results, start=1):
+            ext = guess_image_extension(item.data, item.mime_type, item.source)
+            filename = f"gpt_{int(time.time())}_{index}.{ext}"
+            try:
+                url = await host.upload_bytes(item.data, filename)
+                if url:
+                    urls.append(str(url))
+                else:
+                    failed += 1
+            except Exception as exc:
+                failed += 1
+                logger.warning("ChatGPT2API 图床上传失败（第 %d 张）：%s", index, exc)
+        lines: list[str] = []
+        if len(urls) == 1 and len(results) == 1:
+            lines.append(f"🔗 图床链接：{urls[0]}")
+        elif urls:
+            lines.append("🔗 图床链接：")
+            for idx, url in enumerate(urls, start=1):
+                lines.append(f"  {idx}. {url}")
+        if failed:
+            lines.append(f"⚠️ 有 {failed} 张图片上传图床失败，请查看 AstrBot 日志。")
+        return lines
 
     @staticmethod
     def _pending_key(event: AstrMessageEvent) -> str:

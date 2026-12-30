@@ -50,6 +50,7 @@ class InlineOptions:
     count: int | None = None
     size: str | None = None
     quality: str | None = None
+    upload: bool | None = None
 
 _TRIM_CHARS = " \t\r\n\u3000"
 _SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
@@ -242,6 +243,7 @@ def parse_inline_options(
     count: int | None = None
     size: str | None = None
     quality: str | None = None
+    upload: bool | None = None
 
     def _take_count(match: re.Match[str]) -> str:
         nonlocal count
@@ -319,7 +321,22 @@ def parse_inline_options(
         text,
     )
 
+    def _take_upload(match: re.Match[str]) -> str:
+        nonlocal upload
+        token = match.group(1).lower()
+        upload = token in {"upload", "图床"}
+        return " "
+
+    text = re.sub(
+        r"(?:^|(?<=\s))--(upload|no-upload|图床|不上传)(?=$|\s)",
+        _take_upload,
+        text,
+        flags=re.IGNORECASE,
+    )
+
     # 清理移除参数后多余的空格，但保留换行结构
     lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in text.splitlines()]
     cleaned = "\n".join(line for line in lines if line).strip()
-    return InlineOptions(prompt=cleaned, count=count, size=size, quality=quality)
+    return InlineOptions(
+        prompt=cleaned, count=count, size=size, quality=quality, upload=upload
+    )

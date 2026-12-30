@@ -125,5 +125,11 @@
     "type": "bool",
     "default": true,
     "hint": "开启后可在自然对话中直接说“帮我画一张……”由 AI 自动调用本插件生成图片。"
+  },
+  "upload_to_image_host": {
+    "description": "将生成的图片上传到图床",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，生图/改图完成时会自动将图片上传到公共图床（RangPic）并在结果中附带链接。请先在「公共图床 · RangPic」中启用并完成配置。"
   }
 }

@@ -23,6 +23,8 @@ class RangPic:
         mode = cfg.get(key, '自动')
         if mode != '自动':
             return mode == '公共'
+        if key == 'gpt':
+            return True
         local = self.bot.settings.get(key) or {}
         if key == 'rank':
             from .modules.rank.core.config import PluginSettings
@@ -34,7 +36,7 @@ class RangPic:
                        ('base_url', 'token', 'username', 'password'))
 
     def bind(self, key, instance):
-        if key in ('rank', 'forum', 'sharemoe') and self.shared(key):
+        if key in ('rank', 'forum', 'sharemoe', 'gpt') and self.shared(key):
             instance._shared_host = self
 
     def _profile(self):
@@ -100,6 +102,11 @@ class RangPic:
         _, proxy = self._validated()
         opener = build_opener(proxy, urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         return ImageHostClient(settings, timeout=self.timeout, opener=opener)
+
+    async def upload_bytes(self, data, filename, expires_hours=None):
+        client = self.client()
+        kwargs = {'expires_hours': expires_hours} if expires_hours is not None else {}
+        return await asyncio.to_thread(client.upload_bytes, data, filename, **kwargs)
 
     async def poster(self, data, filename, hours):
         from .modules.rank.core.image_host import ImageHostError, UploadResult

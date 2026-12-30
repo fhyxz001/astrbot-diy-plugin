@@ -235,7 +235,7 @@ def build(dist):
                           'slider': {'min': 0, 'max': 87600, 'step': 1},
                           'hint': '供搜图使用，0 为不过期。'},
     }}
-    for key, title in [('sharemoe', '搜图'), ('forum', '论坛推送'), ('rank', '排行榜')]:
+    for key, title in [('sharemoe', '搜图'), ('forum', '论坛推送'), ('rank', '排行榜'), ('gpt', 'GPT 生图')]:
         schema['rangpic']['items'][key] = {
             'type': 'string', 'default': '自动', 'options': ['自动', '公共', '独立'],
             'description': title + '图床',
