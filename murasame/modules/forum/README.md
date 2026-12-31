@@ -1,4 +1,4 @@
-# 论坛热帖推送（astrbot_plugin_forum_poster）v1.14.1
+# 论坛热帖推送（astrbot_plugin_forum_poster）v1.15.0
 
 把论坛热帖截图主动推送到已绑定的聊天会话。唯一链路是**上传接口 + 本地文件夹监听**：巡查任务把截图（一帖一张）通过自建上传接口上传到 NAS，本插件扫描落盘目录、凑批后推送。
 
@@ -151,10 +151,21 @@ https://www.xiaoheihe.cn/app/bbs/link/199472732
 - **上传文件名截断（v1.14.1）**：若去掉时间戳和扩展名后主名恰好为 80 个字符、原文件名只剩扩展名，插件可恢复末尾被截断的 Base64/UTF-8 路径前缀；只剩图片扩展名时，即使截在完整字符后也保留落盘名。恢复文件放在 `nanplus_gofile/<标题前缀>…_<tid>_<日期>/` 下，保留可用子目录、时间戳和扩展名。内部乱码、非法编码字符、没有有效标题的文件仍留在原地。要保留完整标题和原文件名，请检查上传端的主名长度限制，不要直接裁剪编码后的文件名。
 - 兼容旧格式 `nanplus_gofile_<tid>_<原文件名>`（归档到 `<archive_path>/nanplus_gofile/<tid>/<原文件名>`），并顺带补归档误移入 `<archive_path>/nanplus_gofile/<纯数字tid>/` 的新格式积压文件（清空后删除空 `<tid>` 目录）。
 
+## 推送中转 Web API（v1.15.0）
+
+巡查任务不再靠传 txt 文件落盘，改为经 AstrBot 后台 HTTP 接口直接入队推送（watch_dir 图片线与南+ gofile 归档线不变）。先在插件配置填 `push_api_token`（自己设一串随机字符；留空则接口一律 403 拒绝），请求头带 `X-Push-Token: <令牌>`，外层仍走 AstrBot 登录/OpenAPI Key 鉴权。
+
+- `POST /<插件名>/forum/push`：JSON body `{idempotency_key, source, title, body}`（均必填字符串，title ≤200 字、body ≤20000 字）。相同 `idempotency_key` 不重复入队，返回已有记录并标 `duplicate: true`。成功 201（重复 200），字段不合法 400，令牌不对/未配置 403。响应为统一信封 `{status: "ok", data: {id, status, duplicate, ...}}`。
+- `GET /<插件名>/forum/push/<id>`：单条状态（含正文），不存在 404。
+- `GET /<插件名>/forum/push?source=bilibili&limit=20`：最近记录列表（降序，limit 上限 100，不含正文）。
+
+记录字段：`id / idempotency_key / source / title / status / attempts / created_at / updated_at / sent_at / next_retry_at / last_error`。状态机 `queued → sending → sent / failed`，队列持久化在插件数据目录 `push_queue.json`（保留最近 500 条），插件重启时 `sending` 恢复为 `queued` 重试。发送复用纯文字清单的 B 卡片版渲染与分段发送到绑定会话：`body` 是「序号. 标题 / 链接 / （总结）」清单格式时按卡片版呈现，普通多行文本则标题+分隔线+正文。安静时段（`quiet_hours`）内不发、未绑定会话时不发（均不消耗尝试次数）；发送失败按 1/5/15/60 分钟退避重试，最多 12 次后标记 `failed`。入队后立即尝试发送，之后随扫描周期重试。
+
 ## 本地测试
 
 ```bash
 python tests/test_forum_poster.py
+python tests/test_push_api.py
 ```
 
-测试不依赖真实 AstrBot，覆盖带时间戳前缀保存名解析与扫描、JPEG COM 清单提取与正文组装、文件夹模式推送带标题、批次凑齐与等待、基线与防重、推送失败退避、超龄不推、超高图分段（阈值 12000px）与 JPEG 压缩、Pillow 缺失回退、一帖一图逐条发送与逐图防重发、合并文字消息与清单清洗、自建 RangPic 上传与直链提取、link 模式清单拼装与未配置报错、状态命令信息、旧配置残留字段忽略，以及南+ gofile 新旧格式归档、防逃逸清洗、冲突改名、积压补归档与解码失败去重。
+测试不依赖真实 AstrBot，覆盖带时间戳前缀保存名解析与扫描、JPEG COM 清单提取与正文组装、文件夹模式推送带标题、批次凑齐与等待、基线与防重、推送失败退避、超龄不推、超高图分段（阈值 12000px）与 JPEG 压缩、Pillow 缺失回退、一帖一图逐条发送与逐图防重发、合并文字消息与清单清洗、自建 RangPic 上传与直链提取、link 模式清单拼装与未配置报错、状态命令信息、旧配置残留字段忽略，以及南+ gofile 新旧格式归档、防逃逸清洗、冲突改名、积压补归档与解码失败去重。`test_push_api.py` 覆盖推送中转接口的幂等去重、令牌拒绝、字段校验、静默时段不发送、失败退避与上限、重启恢复与记录裁剪。

@@ -81,8 +81,28 @@ except Exception:  # pragma: no cover - 兼容测试或旧版 AstrBot
         return str(Path.cwd() / "data" / "plugin_data")
 
 
+try:  # 工具箱内以 modules.forum.main 加载
+    from .push_queue import (
+        PushQueueStore,
+        public_record as _push_public_record,
+        validate_push_payload,
+    )
+except ImportError:  # 独立版插件 / 测试按文件加载 main.py 时同目录加载
+    import importlib.util as _importlib_util
+    import sys as _sys
+
+    _push_queue_spec = _importlib_util.spec_from_file_location(
+        "forum_push_queue", Path(__file__).resolve().parent / "push_queue.py"
+    )
+    _push_queue_mod = _importlib_util.module_from_spec(_push_queue_spec)
+    _sys.modules[_push_queue_spec.name] = _push_queue_mod
+    _push_queue_spec.loader.exec_module(_push_queue_mod)
+    PushQueueStore = _push_queue_mod.PushQueueStore
+    _push_public_record = _push_queue_mod.public_record
+    validate_push_payload = _push_queue_mod.validate_push_payload
+
 PLUGIN_NAME = "astrbot_plugin_forum_poster"
-PLUGIN_VERSION = "1.14.1"
+PLUGIN_VERSION = "1.15.0"
 # 清单文字单条消息上限（字符）；更长的清单按行拆成多条顺序发送。
 MAX_BODY_CHARS = 1500
 # 图片发送分段上限：主人微信实测 1125x12486 整图可正常收到，阈值放宽
@@ -100,6 +120,8 @@ SOURCE_LABELS = {
     "ins": "Instagram",
     "instagram": "Instagram",
     "nanplus": "南+ 茶馆",
+    "bilibili": "B站",
+    "harmony": "开源鸿蒙",
     "x": "X",
 }
 
@@ -325,6 +347,9 @@ class Settings:
     # 同步接口令牌（secret）：Muse 轮询作者订阅队列时在
     # X-Subscribe-Token 头里带；留空则接口只认 AstrBot 登录身份。
     subscribe_sync_token: str = ""
+    # 推送中转 API 令牌（secret）：Muse POST 推送时在 X-Push-Token
+    # 头里带；留空则推送接口一律拒绝（不允许无令牌推送）。
+    push_api_token: str = ""
     # 内部字段：插件数据目录，不来自配置。
     data_dir: Path | None = None
 
@@ -368,6 +393,7 @@ class Settings:
                 data.get("author_subscribe_window_hours"), 24, 1, 168
             ),
             subscribe_sync_token=_as_str(data.get("subscribe_sync_token")),
+            push_api_token=_as_str(data.get("push_api_token")),
             data_dir=data_dir,
         )
 
@@ -830,7 +856,7 @@ def count_text_entries(body_text: str) -> int:
     )
 
 
-_SOURCE_ICONS = {"nga": "🏛️", "xhh": "🎮", "xiaoheihe": "🎮", "nanplus": "🍵", "x": "🐦"}
+_SOURCE_ICONS = {"nga": "🏛️", "xhh": "🎮", "xiaoheihe": "🎮", "nanplus": "🍵", "bilibili": "📺", "harmony": "🌀", "x": "🐦"}
 _NUMBER_EMOJI = ["0️⃣","1️⃣","2️⃣","3️⃣","4️⃣","5️⃣","6️⃣","7️⃣","8️⃣","9️⃣","🔟"]
 
 
@@ -870,6 +896,22 @@ def build_text_list_text(parsed: ParsedTextName, body_text: str, *, links: list[
     out.extend(extras)
     return "\n".join(out).rstrip("\n")
 
+
+
+def build_push_text(source: str, title: str, body: str) -> str:
+    """推送中转 API 的纯文本渲染：与 txt 清单同一套 B 卡片版式。
+
+    body 是「序号. 标题 / 链接 / （总结）」清单格式时走
+    build_text_list_text（标题作卡片头）；普通多行文本则图标标题 +
+    分隔线 + 正文原样，不做清洗改写。
+    """
+    if count_text_entries(body) > 0:
+        parsed = ParsedTextName(
+            source=source, batch_key="", batch_label=title, date=""
+        )
+        return build_text_list_text(parsed, body)
+    icon = _SOURCE_ICONS.get(source, "📰")
+    return f"{icon} {title}\n━━━━━━━━\n{body.strip()}"
 
 
 # ------------------------------------------------- 小红书原图落盘拼接推送
@@ -2185,6 +2227,8 @@ class ForumPosterPlugin(Star):
         self.author_store = AuthorSubscribeStore(
             self._data_dir / "author_subscriptions.json"
         )
+        self.push_store = PushQueueStore(self._data_dir / "push_queue.json")
+        self._push_lock = asyncio.Lock()
         self._web_api_registered = False
         # 测试注入点：可替换图床上传（settings, path) -> 直链；生产为 None。
         self._image_host_uploader: Callable | None = None
@@ -2419,11 +2463,29 @@ class ForumPosterPlugin(Star):
                     ["POST"],
                     "论坛推送作者订阅同步确认",
                 ),
+                (
+                    f"/{plugin_name}/forum/push",
+                    self._web_push_create,
+                    ["POST"],
+                    "推送中转：入队一条推送",
+                ),
+                (
+                    f"/{plugin_name}/forum/push",
+                    self._web_push_list,
+                    ["GET"],
+                    "推送中转：最近推送记录",
+                ),
+                (
+                    f"/{plugin_name}/forum/push/<push_id>",
+                    self._web_push_detail,
+                    ["GET"],
+                    "推送中转：单条推送状态",
+                ),
             ):
                 try:
                     register(route, handler, methods, desc)
                 except Exception:  # noqa: BLE001 - 前缀不合规时跳过
-                    logger.debug("作者订阅接口注册失败：%s", route)
+                    logger.debug("论坛推送 Web API 注册失败：%s", route)
         self._web_api_registered = True
 
     def _subscribe_api_authorized(self) -> bool:
@@ -2475,6 +2537,178 @@ class ForumPosterPlugin(Star):
         if acked:
             self.author_store.save()
         return {"status": "ok", "data": {"acked": acked}}
+
+    # ---------------------------------------------- 推送中转 Web API
+    def _push_api_authorized(self) -> bool:
+        """推送接口令牌校验：未配置 push_api_token 时一律拒绝。"""
+        settings = self._settings()
+        if not settings.push_api_token:
+            return False
+        try:
+            from astrbot.api.web import request
+        except Exception:  # noqa: BLE001
+            return False
+        import hmac
+
+        try:
+            provided = request.headers.get("X-Push-Token", "") or ""
+        except Exception:  # noqa: BLE001
+            provided = ""
+        return hmac.compare_digest(provided, settings.push_api_token)
+
+    async def _web_push_create(self):
+        """POST /forum/push：入队一条推送（幂等键去重）。"""
+        if not self._push_api_authorized():
+            return {"status": "error", "message": "未授权"}, 403
+        try:
+            from astrbot.api.web import request
+
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        fields, error = validate_push_payload(body)
+        if fields is None:
+            return {"status": "error", "message": error}, 400
+        record, duplicate = self.push_store.enqueue(fields)
+        if not duplicate:
+            logger.info(
+                "推送中转入队：%s《%s》id=%s",
+                record["source"],
+                record["title"],
+                record["id"],
+            )
+            # 立即尝试发送一轮，不等下个扫描周期；静默/退避/未绑定
+            # 时 worker 内部会自行攒着。
+            asyncio.create_task(self.process_push_queue())
+        data = _push_public_record(record, include_body=False)
+        data["duplicate"] = duplicate
+        return {"status": "ok", "data": data}, (200 if duplicate else 201)
+
+    async def _web_push_list(self):
+        """GET /forum/push?source=xxx&limit=20：最近推送记录。"""
+        if not self._push_api_authorized():
+            return {"status": "error", "message": "未授权"}, 403
+        source = ""
+        limit = 20
+        try:
+            from astrbot.api.web import request
+
+            source = _as_str(request.query.get("source", ""))
+            limit = _as_int(request.query.get("limit", 20), 20, 1, 100)
+        except Exception:  # noqa: BLE001 - 参数读不到时用默认值
+            pass
+        items = [
+            _push_public_record(record, include_body=False)
+            for record in self.push_store.list_recent(source, limit)
+        ]
+        return {"status": "ok", "data": {"items": items, "count": len(items)}}
+
+    async def _web_push_detail(self, push_id: str = ""):
+        """GET /forum/push/<id>：单条推送状态（含正文）。"""
+        if not self._push_api_authorized():
+            return {"status": "error", "message": "未授权"}, 403
+        record = self.push_store.get(push_id)
+        if record is None:
+            return {"status": "error", "message": "记录不存在"}, 404
+        return {"status": "ok", "data": _push_public_record(record)}
+
+    async def process_push_queue(self) -> int:
+        """发送 worker：把到期 queued 推送发到所有绑定会话。
+
+        复用纯文字清单的发送路径（B 卡片版渲染 + 按行分段 +
+        context.send_message 逐会话发送，逐会话/逐段记送达）。
+        安静时段内不发、未绑定会话时不发（都不消耗尝试次数）；
+        发送失败按 1/5/15/60 分钟退避，最多尝试 12 次后 failed。
+        返回本轮成功发送的条数。由 poll 循环周期调用，入队时
+        也会立即触发一轮；_push_lock 防并发重入。
+        """
+        if self._push_lock.locked():
+            return 0
+        async with self._push_lock:
+            settings = self._settings()
+            if not settings.enabled:
+                return 0
+            now = datetime.now(timezone.utc)
+            due = self.push_store.due_records(now)
+            if not due:
+                return 0
+            if not self.state.bound_umos:
+                return 0
+            quiet = parse_quiet_hours(settings.quiet_hours)
+            if in_quiet_hours(quiet, datetime.now()):
+                return 0
+            sent_count = 0
+            for record in due:
+                if await self._send_push_record(record):
+                    sent_count += 1
+            return sent_count
+
+    async def _send_push_record(self, record: dict) -> bool:
+        """发送一条队列记录；失败记退避/上限，返回是否已送达。"""
+        now = datetime.now(timezone.utc)
+        self.push_store.mark_sending(record, now)
+        chunks = split_body_chunks(
+            build_push_text(record["source"], record["title"], record["body"])
+        )
+        already_sent = set(record.get("sent_umos") or [])
+        error = ""
+        for umo in list(self.state.bound_umos):
+            if umo in already_sent:
+                continue
+            sent_parts = record.setdefault("sent_parts", {})
+            done = set(sent_parts.get(umo) or [])
+            for chunk_index, chunk in enumerate(chunks):
+                if chunk_index in done:
+                    continue
+                try:
+                    sent = await self.context.send_message(
+                        umo, MessageChain().message(chunk)
+                    )
+                except Exception as exc:  # noqa: BLE001 - 退避后重试
+                    logger.exception(
+                        "推送中转发送失败：%s《%s》-> %s",
+                        record["source"],
+                        record["title"],
+                        umo,
+                    )
+                    error = f"发送失败：{exc}"
+                    break
+                if sent is False:
+                    error = f"发送失败：平台实例未找到（会话 {umo}）"
+                    break
+                done.add(chunk_index)
+                sent_parts[umo] = sorted(done)
+                self.push_store.save()
+            if error:
+                break
+            sent_umos = record.setdefault("sent_umos", [])
+            if umo not in sent_umos:
+                sent_umos.append(umo)
+            self.push_store.save()
+        if error:
+            status = self.push_store.mark_attempt_failed(
+                record, error, datetime.now(timezone.utc)
+            )
+            logger.warning(
+                "推送中转《%s》第 %d 次发送失败（%s）：%s",
+                record["title"],
+                record["attempts"],
+                status,
+                error,
+            )
+            return False
+        self.push_store.mark_sent(record, datetime.now(timezone.utc))
+        self._record_push_result(
+            ok=True, label=f"推送中转·{record['title']}", batches=1, images=0
+        )
+        self.state.save()
+        logger.info(
+            "推送中转已送达：%s《%s》到 %d 个会话。",
+            record["source"],
+            record["title"],
+            len(self.state.bound_umos),
+        )
+        return True
 
     @filter.command("测试合并转发", alias={"forum_test_merged"})
     async def test_merged(self, event: AstrMessageEvent):
@@ -2534,6 +2768,7 @@ class ForumPosterPlugin(Star):
             try:
                 if settings.enabled:
                     await self.poll_once()
+                    await self.process_push_queue()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - 单轮失败不能终止轮询

@@ -152,5 +152,12 @@
     "secret": true,
     "description": "作者订阅同步令牌",
     "hint": "Muse 轮询作者订阅队列时校验（X-Subscribe-Token 头）。留空则同步接口只认 AstrBot 登录/OpenAPI Key 身份。不要发到聊天里。"
+  },
+  "push_api_token": {
+    "type": "string",
+    "default": "",
+    "secret": true,
+    "description": "推送中转 API 令牌",
+    "hint": "Muse 经 HTTP 接口推送时校验（X-Push-Token 头）。留空则推送接口一律拒绝。自己设一串随机字符，不要发到聊天里。"
   }
 }
