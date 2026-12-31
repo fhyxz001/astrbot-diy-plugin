@@ -19,7 +19,7 @@ PREVIEW_PAGE_HEIGHT = 3000
 PREVIEW_IMAGE_HEIGHT = 8000
 PREVIEW_GAP = 12
 NUMBER = r'[0-9]{1,9}(?:\.[0-9]{1,6})?'
-CHOICE = rf'(?:#[0-9]{{1,9}}|ID[:：][0-9]{{1,20}}|(?:第)?{NUMBER}(?:话|章)?)'
+CHOICE = rf'(?:#[0-9]{{1,9}}|ID[:：](?:local:)?[0-9]{{1,20}}|(?:第)?{NUMBER}(?:话|章)?)'
 BOOK = re.compile(r'(章节|目录|预览)\s*([0-9]{1,4})')
 READ = re.compile(rf'阅读\s*([0-9]{{1,4}})\s+({CHOICE})', re.I)
 LOOK = re.compile(rf'看\s*({CHOICE})', re.I)
@@ -523,7 +523,14 @@ class Reader:
             note = f'第 {shown + 1}/{total} 页发送失败，回复「继续」从该页重试。'
         elif len(datas) < wanted:
             note = f'第 {len(datas) + 1}/{total} 页暂未取到，回复「继续」从该页重试。'
+        is_local = bool(state.books[state.book - 1].get('local'))
+        if is_local:
+            sync = getattr(self.client, 'sync_local_progress', None)
+            if sync:
+                await sync(state.chapters[state.chapter]['id'], state.cursor, finished=(state.cursor >= total))
         download, local = self.preview_options(event) if self.preview_options else (True, False)
+        if is_local:
+            download = False
         if download:
             state.pending = title
             state.pending_until = time.monotonic() + CONFIRM_TTL
@@ -554,5 +561,9 @@ class Reader:
             if not await self._image(event, state.pages[i]):
                 return f'{header}\n第 {i + 1}/{total} 页发送失败，回复「继续」从本页重试。'
             state.cursor = i + 1
+        if state.books[state.book - 1].get('local'):
+            sync = getattr(self.client, 'sync_local_progress', None)
+            if sync:
+                await sync(state.chapters[state.chapter]['id'], state.cursor, finished=(state.cursor >= total))
         tip = '本话已读完，回复「下一话」。' if state.cursor == total else '回复「继续」或「下一页」。'
         return f'{header}\n第 {start + 1}–{state.cursor}/{total} 页。{tip}也可发「上一页」「跳页1」「退出阅读」。'

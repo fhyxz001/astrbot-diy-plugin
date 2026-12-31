@@ -87,7 +87,14 @@ def folder_page(matches: list[dict], keyword: str, page: int, per_page: int) -> 
         header = f"📚 本地漫画库全部列表（第 {page}/{total_pages} 页，共 {len(matches)} 项）："
     lines = [header]
     for i, folder in enumerate(items, start + 1):
-        lines.append(f"{i}. {folder.get('name')}（{human_size(folder.get('size_bytes'))}）")
+        extra = ""
+        item_count = safe_int(folder.get("item_count"), 0)
+        if item_count > 0:
+            extra = f" · {item_count}册"
+        corrupt = safe_int(folder.get("corrupt_count"), 0)
+        if corrupt > 0:
+            extra += f" · 坏包{corrupt}"
+        lines.append(f"{i}. {folder.get('name')}（{human_size(folder.get('size_bytes'))}{extra}）")
     if total_pages > 1:
         lines.append("💡 回复「下一页」或「上一页」可翻页")
     return "\n".join(lines), view
@@ -166,15 +173,20 @@ def search_folders(folders: list[dict], keyword: str) -> list[dict]:
             continue
         name = str(folder.get("name", ""))
         lowered = name.casefold()
-        if not all(tok in lowered for tok in tokens):
+        aliases = folder.get("aliases") or ()
+        alias_texts = [str(a).casefold() for a in aliases if isinstance(a, str) and a.strip()]
+        searchable = " ".join([lowered, *alias_texts]) if alias_texts else lowered
+        if not all(tok in searchable for tok in tokens):
             continue
 
         compact_name = re.sub(r"\s+", "", lowered)
-        if lowered == full_kw or compact_name == compact_kw:
+        if lowered == full_kw or compact_name == compact_kw or any(a == full_kw for a in alias_texts):
             rank = 0
         elif lowered.startswith(full_kw) or compact_name.startswith(compact_kw):
             rank = 1
         elif full_kw in lowered or compact_kw in compact_name:
+            rank = 2
+        elif any(full_kw in a for a in alias_texts):
             rank = 2
         else:
             rank = 3
@@ -200,6 +212,8 @@ HELP_TEXT = """📚 漫库速查（仅私聊可用）
 class MangaPlugin(Star):
     # Optional host guard; standalone calls are always current.
     interaction_current = staticmethod(lambda: True)
+    mangapilot = None
+    _last_scan_triggered = False
 
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
@@ -260,22 +274,109 @@ class MangaPlugin(Star):
             return True
         return False
 
+    def _use_mangapilot(self) -> bool:
+        return bool(self.mangapilot is not None and self.mangapilot.enabled_for("library"))
+
     async def refresh_after_download(self, title: str) -> int:
-        """旧快照立即失效；仅返回相似目录数，不推断章节完整性。"""
+        """旧快照立即失效；启用 MangaPilot 时触发增量扫描；仅返回相似目录/系列数。"""
         self._cache_generation += 1
         self._cache = None
+        self._last_scan_triggered = False
+        if self._use_mangapilot():
+            try:
+                await self.mangapilot.trigger_scan(force=False)
+                self._last_scan_triggered = True
+            except Exception as exc:
+                logger.warning("MangaPilot 增量扫描触发失败：%s", type(exc).__name__)
         data = await self._fetch_folders(force_refresh=True)
         return len(search_folders(data.get('folders') or [], title))
 
+    async def _fetch_mangapilot_folders(self) -> dict:
+        """从 MangaPilot API 读取书架系列与统计信息，转为兼容 folders 结构。"""
+        stats = {}
+        try:
+            stats = await self.mangapilot.library_stats()
+        except Exception as exc:
+            logger.warning("MangaPilot 书架统计读取失败：%s", type(exc).__name__)
+
+        folders: list[dict] = []
+        page = 1
+        per_page = 200
+        while page <= 10:
+            payload = await self.mangapilot.list_series(page=page, count=per_page, sort="size")
+            items = payload.get("items") or []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("title") or item.get("title_zh") or "").strip()
+                if not name:
+                    continue
+                raw_aliases = [item.get("title_zh"), item.get("title_ja"), item.get("title_en")]
+                extra_aliases = item.get("aliases") or []
+                if isinstance(extra_aliases, list):
+                    raw_aliases.extend(extra_aliases)
+                aliases = []
+                seen = {name.casefold()}
+                for alias in raw_aliases:
+                    text = str(alias or "").strip()
+                    if text and text.casefold() not in seen:
+                        seen.add(text.casefold())
+                        aliases.append(text)
+                folders.append({
+                    "name": name,
+                    "size_bytes": safe_int(item.get("total_size"), 0),
+                    "aliases": aliases,
+                    "series_id": item.get("id"),
+                    "item_count": safe_int(item.get("item_count"), 0),
+                    "corrupt_count": safe_int(item.get("corrupt_count"), 0),
+                    "duplicate_count": safe_int(item.get("duplicate_count"), 0),
+                    "status": item.get("status") or "",
+                    "source": "mangapilot",
+                })
+            total = safe_int(payload.get("total"), len(folders))
+            if not items or len(folders) >= total or len(items) < per_page:
+                break
+            page += 1
+
+        total_bytes = safe_int(stats.get("total_size"), sum(f["size_bytes"] for f in folders))
+        return {
+            "ok": True,
+            "source": "mangapilot",
+            "dir": "MangaPilot 书架",
+            "count": safe_int(stats.get("series_count"), len(folders)),
+            "item_count": safe_int(stats.get("item_count"), 0),
+            "corrupt_count": safe_int(stats.get("corrupt_count"), 0),
+            "duplicate_count": safe_int(stats.get("duplicate_count"), 0),
+            "missing_count": safe_int(stats.get("missing_count"), 0),
+            "total_bytes": total_bytes,
+            "folders": folders,
+        }
+
     async def _fetch_folders(self, *, force_refresh: bool = False) -> dict:
-        """调用远程接口获取漫画库数据（支持短时缓存与 HTTP 连接复用）。"""
+        """调用远程接口获取漫画库数据（支持 MangaPilot 与短时缓存）。"""
+        cache_ttl = self._cfg_int("cache_ttl", 60, 0, 600)
+        generation = self._cache_generation
+        now = time.monotonic()
+
+        if self._use_mangapilot():
+            cache_key = f"mangapilot:{self.mangapilot.base_url()}"
+            if (
+                not force_refresh
+                and cache_ttl > 0
+                and self._cache is not None
+                and self._cache.baseurl == cache_key
+                and (now - self._cache.fetched_at) <= cache_ttl
+            ):
+                return self._cache.data
+            data = await self._fetch_mangapilot_folders()
+            if cache_ttl > 0 and generation == self._cache_generation:
+                self._cache = FolderCache(baseurl=cache_key, data=data, fetched_at=now)
+            return data
+
         baseurl = normalize_base_url(self.config.get("baseurl", ""))
         if not baseurl:
             raise RuntimeError("baseurl 未配置或格式无效，请先在插件配置页填写")
 
-        cache_ttl = self._cfg_int("cache_ttl", 60, 0, 600)
-        generation = self._cache_generation
-        now = time.monotonic()
         if (
             not force_refresh
             and cache_ttl > 0
@@ -364,10 +465,22 @@ class MangaPlugin(Star):
 
         # 概览模式
         top = sorted_all[:10]
+        summary = f"共 {data.get('count', len(sorted_all))} 项 | 总大小：{human_size(data.get('total_bytes'))}"
+        if data.get("source") == "mangapilot":
+            item_count = safe_int(data.get("item_count"), 0)
+            if item_count:
+                summary += f" | 卷/话：{item_count}"
+            issues = []
+            for label, field in (("坏包", "corrupt_count"), ("重复", "duplicate_count"), ("缺失", "missing_count")):
+                val = safe_int(data.get(field), 0)
+                if val > 0:
+                    issues.append(f"{label} {val}")
+            if issues:
+                summary += " | " + " · ".join(issues)
         lines = [
             "📚 本地漫画库",
             f"目录：{data.get('dir', '未知')}",
-            f"共 {data.get('count', len(sorted_all))} 项 | 总大小：{human_size(data.get('total_bytes'))}",
+            summary,
             "",
             "体积最大前 10：",
         ]

@@ -23,6 +23,12 @@ class LibraryBridge:
         except Exception as exc:
             logger.warning('丛雨下载后刷新本地库失败：%s', type(exc).__name__)
             return '本地库刷新失败，不影响下载结果，可稍后发送 /manga 刷新。'
+        if getattr(library, '_last_scan_triggered', False):
+            note = '（已触发 MangaPilot 增量扫描）'
+        elif getattr(library, '_use_mangapilot', lambda: False)():
+            note = '（MangaPilot 扫描触发失败，已刷新索引）'
+        else:
+            note = ''
         if count:
-            return f'已刷新本地库，发现 {count} 个相似目录，不代表章节完整。'
-        return '已刷新本地库，暂未找到相似目录，请稍后核对索引及下载目录。'
+            return f'已刷新本地库{note}，发现 {count} 个相似目录，不代表章节完整。'
+        return f'已刷新本地库{note}，暂未找到相似目录，请稍后核对索引及下载目录。'

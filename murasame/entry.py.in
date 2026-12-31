@@ -23,6 +23,7 @@ from .prompt_studio import PromptStudio
 from .rangpic import RangPic
 from .forum_bridge import ForumBridge
 from .library_bridge import LibraryBridge
+from .mangapilot import MangaPilotClient
 
 MODULES = __MODULES__
 COMMANDS = frozenset(__COMMANDS__)
@@ -61,6 +62,7 @@ class Murasame(Star):
         self.rangpic = RangPic(self)
         self.forum_bridge = ForumBridge(self)
         self.library_bridge = LibraryBridge(self)
+        self.mangapilot = MangaPilotClient(self.settings.get('mangapilot') or {})
         self.manga_router = MangaRouter(self)
         self._settings_view = None
 
@@ -91,7 +93,10 @@ class Murasame(Star):
                     await instance.initialize()
                 self.active[key] = instance
                 instance.interaction_current = self.contexts.is_current
+                if key == 'library':
+                    instance.mangapilot = self.mangapilot
                 if key == 'suread':
+                    instance.client.mangapilot = self.mangapilot
                     instance.reader.preview_options = self.manga_router.reader_options
                     instance.reader.interaction_current = self.contexts.is_current
                 if key == 'pan':
@@ -130,6 +135,7 @@ class Murasame(Star):
             key, instance = self.active.popitem()
             await self._close(key, instance)
         await self.images.close()
+        await self.mangapilot.close()
         self.contexts.clear()
 
     @staticmethod

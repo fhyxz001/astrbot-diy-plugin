@@ -240,6 +240,24 @@ def build(dist):
             'type': 'string', 'default': '自动', 'options': ['自动', '公共', '独立'],
             'description': title + '图床',
             'hint': '自动优先模块配置，未设则用公共图床。'}
+    schema['mangapilot'] = {'type': 'object', 'description': 'MangaPilot 接口', 'items': {
+        'enabled': {'type': 'bool', 'default': False, 'description': '启用 MangaPilot 接口',
+                    'hint': '开启后可将本地漫画库与阅读路由至 NAS 中的 MangaPilot。'},
+        'base_url': {'type': 'string', 'default': '', 'description': 'MangaPilot 地址',
+                     'hint': '完整 http(s) 地址，如 http://192.168.1.10:3000。'},
+        'username': {'type': 'string', 'default': '', 'description': '登录用户名',
+                     'hint': '可选；无令牌且服务需要登录时填写。'},
+        'password': {'type': 'string', 'default': '', 'description': '登录密码', 'secret': True},
+        'token': {'type': 'string', 'default': '', 'description': 'Bearer 令牌（优先）', 'secret': True},
+        'timeout': {'type': 'int', 'default': 20, 'description': '请求超时（秒）',
+                    'slider': {'min': 5, 'max': 120, 'step': 1}},
+        'use_for_library': {'type': 'bool', 'default': True, 'description': '漫库走 MangaPilot',
+                            'hint': '查询系列与元数据，并在下载完成后触发增量扫描。'},
+        'use_for_suread': {'type': 'bool', 'default': True, 'description': '在线阅读走代理',
+                           'hint': 'Suwayomi 搜索/章节/图片通过 MangaPilot 代理请求。'},
+        'local_reader': {'type': 'bool', 'default': True, 'description': '启用本地漫画阅读',
+                         'hint': '阅读器搜索优先匹配 MangaPilot 本地书架并直接按页读取。'},
+    }}
     schema['migration'] = {'type': 'object', 'description': '配置迁移', 'items': {
         'import_once': {'type': 'bool', 'default': False, 'description': '导入旧插件配置',
                         'hint': '保存并重载后执行一次。自动备份，跳过已启用或改动过的分组，不开启模块。完成后刷新页面。'}
@@ -301,7 +319,7 @@ def build(dist):
     for name in ('metadata.yaml', 'requirements.txt', 'README.md', 'settings_view.py', 'linkage.py',
                  'contexts.py', 'manga_tasks.py', 'diagnostics.py', 'events.py', 'downloads.py',
                  'notifications.py', 'updates.py', 'briefing.py', 'prompt_studio.py',
-                 'images.py', 'rangpic.py', 'forum_bridge.py', 'library_bridge.py'):
+                 'images.py', 'rangpic.py', 'forum_bridge.py', 'library_bridge.py', 'mangapilot.py'):
         files[name] = (HERE / name).read_text('utf-8')
     for path, source in files.items():
         if path.endswith('.py'):

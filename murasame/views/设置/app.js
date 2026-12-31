@@ -30,7 +30,7 @@ const groups=[
  ['论坛资讯','forum',{nga:'NGA 帖子',forum:'论坛推送'}],
  ['绘图工坊','paint',{gpt:'ChatGPT2API',prompt:'提示词工坊'}],
  ['图片搜索','image',{sharemoe:'ShareMoe'}],
- ['智能联动','heart',{linkage:'功能联动开关',rangpic:'公共图床'}],
+ ['智能联动','heart',{linkage:'功能联动开关',mangapilot:'MangaPilot 接口',rangpic:'公共图床'}],
  ['漫画书架','book',{suread:'Suwayomi 阅读',library:'本地漫画库',copy:'拷贝漫画'}],
  ['资源下载','download',{azusa:'梓喵 PT',pan:'盘搜 115',gofile:'GoFile',rank:'排行榜'}],
  ['文件监听','folder',{watch:'目录与通知'}],['天气提醒','weather',{weather:'高德天气'}],
@@ -45,12 +45,16 @@ const sections={
   common:['enabled','search_mode','natural_mode','local_check','copy_first','forum_expand','image_bridge','download_center','manga_updates','daily_briefing'],
   advanced:['local_first','pan_fallback','pan_transfer','refresh_library','download_notify','briefing_time','quiet_hours','timezone','notify_polish','notify_provider','image_cache_mib','vision_provider']
  },
+ mangapilot:{
+  common:['base_url','use_for_library','use_for_suread','local_reader'],
+  advanced:['username','password','token','timeout']
+ },
  rangpic:{
   common:['base_url','token','username','password','sharemoe','forum','rank'],
   advanced:['proxy_url','timeout','expires_hours']
  }
 };
-const hintModules=new Set(['linkage','rangpic','prompt']);
+const hintModules=new Set(['linkage','mangapilot','rangpic','prompt']);
 const shortNames={cookie:'登录 Cookie',hot_count:'热门评论条数',pages:'读取页数',font_path:'中文字体路径',base_url:'服务地址',api_key:'API Key',model_index:'绘图模型',edit_model_index:'改图模型',trigger_keywords:'触发关键词',allowed_user_ids:'用户白名单',open_download_key:'下载密钥',qb_api_key:'API 密钥',qb_url:'qBittorrent 地址',allowed_umos:'允许的私聊会话',user_agent:'User-Agent',proxy_url:'出站代理',per_page:'每页条数',confirm_before_push:'推送前确认',download_subdir:'下载子目录',image_host_password:'图床密码',image_host_username:'图床账号',image_host_token:'图床令牌',image_host_base_url:'图床地址',client_name:'客户端名称'};
 const labelOf=(key,s)=>shortNames[key]||s.description.replace(/（可选）|（必填）/g,'').split(/[，；。]/)[0];
 const bridge=window.AstrBotPluginView || window.AstrBotPluginPage;
@@ -165,7 +169,7 @@ function render(key,keep=false){
  }
  scroller.scrollTop=keep?top:0;$('#panel').setAttribute('aria-busy','false');summary();
 }
-function load(payload){data=payload;revision=data.revision;draft=structuredClone(data.values);changes.clear();invalid.clear();const modules=Object.keys(data.schema).filter(key=>!['linkage','migration','rangpic','prompt'].includes(key)).length;$('#version').textContent='版本 '+data.version+'　·　'+modules+' 个模块';render(current,true)}
+function load(payload){data=payload;revision=data.revision;draft=structuredClone(data.values);changes.clear();invalid.clear();const modules=Object.keys(data.schema).filter(key=>!['linkage','migration','mangapilot','rangpic','prompt'].includes(key)).length;$('#version').textContent='版本 '+data.version+'　·　'+modules+' 个模块';render(current,true)}
 async function save(){
  if(!data||busy||invalid.size)return;
  if(!changes.size){notice('设置已是最新');return;}

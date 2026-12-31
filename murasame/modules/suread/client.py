@@ -9,7 +9,7 @@ import asyncio
 import base64
 import json
 from decimal import Decimal, InvalidOperation
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import aiohttp
 
@@ -75,8 +75,9 @@ def _as_float(value):
 
 
 class SuwayomiClient:
-    def __init__(self, config, *, session_factory=None, clock=None):
+    def __init__(self, config, *, session_factory=None, clock=None, mangapilot=None):
         self.config = config or {}
+        self.mangapilot = mangapilot
         self._session = None
         self._session_factory = session_factory
         self._clock = clock
@@ -87,6 +88,140 @@ class SuwayomiClient:
         self._sources_at = 0.0
         self._server = ''
         self._origin = None
+        self._local_revisions = {}
+
+    def _mp_suread(self):
+        return bool(self.mangapilot is not None and self.mangapilot.enabled_for('suread'))
+
+    def _mp_local(self):
+        return bool(self.mangapilot is not None and self.mangapilot.enabled_for('local_reader'))
+
+    @staticmethod
+    def _mp_manga(raw, source_name=''):
+        if not isinstance(raw, dict):
+            return None
+        manga_id = _as_int(raw.get('id'), -1)
+        title = _safe_message(raw.get('title'), 160)
+        if manga_id < 0 or not title:
+            return None
+        thumb = str(raw.get('raw_thumbnail_url') or raw.get('thumbnail_url') or raw.get('thumbnailUrl') or '')
+        return {
+            'id': manga_id,
+            'title': title,
+            'sourceId': str(raw.get('source_id') or raw.get('sourceId') or ''),
+            'sourceName': source_name or _safe_message(raw.get('source_name') or raw.get('sourceName'), 60),
+            'thumbnailUrl': thumb,
+            'author': _safe_message(raw.get('author'), 120),
+            'artist': _safe_message(raw.get('artist'), 120),
+            'description': _safe_message(raw.get('description'), 600),
+            'inLibrary': bool(raw.get('in_library') or raw.get('inLibrary')),
+        }
+
+    @staticmethod
+    def _local_manga(raw):
+        if not isinstance(raw, dict):
+            return None
+        series_id = _as_int(raw.get('id'), -1)
+        title = _safe_message(raw.get('title') or raw.get('title_zh'), 160)
+        if series_id < 0 or not title:
+            return None
+        authors = raw.get('authors') or []
+        author_text = ', '.join(str(a) for a in authors[:3] if a) if isinstance(authors, list) else str(authors or '')
+        return {
+            'id': f'local:{series_id}',
+            'title': title,
+            'sourceId': 'local',
+            'sourceName': '本地书架',
+            'thumbnailUrl': str(raw.get('cover_url') or ''),
+            'author': _safe_message(author_text, 120),
+            'artist': '',
+            'description': _safe_message(raw.get('summary'), 600),
+            'inLibrary': True,
+            'local': True,
+        }
+
+    @staticmethod
+    def _mp_chapter(raw):
+        if not isinstance(raw, dict):
+            return None
+        chapter_id = _as_int(raw.get('id'), -1)
+        if chapter_id < 0:
+            return None
+        number = _as_float(raw.get('chapter_number') if 'chapter_number' in raw else raw.get('chapterNumber'))
+        if number is None:
+            number = Decimal(0)
+        uploaded = _as_int(raw.get('upload_date') if 'upload_date' in raw else raw.get('uploadDate'), 0)
+        return {
+            'id': chapter_id,
+            'name': _safe_message(raw.get('name'), 120),
+            'chapterNumber': str(number),
+            'scanlator': _safe_message(raw.get('scanlator'), 60),
+            'sourceOrder': '',
+            'uploadDate': uploaded,
+            'pageCount': _as_int(raw.get('page_count') if 'page_count' in raw else raw.get('pageCount'), 0),
+            'isDownloaded': bool(raw.get('is_downloaded') or raw.get('isDownloaded')),
+        }
+
+    async def _local_chapters(self, series_id):
+        try:
+            detail = await self.mangapilot.series_detail(series_id)
+        except Exception as exc:
+            raise ReaderError(str(exc)) from exc
+        raw_items = detail.get('items') or []
+        chapters = []
+        for idx, item in enumerate(raw_items):
+            if not isinstance(item, dict) or item.get('missing'):
+                continue
+            item_id = _as_int(item.get('id'), -1)
+            if item_id < 0:
+                continue
+            vol = _as_float(item.get('volume_no'))
+            ch = _as_float(item.get('chapter_no'))
+            number = ch if ch is not None else (vol if vol is not None else Decimal(idx + 1))
+            label = item.get('title') or item.get('file_name') or f'第{idx + 1}项'
+            fmt = str(item.get('file_format') or '').upper()
+            scanlator = _safe_message(item.get('translator') or fmt, 60)
+            chapters.append({
+                'id': f'local:{item_id}',
+                'name': _safe_message(label, 120),
+                'chapterNumber': str(number),
+                'scanlator': scanlator,
+                'sourceOrder': str(idx),
+                'uploadDate': 0,
+                'pageCount': _as_int(item.get('page_count'), 0),
+                'isDownloaded': True,
+                'local': True,
+            })
+        return chapters
+
+    async def _local_pages(self, item_id):
+        try:
+            info = await self.mangapilot.reader_book(item_id)
+        except Exception as exc:
+            raise ReaderError(str(exc)) from exc
+        total = _as_int(info.get('total'), 0)
+        if total <= 0:
+            return []
+        self._local_revisions[item_id] = _as_int(info.get('revision'), 0)
+        return [f'mp-local:{item_id}:{p}' for p in range(1, total + 1)]
+
+    async def sync_local_progress(self, chapter_id, page, finished=False):
+        """Best-effort sync for local manga reading progress back to MangaPilot."""
+        raw = str(chapter_id or '')
+        if not raw.startswith('local:') or not self._mp_local():
+            return
+        item_id = _as_int(raw[6:], -1)
+        if item_id < 0 or page < 1:
+            return
+        revision = self._local_revisions.get(item_id)
+        if revision is None:
+            return
+        try:
+            result = await self.mangapilot.reader_progress(item_id, page, revision, finished=finished)
+            if isinstance(result, dict) and result.get('revision') is not None:
+                self._local_revisions[item_id] = _as_int(result.get('revision'), revision)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ config
     def _setting(self, name, default=None):
@@ -306,6 +441,29 @@ class SuwayomiClient:
         now = clock() if clock else asyncio.get_running_loop().time()
         if self._sources_cache is not None and now - self._sources_at < 60:
             return list(self._sources_cache)
+        if self._mp_suread():
+            try:
+                nodes = await self.mangapilot.suwayomi_sources()
+            except Exception as exc:
+                raise ReaderError(str(exc)) from exc
+            result = []
+            for raw in nodes:
+                if not isinstance(raw, dict):
+                    continue
+                source_id = str(raw.get('id') or '')
+                if not source_id or source_id == '0':
+                    continue
+                name = _safe_message(raw.get('name'), 80)
+                result.append({
+                    'id': source_id,
+                    'name': name,
+                    'lang': _safe_message(raw.get('lang'), 16),
+                    'displayName': _safe_message(raw.get('displayName') or name, 80),
+                    'supportsLatest': bool(raw.get('supports_latest') or raw.get('supportsLatest')),
+                })
+            self._sources_cache = tuple(result)
+            self._sources_at = now
+            return result
         data = await self._query(SOURCES_QUERY)
         nodes = ((data.get('sources') or {}).get('nodes') or [])
         result = []
@@ -364,20 +522,111 @@ class SuwayomiClient:
                 max_sources = 3
             max_sources = min(10, max(1, max_sources))
             selected = [s for s in catalog if self._lang_matches(s.get('lang'))][:max_sources]
-        if not self._server:
+        if not self._mp_suread() and not self._server:
             self._server_url()
         return selected
+
+    async def _mp_search_online(self, keyword, limit):
+        library_only = bool(self._setting('library_only', False))
+        library = []
+        library_error = None
+        needle = keyword.casefold()
+        try:
+            payload = await self.mangapilot.suwayomi_library()
+            for raw in payload.get('items') or []:
+                title = str((raw or {}).get('title') or '')
+                if needle not in title.casefold():
+                    continue
+                item = self._mp_manga(raw)
+                if item:
+                    item['inLibrary'] = True
+                    item['sourceName'] = item['sourceName'] or '书库'
+                    library.append(item)
+        except Exception as exc:
+            library_error = ReaderError(str(exc))
+
+        if library_only:
+            if library_error and not library:
+                raise library_error
+            return self._rank(keyword, library, [])[:limit]
+
+        try:
+            selected = await self._sources_for_search()
+        except ReaderError:
+            if library:
+                return self._rank(keyword, library, [])[:limit]
+            raise
+        if not selected:
+            if library:
+                return self._rank(keyword, library, [])[:limit]
+            raise ReaderError('没有可用的 Suwayomi 漫画源，请安装漫画源或检查语言和源筛选配置。')
+
+        query = keyword.replace('+', ' ')
+        semaphore = asyncio.Semaphore(4)
+
+        async def one(source):
+            async with semaphore:
+                try:
+                    payload = await self.mangapilot.suwayomi_search(source['id'], q=query, page=1, mode='search')
+                    rows = []
+                    for raw in payload.get('items') or []:
+                        item = self._mp_manga(raw, source['displayName'] or source['name'])
+                        if item:
+                            rows.append(item)
+                    return rows, None
+                except Exception as exc:
+                    return [], ReaderError(str(exc))
+
+        outcomes = await asyncio.gather(*(one(source) for source in selected))
+        remote = []
+        failed = 0
+        for rows, error in outcomes:
+            if error is not None:
+                failed += 1
+                logger.warning('MangaPilot Suwayomi 搜索源跳过：%s', type(error).__name__)
+            remote.extend(rows)
+        if not remote and not library and failed == len(selected):
+            if library_error:
+                raise library_error
+            raise ReaderError('Suwayomi 漫画源搜索失败，请稍后重试或检查 MangaPilot。')
+        return self._rank(keyword, library, remote)[:limit]
 
     async def search(self, keyword):
         keyword = str(keyword or '').strip()
         if not keyword or len(keyword) > 120 or '\n' in keyword:
             raise ReaderError('请输入单行书名关键词（最多 120 字）。')
-        self._server_url()
-        library_only = bool(self._setting('library_only', False))
         try:
             limit = min(100, max(1, int(self._setting('search_limit', 10))))
         except (TypeError, ValueError):
             limit = 10
+
+        local_hits = []
+        if self._mp_local():
+            try:
+                payload = await self.mangapilot.list_series(q=keyword, count=limit)
+                for raw in payload.get('items') or []:
+                    item = self._local_manga(raw)
+                    if item:
+                        local_hits.append(item)
+            except Exception as exc:
+                logger.warning('MangaPilot 本地书架搜索跳过：%s', type(exc).__name__)
+
+        if self._mp_suread():
+            try:
+                online = await self._mp_search_online(keyword, limit)
+            except ReaderError:
+                if local_hits:
+                    return local_hits[:limit]
+                raise
+            return (local_hits + online)[:limit]
+
+        try:
+            self._server_url()
+        except ReaderError:
+            if local_hits:
+                return local_hits[:limit]
+            raise
+        library_only = bool(self._setting('library_only', False))
 
         library = []
         library_error = None
@@ -395,18 +644,20 @@ class SuwayomiClient:
 
         if library_only:
             if library_error and not library:
+                if local_hits:
+                    return local_hits[:limit]
                 raise library_error
-            return self._rank(keyword, library, [])[:limit]
+            return (local_hits + self._rank(keyword, library, []))[:limit]
 
         try:
             selected = await self._sources_for_search()
         except ReaderError:
-            if library:
-                return self._rank(keyword, library, [])[:limit]
+            if local_hits or library:
+                return (local_hits + self._rank(keyword, library, []))[:limit]
             raise
         if not selected:
-            if library:
-                return self._rank(keyword, library, [])[:limit]
+            if local_hits or library:
+                return (local_hits + self._rank(keyword, library, []))[:limit]
             raise ReaderError('没有可用的 Suwayomi 漫画源，请安装漫画源或检查语言和源筛选配置。')
 
         query = keyword.replace('+', ' ')
@@ -434,11 +685,11 @@ class SuwayomiClient:
                 failed += 1
                 logger.warning('Suwayomi 搜索源跳过：%s', type(error).__name__)
             remote.extend(rows)
-        if not remote and not library and failed == len(selected):
+        if not remote and not library and not local_hits and failed == len(selected):
             if library_error:
                 raise library_error
             raise ReaderError('Suwayomi 漫画源搜索失败，请稍后重试或检查服务器。')
-        return self._rank(keyword, library, remote)[:limit]
+        return (local_hits + self._rank(keyword, library, remote))[:limit]
 
     @staticmethod
     def _rank(keyword, library, remote):
@@ -516,9 +767,28 @@ class SuwayomiClient:
         return ordered
 
     async def chapters(self, manga_id):
+        raw_id = str(manga_id or '')
+        if raw_id.startswith('local:'):
+            if not self._mp_local():
+                raise ReaderError('本地漫画阅读未启用。')
+            series_id = _as_int(raw_id[6:], -1)
+            if series_id < 0:
+                raise ReaderError('本地漫画编号无效。')
+            return await self._local_chapters(series_id)
         manga_id = _as_int(manga_id, -1)
         if manga_id < 0:
             raise ReaderError('漫画编号无效。')
+        if self._mp_suread():
+            try:
+                detail = await self.mangapilot.suwayomi_manga(manga_id, refresh=False)
+                nodes = detail.get('chapters') or []
+                if not nodes:
+                    detail = await self.mangapilot.suwayomi_manga(manga_id, refresh=True)
+                    nodes = detail.get('chapters') or []
+            except Exception as exc:
+                raise ReaderError(str(exc)) from exc
+            chapters = [c for c in (self._mp_chapter(raw) for raw in nodes) if c]
+            return self._sort_chapters(chapters)
         data = await self._query(CHAPTERS_QUERY, {'id': manga_id})
         nodes = (((data.get('manga') or {}).get('chapters') or {}).get('nodes') or [])
         if not nodes:
@@ -528,9 +798,32 @@ class SuwayomiClient:
         return self._sort_chapters(chapters)
 
     async def pages(self, chapter_id):
+        raw_id = str(chapter_id or '')
+        if raw_id.startswith('local:'):
+            if not self._mp_local():
+                raise ReaderError('本地漫画阅读未启用。')
+            item_id = _as_int(raw_id[6:], -1)
+            if item_id < 0:
+                raise ReaderError('本地漫画条目编号无效。')
+            return await self._local_pages(item_id)
         chapter_id = _as_int(chapter_id, -1)
         if chapter_id < 0:
             raise ReaderError('章节编号无效。')
+        if self._mp_suread():
+            try:
+                payload = await self.mangapilot.suwayomi_pages(chapter_id)
+            except Exception as exc:
+                raise ReaderError(str(exc)) from exc
+            raw_pages = payload.get('pages') or []
+            result = []
+            for entry in raw_pages:
+                if isinstance(entry, dict):
+                    path = entry.get('raw_path') or entry.get('url') or ''
+                else:
+                    path = str(entry or '')
+                if path:
+                    result.append(str(path))
+            return result
         data = await self._query(FETCH_PAGES, {'cid': chapter_id})
         raw_pages = ((data.get('fetchChapterPages') or {}).get('pages') or [])
         result = []
@@ -573,6 +866,35 @@ class SuwayomiClient:
         return candidate
 
     async def image(self, path):
+        raw = str(path or '').strip()
+        if raw.startswith('mp-local:'):
+            if not self._mp_local():
+                raise ReaderError('本地漫画阅读未启用。')
+            parts = raw.split(':')
+            if len(parts) != 3:
+                raise ReaderError('本地漫画页码标识无效。')
+            item_id = _as_int(parts[1], -1)
+            page = _as_int(parts[2], -1)
+            if item_id < 0 or page < 1:
+                raise ReaderError('本地漫画页码无效。')
+            try:
+                return await self.mangapilot.reader_page(item_id, page)
+            except Exception as exc:
+                raise ReaderError(str(exc)) from exc
+        if raw.startswith('/api/v1/manga/covers/') and (self._mp_local() or self._mp_suread()):
+            try:
+                return await self.mangapilot.get_bytes(raw)
+            except Exception as exc:
+                raise ReaderError(str(exc)) from exc
+        if self._mp_suread():
+            target = raw
+            if raw.startswith('/api/v1/manga/suwayomi/image'):
+                qs = parse_qs(urlsplit(raw).query)
+                target = (qs.get('path') or [''])[0]
+            try:
+                return await self.mangapilot.suwayomi_image(target)
+            except Exception as exc:
+                raise ReaderError(str(exc)) from exc
         mode = self._auth_mode()
         headers = {}
         token = None
